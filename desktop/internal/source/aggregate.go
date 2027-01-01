@@ -526,7 +526,7 @@ func (m *Manager) Ranks(ctx context.Context) ([]model.RankBoard, time.Time) {
 	items, at := m.aggSnapshot()
 	if len(items) == 0 || time.Since(at) > 6*time.Minute {
 		hctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		_, _ = m.Home(hctx, false, false)
+		_, _, _ = m.Home(hctx, false, false)
 		cancel()
 		items, at = m.aggSnapshot()
 	}

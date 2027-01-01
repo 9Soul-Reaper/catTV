@@ -49,13 +49,23 @@ jobs:
           go vet ./...
           New-Item -ItemType Directory -Force -Path ..\dist | Out-Null
           $env:CGO_ENABLED = "0"
-          go build -trimpath -ldflags "-s -w -H=windowsgui" -o ..\dist\catTV-1.0.1-windows-x64.exe .
-          Get-Item ..\dist\catTV-1.0.1-windows-x64.exe | Select-Object Name, Length
+          go build -trimpath -ldflags "-s -w -H=windowsgui -buildid=" -o ..\dist\catTV-1.0.2-windows-x64.exe .
+          Get-Item ..\dist\catTV-1.0.2-windows-x64.exe | Select-Object Name, Length
+
+      - name: Pack with UPX (optional, best effort)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          choco install upx -y --no-progress
+          $upx = (Get-Command upx -ErrorAction SilentlyContinue).Source
+          if (-not $upx) { $upx = "C:\ProgramData\chocolatey\bin\upx.exe" }
+          & $upx -q --best --lzma ..\dist\catTV-1.0.2-windows-x64.exe
+          Get-Item ..\dist\catTV-1.0.2-windows-x64.exe | Select-Object Name, Length
 
       - name: Smoke test (headless local API)
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath "..\dist\catTV-1.0.1-windows-x64.exe" `
+          $p = Start-Process -FilePath "..\dist\catTV-1.0.2-windows-x64.exe" `
             -ArgumentList "--serve","--addr","127.0.0.1:8799","--token","citoken","--data-dir","$env:RUNNER_TEMP\cattv-data" -PassThru
           Start-Sleep -Seconds 2
           $ok = $false
@@ -71,7 +81,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: catTV-windows-x64
-          path: dist/catTV-1.0.1-windows-x64.exe
+          path: dist/catTV-1.0.2-windows-x64.exe
           if-no-files-found: error
 
   linux:
@@ -94,13 +104,16 @@ jobs:
           go vet ./...
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./...
 
+      - name: Install UPX (optional, best effort)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq upx-ucl || echo "upx unavailable; building without compression"
+
       - name: Build Linux packages
         run: REBUILD=1 bash scripts/build-linux.sh
 
       - name: Smoke test Linux binary
         run: |
-          chmod +x dist/catTV-1.0.1-linux-x64
-          dist/catTV-1.0.1-linux-x64 --serve --addr 127.0.0.1:8798 --token citoken --data-dir "$RUNNER_TEMP/cattv-linux" > /tmp/cattv.log 2>&1 &
+          chmod +x dist/catTV-1.0.2-linux-x64
+          dist/catTV-1.0.2-linux-x64 --serve --addr 127.0.0.1:8798 --token citoken --data-dir "$RUNNER_TEMP/cattv-linux" > /tmp/cattv.log 2>&1 &
           pid=$!
           sleep 2
           curl -fsS -H "X-Mujian-Token: citoken" http://127.0.0.1:8798/api/health | tee /tmp/health.json
@@ -111,8 +124,8 @@ jobs:
         with:
           name: catTV-linux-x64
           path: |
-            dist/catTV-1.0.1-linux-x64.tar.gz
-            dist/catTV-1.0.1-linux-amd64.deb
+            dist/catTV-1.0.2-linux-x64.tar.gz
+            dist/catTV-1.0.2-linux-amd64.deb
           if-no-files-found: error
 
   android:
@@ -138,16 +151,16 @@ jobs:
 
       - name: Verify signature
         run: |
-          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose android/build/catTV-1.0.1-android.apk
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose android/build/catTV-1.0.2-android.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: catTV-android
-          path: android/build/catTV-1.0.1-android.apk
+          path: android/build/catTV-1.0.2-android.apk
           if-no-files-found: error
 
   release:
-    name: Publish v1.0.1 release
+    name: Publish v1.0.2 release
     needs: [ windows, linux, android ]
     # Only publish from an explicit manual run; normal pushes just build + test.
     if: github.event_name == 'workflow_dispatch'
@@ -172,8 +185,8 @@ jobs:
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.1
-          name: catTV v1.0.1 · 喵一下，开播
+          tag_name: v1.0.2
+          name: catTV v1.0.2 · 喵一下，开播
           body_path: docs/RELEASE_NOTES.md
           draft: false
           prerelease: false

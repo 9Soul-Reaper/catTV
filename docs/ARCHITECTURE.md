@@ -231,3 +231,28 @@ Android 端没有任何第三方依赖（无 OkHttp、无 Kotlin 协程、无 An
 - 构建脚本（`build-windows.sh/.ps1`、`build-linux.sh`、CI windows job）在 `go build` 前执行 `go run pack_embed.go`，并加 `-buildid=`；EXE 9.08 MB → 8.39 MB，Linux 二进制 8.37 MB → 7.70 MB。
 - Go：`SetMemoryLimit(48 MiB)`、`SetGCPercent(40)`；主 HTTP Transport 空闲连接 96/16 → 48/8，代理 Transport 64/16 → 32/8；图片磁盘缓存阈值 420→180（保留 120）。
 - WebView2 启动参数新增 `--renderer-process-limit=1`、`--disable-background-networking`、`--disable-component-update`、`--disable-sync`、`--disable-extensions`、`--disable-default-apps`、`--disable-translate`、`--no-pings`、`--disable-domain-reliability`、`--disable-breakpad`、`--disk-cache-size=33554432`、`--media-cache-size=16777216`、`--js-flags=--max-old-space-size=96`。
+
+## 11. v1.0.2：播放器体验、画质与「更小更快」
+
+### 11.1 控制条、字幕避让与画质
+
+- `app.css`（Theme v8 段）：`.player-bar` 改为 `left:50%` + `translateX(-50%)` + `width:min(840px, 100vw-20px)` 的居中窄条（padding 9/13/6，圆角 17，blur 18px）；`html.is-mini` / `.player.is-floating` 同步为 460px 居中窄条；`≤600px` 时隐藏 `.p-hide-sm`、上一集/下一集/锁定，并用 `flex:none; white-space:nowrap` 防止文字按钮换行。
+- 字幕避让：`video { --cue-lift: 0px }`，`.player:not(.is-idle) video { --cue-lift:-92px }`（小屏 -84px），`video::-webkit-media-text-track-display { transform: translateY(var(--cue-lift)) }`——控制条出现时原生字幕自动上移，闲置隐藏后回落。
+- `player.js`：`bindHlsQuality(hls)` 在 `MANIFEST_PARSED` 读取 `hls.levels`（height/bitrate → `1080P`/`720P`…），生成控制条画质按钮 `#mj-quality` 与弹出菜单 `#mj-quality-menu`（`自动（按网速）` + 各档位 + Mbps）；`pickQuality(idx)` 设置 `hls.nextLevel`（-1 为自动）并写入 `localStorage['mj-quality-pref']`；监听 `LEVEL_SWITCHED/SWITCHING` 更新 `autoLevelEnabled/currentLevel` 与实际档位文本（`自动·720P`）。单码率或 MP4 源隐藏按钮。
+
+### 11.2 进度条自动续播
+
+- `seek` 的 `change`：定位后设 `_resumeAfterSeek = true` 并立即 `video.play()`；`seeked` 时若仍处于暂停（缓冲期间被暂停）则再次 `play()`；`input` 仅做时间/进度预览。
+
+### 11.3 固定窗口（置顶）与窗口响应
+
+- `WindowController` 新增 `ToggleTop() bool` / `Top() bool`；`POST /api/window/top` 切换置顶，`/api/window/state` 返回 `top`。
+- `main.go`：`winCtrl` 用 `sync.Mutex` 串行化窗口操作，`isFull/isMini/isTop` 改为 `atomic.Bool`；所有窗口动作直接从 HTTP goroutine 调用 Win32（去掉 900ms 的 WebView Dispatch 等待），`WM_ACTIVATE` 在 `isFull && !isMini && !isTop` 时按激活状态切换 `HWND_TOPMOST/HWND_NOTOPMOST`——全屏激活时覆盖任务栏，切走即让位；退出全屏/小窗时按 `isTop` 恢复置顶。
+- `player.js`：控制条新增 `#mj-pin`（仅 `platform-windows` 显示），`togglePin()` 调 `/api/window/top`，`syncPinState()` 在打开播放器时读取 `state.top`，快捷键 `T`；`util.js` 新增 `pin` / `pin-off` / `quality` 图标。
+
+### 11.4 首屏与体积
+
+- 首页货架磁盘缓存：`manager.go` 新增 `home_shelves.json`（`loadHomeCache`/`saveHomeCache`+1.5s 防抖写盘）、`Warm()`（`Server.Start` 后异步预热）与 `stale-while-revalidate`（有缓存即返回，过期缓存后台刷新；`Home` 第 3 返回值 `stale`，`/api/home` 附带该字段；前端 `loadHomeFull` 遇 `stale` 时 3.5s 后静默刷新一次）。
+- `index.html` 移除同步的 `hls.min.js`，`player.js` 用 `ensureHls()` 在首次进入 HLS 播放时动态加载；`vendor/hls.min.js` 换为官方 `hls.light.min.js` 1.5.20（296 KB / gzip 90 KB，原 415 KB / gzip 125 KB）。
+- 构建脚本：`build-windows.sh/.ps1`、`build-linux.sh` 自动探测 UPX（`UPX_BIN` / PATH / `.tools/upx/upx-5.3.1-win64/upx.exe`）并以 `--best --lzma` 压缩产物；CI workflow 增加可选 UPX 步骤（Windows choco / Linux `upx-ucl`）。
+- 结果：Windows EXE 8.39 → 2.84 MB、Linux 核心 7.70 → 2.62 MB、tar.gz 3.50 → 2.69 MB、DEB 3.51 → 2.70 MB、APK 0.49 → 0.46 MB；重启后 `/api/home` 冷首屏 3.4s → ~7ms。

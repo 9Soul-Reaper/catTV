@@ -25,6 +25,32 @@ const SPEEDS = [0.75, 1, 1.25, 1.5, 2, 2.5, 3];
 
 function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }
 function looksHls(url) { return /\.m3u8(\?|#|$)/i.test(url || '') || /\.m3u8/i.test(decodeURIComponent(url || '')); }
+function qualityLabel(level) {
+  if (!level) return '';
+  const h = Number(level.height) || 0;
+  if (h > 0) return `${h}P`;
+  const br = Number(level.bitrate) || 0;
+  if (br > 0) return `${Math.round(br / 1000)} kbps`;
+  return '标准';
+}
+
+// hls.js (~90 KB gzipped) is only needed once a stream actually starts, so
+// it is loaded on demand instead of blocking the first paint of the app.
+let hlsLoading = null;
+function ensureHls() {
+  if (window.Hls) return Promise.resolve(window.Hls);
+  if (!hlsLoading) {
+    hlsLoading = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = '/assets/vendor/hls.min.js';
+      s.async = true;
+      s.onload = () => { if (window.Hls) resolve(window.Hls); else { hlsLoading = null; reject(new Error('hls.js 不可用')); } };
+      s.onerror = () => { hlsLoading = null; reject(new Error('hls.js 加载失败')); };
+      document.head.appendChild(s);
+    });
+  }
+  return hlsLoading;
+}
 
 function b64FromBuffer(buf) {
   const bytes = new Uint8Array(buf);
@@ -80,6 +106,9 @@ export class Player {
     this.miniNative = false;
     this.miniFloating = false;
     this.pipActive = false;
+    this.pinned = false;
+    this.quality = { levels: [], index: -1, auto: true };
+    this._wasPlayingBeforeSeek = false;
     this.triedLines = new Set();
     this.autoSwitching = false;
     this.loaded = false;
@@ -170,6 +199,7 @@ export class Player {
     this.updateAdChip();
     this.updateTopUI();
     this.applyDanmakuOptions();
+    this.syncPinState();
     this.bindMediaSession();
     window.addEventListener('keydown', this._onKey, true);
     document.addEventListener('fullscreenchange', this._onFsChange);
@@ -304,8 +334,10 @@ export class Player {
           <button class="p-btn p-btn-main" data-p="toggle" id="mj-play" title="播放 / 暂停 (空格)">${icon('play', 20)}</button>
           <button class="p-btn" data-p="prev" id="mj-prev" title="上一集">${icon('skip-back', 18)}</button>
           <button class="p-btn" data-p="next" id="mj-next" title="下一集">${icon('skip-forward', 18)}</button>
-          <button class="p-btn p-btn-label" data-p="speed" id="mj-speed" title="播放倍速">1.0×</button>
           <div class="p-spacer"></div>
+          <button class="p-btn p-btn-label is-auto" data-p="quality" id="mj-quality" title="画质" style="display:none">自动</button>
+          <button class="p-btn p-btn-label p-hide-sm" data-p="speed" id="mj-speed" title="播放倍速">1.0×</button>
+          <div class="p-divider p-hide-sm"></div>
           <button class="p-btn" data-p="sheet-danmaku" id="mj-dmbtn" title="弹幕 (D)">${icon('message', 19)}</button>
           <button class="p-btn" data-p="sheet-subs" id="mj-subbtn" title="智能字幕 (S)">${icon('captions', 19)}</button>
           <button class="p-btn" data-p="sheet-eps" title="选集">${icon('list', 19)}</button>
@@ -314,12 +346,14 @@ export class Player {
             <button class="p-btn" data-p="mute" id="mj-mute" title="静音 (M)">${icon('volume', 19)}</button>
             <input class="vol-range" id="mj-vol" type="range" min="0" max="1" step="0.02" aria-label="音量">
           </div>
-          <div class="p-divider"></div>
+          <div class="p-divider p-hide-sm p-pin-div"></div>
+          <button class="p-btn p-hide-sm" data-p="pin" id="mj-pin" title="固定窗口置顶 (T)">${icon('pin', 18)}</button>
           <button class="p-btn" data-p="lock" id="mj-lock" title="锁定操作 (L)">${icon('lock', 18)}</button>
           <button class="p-btn" data-p="mini" id="mj-mini" title="小窗播放 (P)">${icon('pip', 18)}</button>
           <button class="p-btn" data-p="fullscreen" id="mj-fs" title="全屏 (F)">${icon('maximize', 18)}</button>
         </div>
       </div>
+      <div class="p-pop quality-menu" id="mj-quality-menu" hidden></div>
       <div id="mj-sheet-root"></div>
     </div>`;
   }
@@ -333,6 +367,11 @@ export class Player {
         return;
       }
       if (this.locked) { e.stopPropagation(); return; }
+      if (this.qualityMenuOpen && !e.target.closest('#mj-quality-menu') && !e.target.closest('#mj-quality')) {
+        this.toggleQualityMenu(false);
+        e.stopPropagation();
+        return;
+      }
       const btn = e.target.closest('[data-p]');
       if (btn) {
         e.stopPropagation();
@@ -361,25 +400,42 @@ export class Player {
     v.addEventListener('canplay', () => { clearTimeout(this.timers.waiting); if (!this.isError) this.setLoading(false); });
     v.addEventListener('timeupdate', () => { this._domThrottle(); this._saveSoon(); });
     v.addEventListener('seeking', () => { if (this.video) this.updateProgressUI(); });
-    v.addEventListener('seeked', () => { this.updateProgressUI(); });
+    v.addEventListener('seeked', () => {
+      this.updateProgressUI();
+      // If a pause slipped in while the seek buffer was refilling, resume.
+      if (this._resumeAfterSeek && this.video && this.video.paused && !this.isError && !this.closed) {
+        this._resumeAfterSeek = false;
+        this.video.play().catch(() => {});
+      }
+    });
     v.addEventListener('ended', () => this.onEnded());
     v.addEventListener('error', () => { if (!this.closed && this.video && this.video.error) this.handleError(`媒体错误（${this.video.error.code || '未知'}）`); });
     v.addEventListener('volumechange', () => this.syncVolumeUI());
     v.addEventListener('ratechange', () => { const el = o.querySelector('#mj-speed'); if (el) el.textContent = `${Number(v.playbackRate.toFixed(2))}×`; });
     const seek = o.querySelector('#mj-seek');
-    seek.addEventListener('input', () => {
+    const previewSeek = () => {
       const d = v.duration;
-      if (!Number.isFinite(d) || d <= 0) return;
-      const t = (Number(seek.value) / 1000) * d;
-      seek.style.setProperty('--p', `${(Number(seek.value) / 10).toFixed(1)}%`);
+      if (!Number.isFinite(d) || d <= 0) return null;
+      const val = Number(seek.value);
+      const t = (val / 1000) * d;
+      seek.style.setProperty('--p', `${(val / 10).toFixed(1)}%`);
       const c = o.querySelector('#mj-cur');
       if (c) c.textContent = fmtTime(t);
-    });
+      return t;
+    };
+    seek.addEventListener('pointerdown', () => { this._wasPlayingBeforeSeek = !v.paused && !v.ended; });
+    seek.addEventListener('input', previewSeek);
+    // Seek and auto-resume: dragging the bar used to leave the video paused
+    // (or buffer-stalled) so the user had to click play again every time.
     seek.addEventListener('change', () => {
-      const d = v.duration;
-      if (!Number.isFinite(d) || d <= 0) return;
-      const t = (Number(seek.value) / 1000) * d;
+      const t = previewSeek();
+      if (t === null) return;
       try { v.currentTime = t; } catch {}
+      this._resumeAfterSeek = true;
+      if (!this.isError) {
+        const p = v.play();
+        if (p && p.catch) p.catch(() => { this.setStatus(`已定位到 ${fmtTime(t)}，按空格继续播放`, 1600); });
+      }
       this.showControls(); this.scheduleIdle();
     });
     const vol = o.querySelector('#mj-vol');
@@ -401,6 +457,9 @@ export class Player {
       case 'prev': this.stepEpisode(-1); break;
       case 'next': this.stepEpisode(1); break;
       case 'speed': this.cycleSpeed(); break;
+      case 'quality': this.toggleQualityMenu(); break;
+      case 'quality-pick': this.pickQuality(Number(btn.dataset.idx ?? -1)); break;
+      case 'pin': this.togglePin(); break;
       case 'mute': if (this.video) { this.video.muted = !this.video.muted; } break;
       case 'fullscreen': this.toggleFullscreen(); break;
       case 'sheet-danmaku': this.openSheet(this.sheet === 'danmaku' ? null : 'danmaku'); break;
@@ -545,6 +604,126 @@ export class Player {
     this.setStatus(`播放速度 ${next}×`, 1400);
   }
 
+  // ---------- quality (HLS levels) ----------
+  setQualityLevels(levels, activeIdx = -1, auto = true) {
+    this.quality = { levels: levels || [], index: activeIdx, auto, activeLabel: '' };
+    this.updateQualityButton();
+    if (this.qualityMenuOpen) this.renderQualityMenu();
+  }
+
+  savedQualityPref() {
+    try { return localStorage.getItem('mj-quality-pref') || 'auto'; } catch { return 'auto'; }
+  }
+
+  // Called once hls.js has parsed the manifest: exposes the level list,
+  // restores the user's preference (auto / fixed height) and keeps the
+  // quality button in sync with what is actually playing.
+  bindHlsQuality(hls) {
+    if (!hls) { this.setQualityLevels([]); return; }
+    const raw = Array.isArray(hls.levels) ? hls.levels : [];
+    const levels = raw.map((l, i) => ({
+      index: i,
+      height: Number(l.height) || 0,
+      width: Number(l.width) || 0,
+      bitrate: Number(l.bitrate) || 0,
+      label: qualityLabel(l),
+    })).filter(l => l.height > 0 || l.bitrate > 0);
+    this.setQualityLevels(levels, -1, true);
+    const btn = this.overlay?.querySelector('#mj-quality');
+    if (btn) btn.style.display = levels.length > 1 ? '' : 'none';
+    if (levels.length > 1) {
+      const pref = this.savedQualityPref();
+      if (pref && pref !== 'auto') {
+        const target = levels.find(l => String(l.height) === String(pref) || l.label === pref);
+        if (target) {
+          try { hls.nextLevel = target.index; } catch {}
+          this.quality.auto = false;
+          this.quality.index = target.index;
+          this.updateQualityButton();
+        }
+      }
+      const onSwitch = () => {
+        if (!this.hls || this.hls !== hls) return;
+        const auto = typeof hls.autoLevelEnabled === 'boolean' ? hls.autoLevelEnabled : hls.nextLevel === -1;
+        const idx = Number.isFinite(hls.currentLevel) && hls.currentLevel >= 0 ? hls.currentLevel : this.quality.index;
+        const lv = levels[idx] || null;
+        this.quality.auto = auto;
+        this.quality.index = auto ? -1 : idx;
+        this.quality.activeLabel = lv ? lv.label : '';
+        this.updateQualityButton();
+        if (this.qualityMenuOpen) this.renderQualityMenu();
+      };
+      hls.on(window.Hls.Events.LEVEL_SWITCHED, onSwitch);
+      hls.on(window.Hls.Events.LEVEL_SWITCHING, onSwitch);
+    }
+  }
+
+  updateQualityButton() {
+    const btn = this.overlay?.querySelector('#mj-quality');
+    if (!btn) return;
+    const q = this.quality;
+    if (!q.levels.length || q.levels.length < 2) { btn.style.display = 'none'; return; }
+    btn.style.display = '';
+    let text = '自动';
+    if (!q.auto && q.index >= 0 && q.levels[q.index]) text = q.levels[q.index].label;
+    else if (q.auto && q.activeLabel) text = `自动·${q.activeLabel}`;
+    btn.textContent = text;
+    btn.classList.toggle('is-auto', !!q.auto);
+    btn.classList.toggle('is-on', !q.auto);
+    btn.title = q.auto ? '画质：自动（点击切换）' : `画质：${text}（点击切换）`;
+  }
+
+  toggleQualityMenu(force) {
+    const el = this.overlay?.querySelector('#mj-quality-menu');
+    if (!el) return;
+    const show = typeof force === 'boolean' ? force : el.hasAttribute('hidden');
+    if (show && this.quality.levels.length < 2) { this.setStatus('当前片源只有一个清晰度', 1400); return; }
+    this.qualityMenuOpen = show;
+    if (!show) { el.setAttribute('hidden', ''); return; }
+    this.renderQualityMenu();
+    el.removeAttribute('hidden');
+    this.showControls();
+    this.scheduleIdle(6000);
+  }
+
+  renderQualityMenu() {
+    const el = this.overlay?.querySelector('#mj-quality-menu');
+    if (!el) return;
+    const q = this.quality;
+    const rows = [];
+    rows.push(`<button class="qm-item ${q.auto ? 'is-active' : ''}" data-p="quality-pick" data-idx="-1"><span>自动（按网速）</span>${q.auto ? icon('check', 15) : ''}</button>`);
+    for (const lv of q.levels) {
+      const cur = !q.auto && q.index === lv.index;
+      const mbps = lv.bitrate ? `${(lv.bitrate / 1000000).toFixed(1)} Mbps` : '';
+      rows.push(`<button class="qm-item ${cur ? 'is-active' : ''}" data-p="quality-pick" data-idx="${lv.index}"><span>${esc(lv.label)}${mbps ? `<small>${mbps}</small>` : ''}</span>${cur ? icon('check', 15) : ''}</button>`);
+    }
+    el.innerHTML = `<div class="qm-title">${icon('quality', 14)} 清晰度</div>${rows.join('')}`;
+  }
+
+  pickQuality(idx) {
+    const hls = this.hls;
+    const q = this.quality;
+    if (!hls || !q.levels.length) { this.toggleQualityMenu(false); return; }
+    try {
+      if (idx < 0) {
+        hls.nextLevel = -1;
+        this.quality.auto = true;
+        this.quality.index = -1;
+        try { localStorage.setItem('mj-quality-pref', 'auto'); } catch {}
+        this.setStatus('画质：自动（按网速切换）', 1500);
+      } else if (q.levels[idx]) {
+        hls.nextLevel = idx;
+        this.quality.auto = false;
+        this.quality.index = idx;
+        const lv = q.levels[idx];
+        try { localStorage.setItem('mj-quality-pref', String(lv.height || lv.label)); } catch {}
+        this.setStatus(`画质：${lv.label}（下一段生效）`, 1500);
+      }
+    } catch {}
+    this.toggleQualityMenu(false);
+    this.updateQualityButton();
+  }
+
   togglePlay() {
     if (!this.video) return;
     if (this.isError) { this.retry(); return; }
@@ -606,6 +785,10 @@ export class Player {
 
     const isHls = looksHls(ep.url) || /\/api\/(?:proxy|stream|media)/i.test(ep.url || '');
     if (this.sheet === 'eps' || this.sheet === 'subs') this.openSheet(null);
+    if (isHls && !window.Hls) {
+      try { await ensureHls(); } catch {}
+      if (this.closed || token !== this.tokens.play) return;
+    }
 
     if (isHls && window.Hls && window.Hls.isSupported()) {
       // Verify the manifest really is HLS before handing it to hls.js: a
@@ -660,9 +843,12 @@ export class Player {
       });
       this.hls = hls;
       this.hlsUrl = url;
+      this.setQualityLevels([]);
+      this.toggleQualityMenu(false);
       hls.on(Hls.Events.MEDIA_ATTACHED, () => { if (this.tokens.play === token) hls.loadSource(url); });
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (this.tokens.play !== token) return;
+        this.bindHlsQuality(hls);
         if (autoplay) this.video.play().catch(() => { this.updatePlayButton(); });
         if (this.isLive) this.startLiveWatchdog(token);
       });
@@ -695,6 +881,8 @@ export class Player {
       hls.attachMedia(v);
     } else {
       this.hls = null;
+      this.setQualityLevels([]);
+      this.toggleQualityMenu(false);
       v.src = url;
       v.load();
       if (autoplay) {
@@ -1561,6 +1749,7 @@ export class Player {
   // ---------- sheets ----------
   openSheet(name) {
     if (name && this.isError) { /* allow sources sheet from error card */ }
+    this.toggleQualityMenu(false);
     this.sheet = name || null;
     this.sheetError = '';
     if (this.overlay) {
@@ -1778,6 +1967,8 @@ export class Player {
       try { this.hls.destroy(); } catch {}
       this.hls = null;
     }
+    this.setQualityLevels([]);
+    this.toggleQualityMenu(false);
     this._recoveredMedia = false;
   }
 
@@ -1827,6 +2018,35 @@ export class Player {
       btn.classList.toggle('is-on', on);
       btn.title = on ? '退出小窗' : '小窗播放 (P)';
     }
+  }
+
+  // ---------- always-on-top pin ----------
+  async syncPinState() {
+    const win = document.documentElement.classList.contains('platform-windows');
+    if (!win) { this.pinned = false; this.updatePinUI(); return; }
+    try {
+      const st = await api.window('state');
+      if (st && st.ok && typeof st.top === 'boolean') { this.pinned = st.top; this.updatePinUI(); }
+    } catch {}
+  }
+
+  updatePinUI() {
+    const btn = this.overlay?.querySelector('#mj-pin');
+    if (!btn) return;
+    btn.classList.toggle('is-on', !!this.pinned);
+    btn.innerHTML = icon(this.pinned ? 'pin-off' : 'pin', 18);
+    btn.title = this.pinned ? '取消固定窗口 (T)' : '固定窗口置顶 (T)';
+  }
+
+  async togglePin() {
+    if (this.closed) return;
+    const res = await api.window('top').catch(() => null);
+    if (!res || !res.ok || typeof res.top !== 'boolean') { toast('当前环境不支持固定窗口', 'warn'); return; }
+    this.pinned = res.top;
+    this.updatePinUI();
+    this.setStatus(this.pinned ? '窗口已固定置顶，切换到其它窗口时仍保持在最前' : '已取消固定，窗口恢复正常层级', 1700);
+    this.showControls();
+    this.scheduleIdle();
   }
 
   async toggleMini() {
@@ -1917,6 +2137,7 @@ export class Player {
 
     if (k === 'escape' || k === 'esc' || code === 'Escape') {
       if (hasOpenModal()) return;
+      if (this.qualityMenuOpen) { e.preventDefault(); e.stopPropagation(); this.toggleQualityMenu(false); return; }
       if (this.sheet) { e.preventDefault(); e.stopPropagation(); this.openSheet(null); return; }
       if (this.nativeFs) { e.preventDefault(); e.stopPropagation(); this.toggleFullscreen(); return; }
       if (document.fullscreenElement) { e.preventDefault(); e.stopPropagation(); document.exitFullscreen().catch(() => {}); return; }
@@ -1950,6 +2171,7 @@ export class Player {
     if (code === 'KeyM' || k === 'm') { e.preventDefault(); e.stopPropagation(); if (this.video) this.video.muted = !this.video.muted; return; }
     if (code === 'KeyL' || k === 'l') { e.preventDefault(); e.stopPropagation(); this.setLocked(true); return; }
     if (code === 'KeyP' || k === 'p') { e.preventDefault(); e.stopPropagation(); this.toggleMini(); return; }
+    if (code === 'KeyT' || k === 't') { e.preventDefault(); e.stopPropagation(); this.togglePin(); return; }
     if (code === 'KeyS' || k === 's') { if (this.isLive) return; e.preventDefault(); e.stopPropagation(); this.openSheet(this.sheet === 'subs' ? null : 'subs'); return; }
     if (code === 'KeyD' || k === 'd') { e.preventDefault(); e.stopPropagation(); this.toggleDanmaku(); return; }
   }

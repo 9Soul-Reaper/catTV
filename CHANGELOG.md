@@ -2,6 +2,25 @@
 
 All notable changes to catTV are documented here. The format loosely follows Keep a Changelog and the project uses semantic versioning.
 
+## [1.0.2] - 2027-01-01
+
+### Fixed
+- **Control bar no longer covers subtitles**: the bottom bar is now a compact centered glass strip (max 840 px, shorter) instead of stretching edge to edge, and native captions shift up 92 px while the bar is visible (84 px on small screens), returning when it fades.
+- **Scrubbing the progress bar auto-resumes playback**: releasing the seek slider seeks and calls `play()` immediately (and resumes again on `seeked` if a pause slipped in while buffering), so the user no longer has to press play after dragging.
+- **Window no longer stays on top unintentionally**: fullscreen still covers the taskbar while active, but `WM_ACTIVATE` drops topmost as soon as the window loses focus (unless pinned); restoring/exiting fullscreen and mini windows respect the pinned state. Window actions run directly from the HTTP goroutine (no 900 ms WebView dispatch stall).
+- Mobile (≤600 px) control bar hides secondary buttons and keeps the quality label on one line.
+
+### Added
+- **Quality switcher**: multi-level HLS streams expose a quality button (auto / current, e.g. `自动·720P` / `1080P`) with a popover listing every level and bitrate, live `LEVEL_SWITCHED` sync and a remembered preference (`mj-quality-pref`); hidden for single-level / MP4 streams.
+- **Pin (always-on-top) button** on Windows (`T`): toggles `SetWindowPos(HWND_TOPMOST/HWND_NOTOPMOST)` through `POST /api/window/top`, with `top` included in `/api/window/state`; hidden on Android/Linux.
+- Control row regrouped: playback group left; quality, speed, danmaku, subtitles, episodes, sources, volume, pin, lock, mini, fullscreen on the right with dividers.
+
+### Changed
+- **Much smaller binaries**: build scripts run UPX `--best --lzma` when available (bundled `upx` and CI steps added). Windows EXE 8.39 MB → **2.84 MB** (−66%), Linux core 7.70 MB → **2.62 MB**, tar.gz 3.50 → **2.69 MB**, DEB 3.51 → **2.70 MB**, APK 0.49 → **0.46 MB**.
+- **Faster first paint**: per-source home shelves are persisted to `cache/home_shelves.json`, warmed at server start and served stale-while-revalidate (first request after a restart drops from ~3.4 s to ~7 ms; `stale` flag + one silent refresh in the client); stale cached shelves no longer block on upstream timeouts.
+- **hls.js lazy-loaded** on first stream and switched to the light build (296 KB / 90 KB gzip vs 415 KB / 125 KB), so the home page no longer blocks on the player library.
+- Version bumped to 1.0.2 (Android `versionName` 1.0.2, `versionCode` 3; workflow, scripts and docs updated).
+
 ## [1.0.1] - 2027-01-01
 
 ### Fixed

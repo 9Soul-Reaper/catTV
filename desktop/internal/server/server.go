@@ -40,6 +40,8 @@ type WindowController interface {
 	Fullscreen() bool
 	ToggleMini() bool
 	Mini() bool
+	ToggleTop() bool
+	Top() bool
 }
 
 // Options configures the local server.
@@ -83,7 +85,7 @@ func New(st *store.Store, mgr *source.Manager, px *proxy.Proxy, sub *subtitle.Se
 		}
 	}
 	if opt.Version == "" {
-		opt.Version = "1.0.1"
+		opt.Version = "1.0.2"
 	}
 	s := &Server{st: st, mgr: mgr, px: px, sub: sub, dm: dm, opt: opt, token: token, start: time.Now()}
 	s.static = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,6 +179,12 @@ func (s *Server) Start(addr string) (string, error) {
 	go func() {
 		_ = srv.Serve(ln)
 	}()
+	// Start warming the home shelves in the background right away: the window
+	// takes a moment to appear, and by the time the page asks for /api/home
+	// the shelves are already warm (and persisted for the next launch).
+	if s.mgr != nil {
+		s.mgr.Warm()
+	}
 	return s.addr, nil
 }
 
@@ -454,9 +462,9 @@ func (s *Server) apiHome(w http.ResponseWriter, r *http.Request) {
 	builtinOnly := r.URL.Query().Get("builtin") == "1"
 	refresh := r.URL.Query().Get("refresh") == "1"
 	start := time.Now()
-	secs, sources := s.mgr.Home(r.Context(), builtinOnly, refresh)
+	secs, sources, stale := s.mgr.Home(r.Context(), builtinOnly, refresh)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sections": secs, "sources": sources, "tookMs": time.Since(start).Milliseconds(),
+		"sections": secs, "sources": sources, "stale": stale, "tookMs": time.Since(start).Milliseconds(),
 	})
 }
 
@@ -860,8 +868,10 @@ func (s *Server) apiWindow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "fullscreen": s.opt.Window.ToggleFullscreen()})
 	case "mini":
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mini": s.opt.Window.ToggleMini()})
+	case "top":
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "top": s.opt.Window.ToggleTop()})
 	case "state":
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "maximized": s.opt.Window.Maximized(), "fullscreen": s.opt.Window.Fullscreen(), "mini": s.opt.Window.Mini()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "maximized": s.opt.Window.Maximized(), "fullscreen": s.opt.Window.Fullscreen(), "mini": s.opt.Window.Mini(), "top": s.opt.Window.Top()})
 	default:
 		writeErr(w, http.StatusNotFound, "unknown window action")
 	}

@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO="${1:-9Soul-Reaper/catTV}"
 OWNER="${REPO%%/*}"; NAME="${REPO##*/}"
-VERSION="1.0.1"
+VERSION="1.0.2"
 : "${GITHUB_TOKEN:?请先设置 GITHUB_TOKEN（需要 repo 与 workflow 权限）}"
 API="https://api.github.com"
 AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json")
@@ -29,9 +29,10 @@ git -C "$ROOT" push -f origin "v${VERSION}"
 
 echo "==> 3/4 create or update release v${VERSION}"
 NOTES="$(cat "$ROOT/docs/RELEASE_NOTES.md")"
-BODY="$(python3 - "$NOTES" <<'PY'
+BODY="$(python3 - "$NOTES" "$VERSION" <<'PY'
 import json, sys
-print(json.dumps({"tag_name": "v" + "1.0.0", "name": "catTV v1.0.0 · 喵一下，开播", "body": sys.argv[1], "draft": False, "prerelease": False}))
+v = sys.argv[2]
+print(json.dumps({"tag_name": "v" + v, "name": "catTV v" + v + " · 喵一下，开播", "body": sys.argv[1], "draft": False, "prerelease": False}, ensure_ascii=False))
 PY
 )"
 REL_ID="$(curl -fsS "${AUTH[@]}" "$API/repos/${REPO}/releases/tags/v${VERSION}" 2>/dev/null | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null || true)"

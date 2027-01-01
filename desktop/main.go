@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -31,7 +33,7 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.1"
+const appVersion = "1.0.2"
 
 var (
 	user32               = windows.NewLazySystemDLL("user32.dll")
@@ -97,6 +99,8 @@ const (
 	monitorDefaultToNearest = 2
 	wmNCLButtonDown         = 0x00A1
 	htCaption               = 2
+	wmActivate              = 0x0006
+	waInactive              = 0
 
 	gwlpWndProc    = ^uintptr(3) // -4
 	wmNCCalcSize   = 0x0083
@@ -110,7 +114,10 @@ const (
 
 // framelessProc makes the client area cover the whole window (no white DWM
 // frame around the page) while WS_THICKFRAME still provides resize borders.
-var prevWndProc uintptr
+var (
+	prevWndProc uintptr
+	currentWin  *winCtrl
+)
 
 func framelessProc(hwnd, msg, wp, lp uintptr) uintptr {
 	switch msg {
@@ -120,6 +127,18 @@ func framelessProc(hwnd, msg, wp, lp uintptr) uintptr {
 		}
 	case wmEraseBkgnd:
 		return 1
+	case wmActivate:
+		// Fullscreen keeps the top z-order (so it covers the taskbar) only
+		// while it is the active window. Unless the user pinned the window,
+		// switching to another app drops topmost so the player never stays
+		// glued above everything.
+		if c := currentWin; c != nil && c.hwnd == hwnd && c.isFull.Load() && !c.isMini.Load() && !c.isTop.Load() {
+			if wp&0xFFFF == waInactive {
+				_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+			} else {
+				_, _, _ = procSetWindowPos.Call(c.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+			}
+		}
 	}
 	r, _, _ := procCallWindowProcW.Call(prevWndProc, hwnd, msg, wp, lp)
 	return r
@@ -145,9 +164,11 @@ type winCtrl struct {
 	hwnd   uintptr
 	style  uintptr
 	frame  rect
+	mu     sync.Mutex
 	isMax  bool
-	isFull bool
-	isMini bool
+	isFull atomic.Bool
+	isMini atomic.Bool
+	isTop  atomic.Bool
 }
 
 func newWinCtrl(wv webview2.WebView) *winCtrl {
@@ -168,21 +189,14 @@ func newWinCtrl(wv webview2.WebView) *winCtrl {
 	none := int32(-2) // DWMWA_COLOR_NONE (0xFFFFFFFE)
 	_, _, _ = procDwmSetAttr.Call(c.hwnd, dwmwaBorder, uintptr(unsafe.Pointer(&none)), 4)
 	c.saveFrame()
+	currentWin = c
 	return c
 }
 
-func (c *winCtrl) call(fn func()) {
-	done := make(chan struct{})
-	c.wv.Dispatch(func() {
-		fn()
-		close(done)
-	})
-	select {
-	case <-done:
-	case <-time.After(900 * time.Millisecond):
-	}
-}
-
+// Window actions run directly from the HTTP handler goroutine: Win32 window
+// calls are safe from any thread, and skipping the WebView2 dispatch keeps
+// them instant (the dispatch path could stall up to 900 ms when the page
+// thread was busy, which made rapid pin / fullscreen clicks feel dead).
 func (c *winCtrl) currentRect() rect {
 	var r rect
 	_, _, _ = procGetWindowRect.Call(c.hwnd, uintptr(unsafe.Pointer(&r)))
@@ -213,133 +227,147 @@ func (c *winCtrl) place(r rect, flags uintptr) {
 }
 
 func (c *winCtrl) Minimize() {
-	c.call(func() { _, _, _ = procShowWindow.Call(c.hwnd, swMinimize) })
+	_, _, _ = procShowWindow.Call(c.hwnd, swMinimize)
 }
 
 func (c *winCtrl) ToggleMaximize() bool {
-	out := false
-	c.call(func() {
-		if c.isFull || c.isMini {
-			out = false
-			return
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isFull.Load() || c.isMini.Load() {
+		return false
+	}
+	if c.isMax {
+		c.isMax = false
+		c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
+	} else {
+		if r := c.currentRect(); r.width() > 100 && r.height() > 100 {
+			c.frame = r
 		}
-		if c.isMax {
-			c.isMax = false
-			c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
-		} else {
-			if r := c.currentRect(); r.width() > 100 && r.height() > 100 {
-				c.frame = r
-			}
-			if work, ok := c.monitor(true); ok {
-				c.isMax = true
-				c.place(work, swpNoZOrder|swpFrameChange|swpShowWindow)
-			}
+		if work, ok := c.monitor(true); ok {
+			c.isMax = true
+			c.place(work, swpNoZOrder|swpFrameChange|swpShowWindow)
 		}
-		out = c.isMax
-	})
-	return out
+	}
+	return c.isMax
 }
 
 func (c *winCtrl) Maximized() bool {
-	out := false
-	c.call(func() { out = c.isMax })
-	return out
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.isMax
 }
 
-func (c *winCtrl) Fullscreen() bool {
-	out := false
-	c.call(func() { out = c.isFull })
-	return out
-}
+func (c *winCtrl) Fullscreen() bool { return c.isFull.Load() }
 
 // ToggleMini switches between the normal window and a compact always-on-top
 // thumbnail window placed in the bottom-right corner of the work area. The
 // page receives /api/window/mini and switches to its compact player layout.
 func (c *winCtrl) ToggleMini() bool {
-	out := false
-	c.call(func() {
-		if c.isMini {
-			_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate)
-			c.isMini = false
-			c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
-			_, _, _ = procSetForeground.Call(c.hwnd)
-			_, _, _ = procSetFocus.Call(c.hwnd)
-		} else {
-			if c.isFull {
-				_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate)
-				c.isFull = false
-				_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, c.style)
-			}
-			c.isMax = false
-			if r := c.currentRect(); r.width() > 100 && r.height() > 100 {
-				c.frame = r
-			}
-			if work, ok := c.monitor(true); ok {
-				w, h := int32(460), int32(272)
-				margin := int32(28)
-				x, y := work.Right-w-margin, work.Bottom-h-margin
-				if x < work.Left {
-					x = work.Left
-				}
-				if y < work.Top {
-					y = work.Top
-				}
-				c.isMini = true
-				_, _, _ = procSetWindowPos.Call(c.hwnd, hwndTopmost, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpShowWindow)
-				_, _, _ = procSetForeground.Call(c.hwnd)
-				_, _, _ = procSetFocus.Call(c.hwnd)
-			}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isMini.Load() {
+		z := uintptr(hwndNotTopmost)
+		if c.isTop.Load() {
+			z = hwndTopmost
 		}
-		out = c.isMini
-	})
-	return out
+		_, _, _ = procSetWindowPos.Call(c.hwnd, z, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+		c.isMini.Store(false)
+		c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
+		_, _, _ = procSetForeground.Call(c.hwnd)
+		_, _, _ = procSetFocus.Call(c.hwnd)
+		return false
+	}
+	if c.isFull.Load() {
+		_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+		c.isFull.Store(false)
+		_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, c.style)
+	}
+	c.isMax = false
+	if r := c.currentRect(); r.width() > 100 && r.height() > 100 {
+		c.frame = r
+	}
+	if work, ok := c.monitor(true); ok {
+		w, h := int32(460), int32(272)
+		margin := int32(28)
+		x, y := work.Right-w-margin, work.Bottom-h-margin
+		if x < work.Left {
+			x = work.Left
+		}
+		if y < work.Top {
+			y = work.Top
+		}
+		c.isMini.Store(true)
+		_, _, _ = procSetWindowPos.Call(c.hwnd, hwndTopmost, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpShowWindow)
+		_, _, _ = procSetForeground.Call(c.hwnd)
+		_, _, _ = procSetFocus.Call(c.hwnd)
+	}
+	return c.isMini.Load()
 }
 
-func (c *winCtrl) Mini() bool {
-	out := false
-	c.call(func() { out = c.isMini })
-	return out
+func (c *winCtrl) Mini() bool { return c.isMini.Load() }
+
+// ToggleTop pins the window above other applications (always-on-top).
+// Off by default: the player only stays above other windows when the user
+// presses the pin button (or while it is in mini / fullscreen mode).
+func (c *winCtrl) ToggleTop() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.isTop.Store(!c.isTop.Load())
+	top := c.isTop.Load()
+	if top || c.isFull.Load() || c.isMini.Load() {
+		_, _, _ = procSetWindowPos.Call(c.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+	} else {
+		_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+	}
+	return top
 }
+
+func (c *winCtrl) Top() bool { return c.isTop.Load() }
 
 func (c *winCtrl) ToggleFullscreen() bool {
-	out := false
-	c.call(func() {
-		if c.isMini {
-			// Snap back to the normal window before attempting fullscreen.
-			_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate)
-			c.isMini = false
-			c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isMini.Load() {
+		// Snap back to the normal window before attempting fullscreen.
+		_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+		c.isMini.Store(false)
+		c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
+	}
+	if c.isFull.Load() {
+		// Leave topmost first so the restored window can sit under others
+		// — unless the user explicitly pinned it.
+		z := uintptr(hwndNotTopmost)
+		if c.isTop.Load() {
+			z = hwndTopmost
 		}
-		if c.isFull {
-			// Leave topmost first so the restored window can sit under others.
-			_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate)
-			c.isFull = false
-			_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, c.style)
-			c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
-			_, _, _ = procSetForeground.Call(c.hwnd)
-			_, _, _ = procSetFocus.Call(c.hwnd)
-		} else {
-			if !c.isMax {
-				if r := c.currentRect(); r.width() > 100 && r.height() > 100 {
-					c.frame = r
-				}
-			}
-			if mon, ok := c.monitor(false); ok {
-				c.isFull = true
-				c.isMax = false
-				fullStyle := uintptr(wsPopup | wsVisible | wsClipChildren | wsClipSiblings)
-				_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, fullStyle)
-				c.place(mon, swpNoZOrder|swpFrameChange|swpShowWindow)
-				// Own the foreground so keyboard shortcuts keep reaching the
-				// page while fullscreen (otherwise Esc/F appear dead).
-				_, _, _ = procSetWindowPos.Call(c.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
-				_, _, _ = procSetForeground.Call(c.hwnd)
-				_, _, _ = procSetFocus.Call(c.hwnd)
-			}
+		_, _, _ = procSetWindowPos.Call(c.hwnd, z, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+		c.isFull.Store(false)
+		_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, c.style)
+		c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
+		_, _, _ = procSetForeground.Call(c.hwnd)
+		_, _, _ = procSetFocus.Call(c.hwnd)
+		return false
+	}
+	if !c.isMax {
+		if r := c.currentRect(); r.width() > 100 && r.height() > 100 {
+			c.frame = r
 		}
-		out = c.isFull
-	})
-	return out
+	}
+	if mon, ok := c.monitor(false); ok {
+		c.isFull.Store(true)
+		c.isMax = false
+		fullStyle := uintptr(wsPopup | wsVisible | wsClipChildren | wsClipSiblings)
+		_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, fullStyle)
+		c.place(mon, swpNoZOrder|swpFrameChange|swpShowWindow)
+		// Own the foreground so keyboard shortcuts keep reaching the page
+		// while fullscreen (otherwise Esc/F appear dead). Fullscreen covers
+		// the taskbar while active; WM_ACTIVATE drops topmost when the user
+		// switches away, unless the window was explicitly pinned.
+		_, _, _ = procSetWindowPos.Call(c.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+		_, _, _ = procSetForeground.Call(c.hwnd)
+		_, _, _ = procSetFocus.Call(c.hwnd)
+	}
+	return c.isFull.Load()
 }
 
 func (c *winCtrl) StartDrag() {

@@ -8,7 +8,7 @@ import {
 import { api, imageURL, posterURL, backdropURL, playableURL } from './api.js';
 import { Player } from './player.js';
 
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.0.2';
 const ACCENTS = ['cinnabar', 'pine', 'indigo', 'ochre'];
 const LANGS = [
   { id: 'zh-cn', label: '简体中文' },
@@ -32,7 +32,7 @@ const S = {
   preset: null,
   presetPollTimer: 0,
   dmPending: null,
-  home: { sections: [], loading: true, loadedBuiltin: false, loadedFull: false, heroIndex: 0, error: '', refreshing: false, kicked: false },
+  home: { sections: [], loading: true, loadedBuiltin: false, loadedFull: false, heroIndex: 0, error: '', refreshing: false, kicked: false, reStaleTimer: 0, reStaleDone: false },
   route: { name: 'home', params: {} },
   routeSeq: 0,
   search: null,
@@ -348,6 +348,16 @@ async function loadHomeFull(refresh = false) {
     S.home.error = '';
     S.home.loadedFull = true;
     applySources(res.sources);
+    // Cached shelves arrive instantly; when the server says they are stale it
+    // is already revalidating upstream — pull the fresh copy a moment later
+    // (once per session, so a permanently dead source cannot cause polling).
+    if (res.stale && !refresh && !S.home.reStaleDone) {
+      S.home.reStaleDone = true;
+      S.home.reStaleTimer = setTimeout(() => {
+        S.home.reStaleTimer = 0;
+        if (S.route.name === 'home') loadHomeFull(false);
+      }, 3500);
+    }
   } catch (e) {
     S.home.error = e.message || '首页加载失败';
     if (refresh) toast(S.home.error, 'warn');

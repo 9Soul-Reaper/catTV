@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -170,6 +172,10 @@ type Manager struct {
 	aggAt    time.Time
 	aggSeq   int
 
+	// on-disk home shelves (persisted across restarts, debounced writer).
+	cacheMu    sync.Mutex
+	cacheTimer *time.Timer
+
 	// automatic standby promotion is single-flight.
 	healMu      sync.Mutex
 	healRunning bool
@@ -250,6 +256,9 @@ func (m *Manager) Reload() {
 	m.mu.Lock()
 	m.entries = entries
 	m.mu.Unlock()
+	// Restore the shelves persisted by the previous session so the home page
+	// paints immediately after a restart, then revalidates in the background.
+	m.loadHomeCache()
 }
 
 // Sources returns a snapshot of source health.
@@ -280,15 +289,14 @@ func (m *Manager) find(key string) *entry {
 	return nil
 }
 
-// Home returns shelves. builtinOnly gives an instant first paint; the full
-// call waits at most ~2.2s for remote sources and serves
-// stale-while-revalidate caches on subsequent visits. Raw per-source lists are
-// merged into cross-source shelves (hero / movies / series / anime / variety /
-// latest) so the first screen reads like one catalogue instead of six
-// duplicated rows.
-func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.Section, []model.SourceStatus) {
+// Home returns shelves, source health and whether stale data was served.
+// builtinOnly gives an instant first paint; the full call waits a short
+// window for sources without any cache, and serves persisted shelves
+// immediately (stale-while-revalidate) for the rest — so a restart paints in
+// milliseconds while fresh data arrives in the background.
+func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.Section, []model.SourceStatus, bool) {
 	if builtinOnly {
-		return []model.Section{}, m.Sources()
+		return []model.Section{}, m.Sources(), false
 	}
 
 	m.mu.RLock()
@@ -296,13 +304,10 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 	copy(entries, m.entries)
 	m.mu.RUnlock()
 
-	type homeres struct {
-		idx  int
-		secs []model.Section
-	}
-	ch := make(chan homeres, len(entries))
+	ch := make(chan []model.Section, len(entries))
 	waitN := 0
 	launched := 0
+	staleUsed := false
 	var raw []model.Section
 	var all []model.MediaItem
 	appendSecs := func(secs []model.Section) {
@@ -311,7 +316,7 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 			all = append(all, s.Items...)
 		}
 	}
-	for i, e := range entries {
+	for _, e := range entries {
 		if !e.cfg.Enabled || e.cfg.Kind == "m3u" {
 			continue
 		}
@@ -325,46 +330,27 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 		e.mu.RLock()
 		fresh := e.hasCache && time.Since(e.cachedAt) < 4*time.Minute
 		cached := e.sections
+		hasCache := e.hasCache && len(cached) > 0
 		e.mu.RUnlock()
-		if fresh && !refresh {
+		if hasCache && !refresh {
 			appendSecs(cached)
+			if fresh {
+				continue
+			}
+			// Stale shelf: show it right away and revalidate off the
+			// critical path so the first paint never waits on slow sources.
+			staleUsed = true
+			m.fetchHome(e, nil)
 			continue
 		}
 		waitN++
-		go func(idx int, e *entry) {
-			if !m.acquire(ctx) {
-				return
-			}
-			defer m.release()
-			start := time.Now()
-			cctx, cancel := context.WithTimeout(context.Background(), 4200*time.Millisecond)
-			defer cancel()
-			secs, err := e.adapter.Home(cctx)
-			lat := time.Since(start).Milliseconds()
-			e.setStatus(err, lat)
-			if err != nil {
-				m.maybeHeal(e)
-			}
-			if err == nil && len(secs) > 0 {
-				for si := range secs {
-					secs[si].Items = limitItems(secs[si].Items, 12)
-				}
-				e.mu.Lock()
-				e.sections = secs
-				e.cachedAt = time.Now()
-				e.hasCache = true
-				e.mu.Unlock()
-				ch <- homeres{idx: idx, secs: secs}
-			} else {
-				ch <- homeres{idx: idx}
-			}
-		}(i, e)
+		m.fetchHome(e, ch)
 	}
 	if waitN == 0 {
 		if len(all) > 0 {
 			m.rememberAgg(all)
 		}
-		return composeHome(raw, all), m.Sources()
+		return composeHome(raw, all), m.Sources(), staleUsed
 	}
 	// Arriving sources are shown immediately; we only wait a short window so
 	// the first paint stays snappy even if one catalogue is having a bad day.
@@ -373,10 +359,10 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 	remaining := waitN
 	for remaining > 0 {
 		select {
-		case hr := <-ch:
+		case secs := <-ch:
 			remaining--
-			if len(hr.secs) > 0 {
-				appendSecs(hr.secs)
+			if len(secs) > 0 {
+				appendSecs(secs)
 			}
 		case <-timer.C:
 			remaining = 0
@@ -384,6 +370,7 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 			remaining = 0
 		}
 	}
+	stale := staleUsed || remaining > 0
 	// If responses came out of order, order shelves by source order.
 	order := map[string]int{}
 	for i, e := range entries {
@@ -399,7 +386,162 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 	if len(all) > 0 {
 		m.rememberAgg(all)
 	}
-	return composeHome(raw, all), m.Sources()
+	return composeHome(raw, all), m.Sources(), stale
+}
+
+// fetchHome pulls one source's shelves with a short timeout. A nil ch means
+// background revalidation: the result is only written into the cache.
+func (m *Manager) fetchHome(e *entry, ch chan []model.Section) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4200*time.Millisecond)
+		defer cancel()
+		if !m.acquire(ctx) {
+			if ch != nil {
+				ch <- nil
+			}
+			return
+		}
+		defer m.release()
+		start := time.Now()
+		secs, err := e.adapter.Home(ctx)
+		lat := time.Since(start).Milliseconds()
+		e.setStatus(err, lat)
+		if err != nil {
+			m.maybeHeal(e)
+		}
+		if err == nil && len(secs) > 0 {
+			for si := range secs {
+				secs[si].Items = limitItems(secs[si].Items, 12)
+			}
+			e.mu.Lock()
+			e.sections = secs
+			e.cachedAt = time.Now()
+			e.hasCache = true
+			e.mu.Unlock()
+			m.scheduleSaveHome()
+			if ch != nil {
+				ch <- secs
+			}
+			return
+		}
+		if ch != nil {
+			ch <- nil
+		}
+	}()
+}
+
+const homeShelvesFile = "home_shelves.json"
+
+type homeShelvesDoc struct {
+	SavedAt int64                      `json:"savedAt"`
+	Items   map[string]homeShelfRecord `json:"items"`
+}
+
+type homeShelfRecord struct {
+	CachedAt int64           `json:"cachedAt"`
+	Sections []model.Section `json:"sections"`
+}
+
+func (m *Manager) homeShelvesPath() string {
+	if m.st == nil || m.st.Dir() == "" {
+		return ""
+	}
+	return filepath.Join(m.st.Dir(), "cache", homeShelvesFile)
+}
+
+// loadHomeCache restores the shelves persisted by the previous session.
+func (m *Manager) loadHomeCache() {
+	p := m.homeShelvesPath()
+	if p == "" {
+		return
+	}
+	b, err := os.ReadFile(p)
+	if err != nil || len(b) == 0 {
+		return
+	}
+	var doc homeShelvesDoc
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return
+	}
+	if time.Since(time.UnixMilli(doc.SavedAt)) > 14*24*time.Hour {
+		return
+	}
+	now := time.Now()
+	for _, e := range m.entries {
+		rec, ok := doc.Items[e.cfg.Key]
+		if !ok || len(rec.Sections) == 0 {
+			continue
+		}
+		at := time.UnixMilli(rec.CachedAt)
+		if at.After(now) {
+			at = now
+		}
+		e.mu.Lock()
+		e.sections = rec.Sections
+		e.cachedAt = at
+		e.hasCache = true
+		e.mu.Unlock()
+	}
+}
+
+// scheduleSaveHome debounces writes of the home shelves to disk.
+func (m *Manager) scheduleSaveHome() {
+	m.cacheMu.Lock()
+	if m.cacheTimer == nil {
+		m.cacheTimer = time.AfterFunc(1500*time.Millisecond, func() {
+			m.cacheMu.Lock()
+			m.cacheTimer = nil
+			m.cacheMu.Unlock()
+			m.saveHomeCache()
+		})
+	}
+	m.cacheMu.Unlock()
+}
+
+func (m *Manager) saveHomeCache() {
+	p := m.homeShelvesPath()
+	if p == "" {
+		return
+	}
+	doc := homeShelvesDoc{SavedAt: time.Now().UnixMilli(), Items: map[string]homeShelfRecord{}}
+	m.mu.RLock()
+	entries := append([]*entry(nil), m.entries...)
+	m.mu.RUnlock()
+	for _, e := range entries {
+		if !e.cfg.Enabled || e.cfg.Kind == "m3u" {
+			continue
+		}
+		e.mu.RLock()
+		if e.hasCache && len(e.sections) > 0 {
+			doc.Items[e.cfg.Key] = homeShelfRecord{CachedAt: e.cachedAt.UnixMilli(), Sections: e.sections}
+		}
+		e.mu.RUnlock()
+	}
+	if len(doc.Items) == 0 {
+		return
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, p)
+}
+
+// Warm fills the home shelves (and the disk cache) right after launch so the
+// first page request is answered from memory instead of waiting on upstream.
+func (m *Manager) Warm() {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _, _ = m.Home(ctx, false, false)
+	}()
 }
 
 // Browse forwards a category/page request to one source. key == "all" (or

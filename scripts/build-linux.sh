@@ -8,7 +8,7 @@
 # Requirements: Go 1.23+, python3, tar (no dpkg-deb needed).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.0.1}"
+VERSION="${VERSION:-1.0.2}"
 ARCH="${ARCH:-amd64}"
 BIN="$ROOT/dist/catTV-${VERSION}-linux-x64"
 TAROUT="$ROOT/dist/catTV-${VERSION}-linux-x64.tar.gz"
@@ -20,9 +20,18 @@ mkdir -p "$ROOT/dist" "$WORK"
 
 echo "==> 1/4 build Linux binary (GOOS=linux GOARCH=amd64, static)"
 (cd "$ROOT/desktop/webui" && go run pack_embed.go)
-if [ ! -x "$BIN" ] || [ "${REBUILD:-0}" = "1" ]; then
-  (cd "$ROOT/desktop" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    go build -trimpath -ldflags "-s -w -buildid=" -o "$BIN" .)
+(cd "$ROOT/desktop" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -trimpath -ldflags "-s -w -buildid=" -o "$BIN" .)
+chmod +x "$BIN"
+
+# Optional UPX pass: ~65% smaller core binary (still a normal static ELF).
+UPX_BIN="${UPX_BIN:-}"
+if [ -z "$UPX_BIN" ] && command -v upx >/dev/null 2>&1; then UPX_BIN="$(command -v upx)"; fi
+if [ -z "$UPX_BIN" ] && [ -x "$ROOT/../.tools/upx/upx-5.3.1-win64/upx.exe" ]; then UPX_BIN="$ROOT/../.tools/upx/upx-5.3.1-win64/upx.exe"; fi
+if [ -n "$UPX_BIN" ]; then
+  if ! "$UPX_BIN" -q --best --lzma "$BIN"; then
+    echo "upx failed: keeping the unpacked binary" >&2
+  fi
 fi
 chmod +x "$BIN"
 
@@ -68,8 +77,8 @@ echo "在应用菜单里搜索 catTV 即可启动，或在终端执行：catTV"
 INSTALL
 chmod +x "$WORK/bundle/$PKGNAME/install.sh"
 cat > "$WORK/bundle/$PKGNAME/README.txt" <<'TXT'
-catTV 1.0.0 · Linux x64 便携包
-================================
+catTV · Linux x64 便携包
+========================
 
 运行：
   ./catTV               启动本地服务并用默认浏览器打开界面（模式类似本地 Web 应用）
