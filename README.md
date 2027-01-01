@@ -34,7 +34,7 @@
 | Linux x64（Debian/Ubuntu） | `catTV-1.0.0-linux-amd64.deb` | 3.4 MB | `sudo apt install ./catTV-1.0.0-linux-amd64.deb` |
 | 校验文件 | `SHA256SUMS.txt` | < 1 KB | 所有发布资产的 SHA-256 |
 
-> 所有安装包均由本仓库的 GitHub Actions 从当前源码现场构建并附带 SHA-256 校验；你也可以按下方「从源码构建」自行编译。
+> 所有安装包均从本仓库源码构建（本地与 GitHub Actions 使用同一套脚本，CI 每次推送都会在三端重新构建并跑健康检查），并附带 SHA-256 校验；你也可以按下方「从源码构建」自行编译。
 
 ### Windows
 
