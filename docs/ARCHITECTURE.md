@@ -262,3 +262,33 @@ Android 端没有任何第三方依赖（无 OkHttp、无 Kotlin 协程、无 An
 - `manager.go`：`Home()` 首段等待 2.2s（期间已有内容就立即返回）；若仍没有任何内容则继续等待到 6s 硬上限，避免冷启动源慢时返回空首页（前端后续重试会命中已写入的源缓存）。
 - `app.css` Theme v9：`.titlebar / .titlebar .drag-zone / .titlebar-spacer` 的 `-webkit-app-region` 改为 `no-drag !important` —— 原 `drag` 会让 Chromium 吞掉标题栏的 mousedown 事件，而 WebView2 宿主并不会因此移动窗口；`app.js` 的标题栏 mousedown 监听不再排除 `.brand`，整个标题栏（除按钮/输入/搜索框/片源胶囊/窗口按钮）均可拖动。
 - `main.go`：`StartDrag()` 通过 `wv.Dispatch` 在 UI 线程执行 `ReleaseCapture()` + `SendMessage(WM_NCLBUTTONDOWN, HTCAPTION)`（鼠标捕获属于 UI 线程，HTTP goroutine 里调用 `ReleaseCapture` 无效，DefWindowProc 移动循环会立刻退出）；`dataPath` 用 `filepath.Abs` 绝对化（WebView2 对相对用户数据目录会白屏）；新增环境变量 `CATTV_MULTI=1` 跳过单实例互斥（多实例测试用）。
+
+
+## 12. v1.0.3：画质常驻、续播根因、指针拖动、源仓扩容与 APK 签名
+
+### 12.1 进度条「松手不续播」的根因
+`player.js` 的遮罩点击监听把任何非按钮点击都当成「点击画面」调用 `togglePlay()`。拖动 `<input type="range" id="mj-seek">` 松手时浏览器会在该 input 上补发 `click`，事件冒泡到遮罩 → 刚 `play()` 又被暂停，表现就是「拉完进度条还要再点一次播放」。修复：遮罩点击监听在按钮分发之后增加 `.player-bar / .player-top / .p-pop / .p-sheet` 护栏；`seek` 的 `change` 先写 `currentTime` 再 `play()`，并保留 `seeked` 时的 `_resumeAfterSeek` 兜底。进度条可点区域由 4px 提升到 16px（CSS 背景居中 4px 轨道）。另外代理层对支持 Range 的上游正确透传 `Range / 206 / Content-Range / Accept-Ranges`，MP4 线路也能真正 seek。
+
+### 12.2 画质按钮常驻
+按钮不再 `display:none`。`bindHlsQuality()` 解析 `hls.levels`（height/bitrate），多档时菜单列出「自动 + 各档 + 码率」，选择立即 `currentLevel = idx` 并写 `mj-quality-pref`；单档 HLS / MP4 通过 `video.videoHeight` 显示当前分辨率（`360P`），菜单给出「当前线路未提供多档清晰度」提示。`video` 的 `resize` 事件同步刷新标签。
+
+### 12.3 标题栏拖动重写（指针事件 + `/api/window/move`）
+WebView2 的鼠标捕获在浏览器进程，宿主线程 `ReleaseCapture()` 无效。现在改为纯 JS 指针拖动：
+- `titlebar` 上 `pointerdown`（左键、非按钮/输入/搜索/胶囊/窗口按钮）记录屏幕坐标并向 `/api/window/state` 取窗口原点；移动超过 2px 才 `setPointerCapture` 并加 `.is-dragging`；
+- `pointermove` 计算 `(screenX - startX) * devicePixelRatio`，每帧最多一个在途 `POST /api/window/move {x,y}`（`x = 原点 + dx`）；
+- 服务端 `winCtrl.MoveTo(x,y)` 在 `mu` 保护下忽略最大化/全屏/小窗状态，`SetWindowPos(SWP_NOSIZE|NOZORDER|NOACTIVATE)` 后同步 `frame`；`Bounds()` 提供给 `/api/window/state`；
+- 拖动结束 60ms 内吞掉补发的 `click`，保证拖动品牌区不会跳回首页；未移动时不抢捕获，品牌区单击与窗口按钮保持原行为；双击空白区仍触发最大化。
+- 测试：`desktop/window_ctrl_test.go` 用真实 Win32 窗口验证 `MoveTo/Bounds` 与三种拒绝状态；`desktop/internal/server/window_test.go` 验证 `/api/window/move`、`state` 与坏 JSON；浏览器端用模拟桥验证坐标、捕获与点击抑制。
+
+### 12.4 源仓扩容与同步策略
+`presets.go` / `PresetSync.java`：`PresetVersion=6`，VOD 候选 27 组 / 32 地址（`presetEntry.Group` 同站镜像归组，同步时同组只启用最快的一个），`maxPresetVOD=15`、`maxBackupVOD=3`；直播候选 7 份按声明优先级取前 `maxPresetLive=5` 份健康列表。探针并发 12、搜索 5s / 详情 4s。同步完成后立即 `m.Warm()` 预热首页。顶栏 `updateSourcePill` 分开显示影视源与直播数量；`fallbackDetail` 的同名兜底候选上限从 6 提到 10。
+
+### 12.5 APK 签名修复
+`.gitignore` 曾排除 `android/mujian-debug.keystore`，CI 每次重新 `keytool` 生成新密钥，升级安装必然 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。现在固定证书 `android/cattv.keystore`（alias `mujian`，store/key 密码 `android`）纳入版本库，本地与 CI 共用；`build-apk.sh` 缺失 keystore 直接报错而不是新生成；`apksigner` 显式开启 v1+v2+v3，并在签名后跑 `zipalign -c -p 4` 与 `apksigner verify --print-certs`。该证书与 1.0.2 相同（SHA-256 `13:15:DD:…:2C:8D`），1.0.3 可直接覆盖 1.0.2。
+
+### 12.6 性能与体积
+- 首页 `Home()`：首段等待 1.5s，硬上限 4.5s，`launched` 上限 20；未收齐时 `stale=true` 驱动前端只补拉一次；
+- HLS：VOD 前向 20/40s、回看 15s、24MB；直播 12/24s、回看 20s、16MB；
+- CSS Theme v10：高频小浮层去掉 `backdrop-filter` 改半透明实底，`.glass` 26px / `.glass-strong` 30px，`.p-pop/.p-sheet/.suggest` 16px；
+- `main.go`：`SetMemoryLimit(32 MiB)`、`SetGCPercent(50)`，HTTP 空闲连接 32/4/30s，WebView2 只保留 4 个播放相关开关 + 失败自动回退默认参数（`newWebView` recover 后重试一次）；`proxy.go` 图片缓存阈值 180→120、保留 64 张；
+- 体积：EXE 2.72 MiB（UPX）、APK 0.44 MiB、Linux tar.gz 2.57 MiB、DEB 2.58 MiB。

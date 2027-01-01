@@ -13,7 +13,7 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 $desktop = Join-Path $root "desktop"
-if (-not $Out) { $Out = Join-Path $root "dist\catTV-1.0.2-windows-x64.exe" }
+if (-not $Out) { $Out = Join-Path $root "dist\catTV-1.0.3-windows-x64.exe" }
 elseif (-not [System.IO.Path]::IsPathRooted($Out)) { $Out = Join-Path $root $Out }
 
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {

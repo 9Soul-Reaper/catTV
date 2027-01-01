@@ -33,7 +33,7 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.2"
+const appVersion = "1.0.3"
 
 var (
 	user32               = windows.NewLazySystemDLL("user32.dll")
@@ -306,6 +306,32 @@ func (c *winCtrl) ToggleMini() bool {
 
 func (c *winCtrl) Mini() bool { return c.isMini.Load() }
 
+// Bounds reports the window rectangle in physical screen pixels.
+func (c *winCtrl) Bounds() (int, int, int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.currentRect()
+	return int(r.Left), int(r.Top), int(r.width()), int(r.height())
+}
+
+// MoveTo repositions the normal window while the page drags the titlebar.
+// Maximized / fullscreen / mini windows ignore the request.
+func (c *winCtrl) MoveTo(x, y int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isFull.Load() || c.isMini.Load() || c.isMax {
+		return false
+	}
+	r := c.currentRect()
+	w, h := r.width(), r.height()
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	_, _, _ = procSetWindowPos.Call(c.hwnd, 0, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpNoSize|swpNoZOrder|swpNoActivate)
+	c.frame = rect{Left: int32(x), Top: int32(y), Right: int32(x) + w, Bottom: int32(y) + h}
+	return true
+}
+
 // ToggleTop pins the window above other applications (always-on-top).
 // Off by default: the player only stays above other windows when the user
 // presses the pin button (or while it is in mini / fullscreen mode).
@@ -400,6 +426,7 @@ func messageBox(title, text string) {
 }
 
 func webView2Version() string {
+
 	for _, key := range []string{
 		`SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`,
 		`SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`,
@@ -416,13 +443,30 @@ func webView2Version() string {
 	return ""
 }
 
+func newWebView(dataPath string, debug bool) (wv webview2.WebView) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("webview2 init panic: %v", r)
+			wv = nil
+		}
+	}()
+	return webview2.NewWithOptions(webview2.WebViewOptions{
+		Debug:     debug,
+		AutoFocus: true,
+		DataPath:  dataPath,
+		WindowOptions: webview2.WindowOptions{
+			Title: "catTV", Width: 1380, Height: 880, Center: true,
+		},
+	})
+}
+
 func main() {
 	runtime.LockOSThread()
-	// Keep the resident footprint low and predictable: soft 64 MiB Go heap
+	// Keep the resident footprint low and predictable: soft 32 MiB Go heap
 	// ceiling and a slightly more eager GC. The heavy lifting (decoding,
 	// rendering) happens in WebView2, so the Go side stays tiny.
-	debug.SetMemoryLimit(48 << 20)
-	debug.SetGCPercent(40)
+	debug.SetMemoryLimit(32 << 20)
+	debug.SetGCPercent(50)
 	var (
 		serve   = flag.Bool("serve", false, "run headless local server without a window")
 		addr    = flag.String("addr", "", "listen address, e.g. 127.0.0.1:8799 (default: random free port)")
@@ -463,9 +507,9 @@ func run(serve bool, addr, token string, debug bool) error {
 	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		MaxIdleConns:          48,
-		MaxIdleConnsPerHost:   8,
-		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
 		ForceAttemptHTTP2:     true,
@@ -510,24 +554,15 @@ func run(serve bool, addr, token string, debug bool) error {
 	// renderer process, no background networking/sync/updater, small disk and
 	// media caches and a tighter V8 old-space cap keep msedgewebview2.exe
 	// children and the %LOCALAPPDATA% cache comfortably small.
+	// Keep only flags that directly affect playback behaviour. Long lists of
+	// Chromium switches caused some WebView2 runtime builds to crash while
+	// starting the browser process, and the memory savings were marginal
+	// compared to keeping the renderer alive on every machine.
 	args := []string{
 		"--autoplay-policy=no-user-gesture-required",
 		"--disable-background-timer-throttling",
 		"--disable-renderer-backgrounding",
 		"--disable-backgrounding-occluded-windows",
-		"--renderer-process-limit=1",
-		"--disable-background-networking",
-		"--disable-component-update",
-		"--disable-sync",
-		"--disable-extensions",
-		"--disable-default-apps",
-		"--disable-translate",
-		"--no-pings",
-		"--disable-domain-reliability",
-		"--disable-breakpad",
-		"--disk-cache-size=33554432",
-		"--media-cache-size=16777216",
-		"--js-flags=--max-old-space-size=96",
 	}
 	if prev := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"); prev != "" {
 		args = append(args, prev)
@@ -545,17 +580,20 @@ func run(serve bool, addr, token string, debug bool) error {
 	}
 	_ = os.MkdirAll(dataPath, 0o755)
 
-	wv := webview2.NewWithOptions(webview2.WebViewOptions{
-		Debug:     debug,
-		AutoFocus: true,
-		DataPath:  dataPath,
-		WindowOptions: webview2.WindowOptions{
-			Title: "catTV", Width: 1380, Height: 880, Center: true,
-		},
-	})
+	log.Printf("webview2: creating (data=%s)", dataPath)
+	wv := newWebView(dataPath, debug)
+	if wv == nil {
+		// Some WebView2 runtimes reject one of the optional browser switches.
+		// Retry once with the stock environment so the app still opens.
+		log.Printf("webview2: tuned init failed, retrying with default arguments")
+		_ = os.Unsetenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+		time.Sleep(250 * time.Millisecond)
+		wv = newWebView(dataPath, debug)
+	}
 	if wv == nil {
 		return fmt.Errorf("WebView2 初始化失败。请安装 Microsoft Edge WebView2 Runtime 后重试")
 	}
+	log.Printf("webview2: ready")
 	ctrl := newWinCtrl(wv)
 	srv.SetWindow(ctrl, webView2Version())
 	wv.Navigate(srv.URL(true))

@@ -42,6 +42,8 @@ type WindowController interface {
 	Mini() bool
 	ToggleTop() bool
 	Top() bool
+	Bounds() (x, y, w, h int)
+	MoveTo(x, y int) bool
 }
 
 // Options configures the local server.
@@ -85,7 +87,7 @@ func New(st *store.Store, mgr *source.Manager, px *proxy.Proxy, sub *subtitle.Se
 		}
 	}
 	if opt.Version == "" {
-		opt.Version = "1.0.2"
+		opt.Version = "1.0.3"
 	}
 	s := &Server{st: st, mgr: mgr, px: px, sub: sub, dm: dm, opt: opt, token: token, start: time.Now()}
 	s.static = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -451,6 +453,7 @@ func (s *Server) apiHealth(w http.ResponseWriter, r *http.Request) {
 		"os":         runtime.GOOS + "/" + runtime.GOARCH,
 		"sources":    len(s.mgr.Sources()),
 		"pid":        os.Getpid(),
+		"pageAlive":  s.alive.Load(),
 	})
 }
 
@@ -870,8 +873,19 @@ func (s *Server) apiWindow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mini": s.opt.Window.ToggleMini()})
 	case "top":
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "top": s.opt.Window.ToggleTop()})
+	case "move":
+		var body struct {
+			X int `json:"x"`
+			Y int `json:"y"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid position")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "moved": s.opt.Window.MoveTo(body.X, body.Y)})
 	case "state":
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "maximized": s.opt.Window.Maximized(), "fullscreen": s.opt.Window.Fullscreen(), "mini": s.opt.Window.Mini(), "top": s.opt.Window.Top()})
+		x, y, wd, ht := s.opt.Window.Bounds()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "maximized": s.opt.Window.Maximized(), "fullscreen": s.opt.Window.Fullscreen(), "mini": s.opt.Window.Mini(), "top": s.opt.Window.Top(), "x": x, "y": y, "width": wd, "height": ht})
 	default:
 		writeErr(w, http.StatusNotFound, "unknown window action")
 	}

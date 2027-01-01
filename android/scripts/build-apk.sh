@@ -10,9 +10,9 @@
 #   ANDROID_SDK_ROOT  Android SDK root (also accepts ANDROID_HOME)
 #   ANDROID_JAR       full path to android.jar (default: $ANDROID_SDK_ROOT/platforms/android-35/android.jar)
 #   BUILD_TOOLS       full path to a build-tools directory (default: newest under $ANDROID_SDK_ROOT/build-tools)
-#   VERSION_NAME      versionName written into the APK (default 1.0.0)
-#   VERSION_CODE      versionCode (default 1)
-#   KEYSTORE          signing keystore (default android/mujian-debug.keystore, auto-generated)
+#   VERSION_NAME      versionName written into the APK (default 1.0.3)
+#   VERSION_CODE      versionCode (default 4)
+#   KEYSTORE          signing keystore (default android/cattv.keystore, tracked in git)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,9 +21,9 @@ ROOT="$(cd "$ANDROID_DIR/.." && pwd)"
 APP="$ANDROID_DIR/app/src/main"
 BUILD="$ANDROID_DIR/build"
 
-VERSION_NAME="${VERSION_NAME:-1.0.2}"
-VERSION_CODE="${VERSION_CODE:-3}"
-KEYSTORE="${KEYSTORE:-$ANDROID_DIR/mujian-debug.keystore}"
+VERSION_NAME="${VERSION_NAME:-1.0.3}"
+VERSION_CODE="${VERSION_CODE:-4}"
+KEYSTORE="${KEYSTORE:-$ANDROID_DIR/cattv.keystore}"
 KEYSTORE_PASS="${KEYSTORE_PASS:-android}"
 KEY_ALIAS="${KEY_ALIAS:-mujian}"
 
@@ -98,15 +98,20 @@ PY
 
 echo "==> 5/5 zipalign & sign"
 if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KEYSTORE_PASS" -keypass "$KEYSTORE_PASS" \
-    -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 3650 \
-    -dname "CN=Mujian, OU=Personal, O=Mujian, L=Shanghai, ST=Shanghai, C=CN" >/dev/null 2>&1
-  echo "    generated debug keystore: $KEYSTORE"
+  echo "signing keystore not found: $KEYSTORE" >&2
+  echo "android/cattv.keystore is tracked in git — restore it instead of generating a new key," >&2
+  echo "otherwise the APK cannot be installed over an existing catTV install." >&2
+  exit 1
 fi
 "$ZIPALIGN" -f -p 4 "$BUILD/base.apk" "$BUILD/aligned.apk"
+"$ZIPALIGN" -c -p 4 "$BUILD/aligned.apk"
 OUT="$BUILD/catTV-${VERSION_NAME}-android.apk"
+# Sign with v1 + v2 + v3 so Android 7.0 through 15+ (and OEM package
+# installers that still require the JAR signature) all accept the APK.
 "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEYSTORE_PASS" \
-  --ks-key-alias "$KEY_ALIAS" --out "$OUT" "$BUILD/aligned.apk"
-"$APKSIGNER" verify "$OUT"
+  --ks-key-alias "$KEY_ALIAS" \
+  --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+  --min-sdk-version 24 --out "$OUT" "$BUILD/aligned.apk"
+"$APKSIGNER" verify --verbose --print-certs "$OUT" | head -12
 ls -lh "$OUT"
 echo "APK ready: $OUT"

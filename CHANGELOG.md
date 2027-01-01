@@ -2,6 +2,19 @@
 
 All notable changes to catTV are documented here. The format loosely follows Keep a Changelog and the project uses semantic versioning.
 
+## [1.0.3] - 2027-01-01
+
+### Fixed
+- **Quality button always present**: the control-bar button used to be hidden unless the HLS manifest exposed more than one level. It is now always visible: multi-level HLS lists every level with bitrate and switches immediately (`currentLevel`), single-level HLS / MP4 reports the current resolution and explains why there is only one level.
+- **Seek bar no longer pauses after release**: the click generated after dragging the progress bar bubbled to the player overlay and toggled play/pause right after seeking. Overlay taps now ignore the control bar / popovers, seeking resumes playback from both playing and paused states, and the seek hit area grew from 4 px to 16 px.
+- **Window drag rewritten**: dragging is driven by pointer events + `POST /api/window/move` (`SetWindowPos` on the Win32 window), because WebView2 keeps mouse capture in its own process. Pointer capture is only taken after the drag threshold so normal clicks on the brand and titlebar buttons keep working.
+- **Android APK installation failure**: the signing keystore (`android/cattv.keystore`) is now tracked in git and shared by local builds and CI (CI previously generated a fresh key per run, causing signature mismatches on upgrade). APKs are signed with v1 + v2 + v3 schemes, zipalign-verified and apksigner-verified; version 1.0.3 / versionCode 4 installs over 1.0.2.
+
+### Changed
+- **Source pack expanded**: 23 VOD site groups (32 candidate URLs, mirrors grouped) with up to **15 enabled + 3 backups**; 7 live-list candidates with the first **5** healthy lists kept. `PresetVersion = 6`; desktop and Android packs stay in sync.
+- **Faster & lighter**: home first-response window 1.5 s / 4.5 s and partial results re-fetched once; home shelves warmed right after preset sync; HLS buffers tightened (forward 30/60 s → 20/40 s, back buffer 30→15 s, 32→24 MB); small repeated frosted overlays use solid translucent fills and main glass blur reduced 34→26 px; Go heap limit 48→32 MiB, HTTP idle pool and image cache trimmed (180→120 files); WebView2 arguments reduced to four playback-critical switches with an automatic retry using stock arguments if the tuned launch fails.
+- Version bumped to 1.0.3 across desktop, Linux, Android, scripts, workflow and docs.
+
 ## [1.0.2] - 2027-01-01
 
 ### Fixed

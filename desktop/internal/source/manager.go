@@ -320,7 +320,7 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 		if !e.cfg.Enabled || e.cfg.Kind == "m3u" {
 			continue
 		}
-		if launched >= 14 {
+		if launched >= 20 {
 			break
 		}
 		if e.isDown() {
@@ -352,33 +352,35 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 		}
 		return composeHome(raw, all), m.Sources(), staleUsed
 	}
-	// Arriving sources are shown immediately; 2.2s is enough to collect the
+	// Arriving sources are shown immediately; 1.5s is enough to collect the
 	// fast ones. If NOTHING has arrived by then (cold start against slow
-	// upstreams), keep waiting up to 6s instead of returning an empty home
-	// page — an empty page made the app look broken until the user refreshed.
-	first := time.NewTimer(2200 * time.Millisecond)
-	hard := time.NewTimer(6000 * time.Millisecond)
+	// upstreams), keep waiting up to 4.5s instead of returning an empty home
+	// page. Returning early marks the result stale so the page pulls once more
+	// a few seconds later, after the remaining sources land in the cache.
+	first := time.NewTimer(1500 * time.Millisecond)
+	hard := time.NewTimer(4500 * time.Millisecond)
 	defer first.Stop()
 	defer hard.Stop()
-	remaining := waitN
-	for remaining > 0 {
+	done := 0
+collect:
+	for done < waitN {
 		select {
 		case secs := <-ch:
-			remaining--
+			done++
 			if len(secs) > 0 {
 				appendSecs(secs)
 			}
 		case <-first.C:
 			if len(all) > 0 {
-				remaining = 0
+				break collect
 			}
 		case <-hard.C:
-			remaining = 0
+			break collect
 		case <-ctx.Done():
-			remaining = 0
+			break collect
 		}
 	}
-	stale := staleUsed || remaining > 0
+	stale := staleUsed || done < waitN
 	// If responses came out of order, order shelves by source order.
 	order := map[string]int{}
 	for i, e := range entries {
@@ -666,7 +668,7 @@ func titleKey(s string) string {
 	return b.String()
 }
 
-// fallbackDetail runs a short parallel lookup of the same title on up to six
+// fallbackDetail runs a short parallel lookup of the same title on up to ten
 // other healthy sources and returns the first detail that carries playable
 // lines. The whole lookup is budgeted at ~6 seconds.
 func (m *Manager) fallbackDetail(ctx context.Context, cur *model.Detail) *model.Detail {
@@ -684,7 +686,7 @@ func (m *Manager) fallbackDetail(ctx context.Context, cur *model.Detail) *model.
 			continue
 		}
 		cands = append(cands, e)
-		if len(cands) >= 6 {
+		if len(cands) >= 10 {
 			break
 		}
 	}

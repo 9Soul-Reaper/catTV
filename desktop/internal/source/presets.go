@@ -17,48 +17,78 @@ import (
 
 // PresetVersion bumps whenever the bundled pack list or selection policy
 // changes, so existing installs refresh their curated sources on next launch.
-const PresetVersion = 5
+const PresetVersion = 6
 
 // maxPresetVOD is the number of curated on-demand sources kept enabled after
-// probing. Small on purpose: fast search, few failures, no clutter.
-const maxPresetVOD = 6
+// probing. The pool is much larger than the cap; only the fastest healthy
+// entries are enabled so 15 sources stay responsive.
+const maxPresetVOD = 15
 
 // maxBackupVOD is how many extra healthy candidates are kept disabled as a
 // warm standby pool. When an active source trips the circuit breaker the
 // manager promotes one of these automatically (see healDownSource).
 const maxBackupVOD = 3
 
+// maxPresetLive is the number of public IPTV playlists kept enabled.
+const maxPresetLive = 5
+
 // probeQuery is the well-known title every candidate must answer to qualify.
 const probeQuery = "庆余年"
 
 type presetEntry struct {
-	Name string
-	URL  string
+	Name  string
+	URL   string
+	Group string // mirrors sharing one catalogue; only one is enabled
 }
 
-// presetVODSources is a hand-picked shortlist of Apple CMS catalogues that
-// were verified live (search hit + direct m3u8/mp4 detail) at build time.
-// Every entry is re-probed on sync; dead ones fall out automatically and the
-// fastest healthy few are kept, the rest stay as disabled backup.
+// presetVODSources is a hand-picked shortlist of Apple CMS catalogues. Every
+// entry is re-probed on sync; dead ones fall out automatically and the fastest
+// healthy 15 are enabled (one per Group), the next 3 stay as disabled backup.
 var presetVODSources = []presetEntry{
-	{Name: "非凡影视", URL: "https://api.ffzyapi.com/api.php/provide/vod/"},
-	{Name: "红牛资源", URL: "https://www.hongniuzy2.com/api.php/provide/vod/"},
-	{Name: "虎牙资源", URL: "https://www.huyaapi.com/api.php/provide/vod/from/hym3u8"},
-	{Name: "360影视", URL: "https://360zy.com/api.php/provide/vod/"},
-	{Name: "金鹰资源", URL: "https://jyzyapi.com/api.php/provide/vod/"},
-	{Name: "百度资源", URL: "https://api.apibdzy.com/api.php/provide/vod/"},
-	{Name: "光速资源", URL: "https://api.guangsuapi.com/api.php/provide/vod/"},
-	{Name: "魔都资源", URL: "https://mdzyapi.com/api.php/provide/vod/"},
+	{Name: "非凡影视", URL: "https://api.ffzyapi.com/api.php/provide/vod/", Group: "ffzy"},
+	{Name: "红牛资源", URL: "https://www.hongniuzy2.com/api.php/provide/vod/", Group: "hongniu"},
+	{Name: "虎牙资源", URL: "https://www.huyaapi.com/api.php/provide/vod/from/hym3u8", Group: "huya"},
+	{Name: "360影视", URL: "https://360zyzz.com/api.php/provide/vod/", Group: "360"},
+	{Name: "360影视", URL: "https://360zy.com/api.php/provide/vod/", Group: "360"},
+	{Name: "金鹰资源", URL: "https://jyzyapi.com/api.php/provide/vod/", Group: "jinying"},
+	{Name: "百度资源", URL: "https://api.apibdzy.com/api.php/provide/vod/", Group: "baidu"},
+	{Name: "光速资源", URL: "https://api.guangsuapi.com/api.php/provide/vod/", Group: "guangsu"},
+	{Name: "魔都资源", URL: "https://mdzyapi.com/api.php/provide/vod/", Group: "modu"},
+	{Name: "如意资源", URL: "https://cj.rycjapi.com/api.php/provide/vod/", Group: "ruyi"},
+	{Name: "如意资源", URL: "https://cj.rytvapi.com/api.php/provide/vod/", Group: "ruyi"},
+	{Name: "如意资源", URL: "https://bycj.rytvapi.com/api.php/provide/vod/", Group: "ruyi"},
+	{Name: "豪华资源", URL: "https://hhzyapi.com/api.php/provide/vod/", Group: "haohua"},
+	{Name: "无尽资源", URL: "https://api.wujinapi.com/api.php/provide/vod/", Group: "wujin"},
+	{Name: "无尽资源", URL: "https://api.wujinapi.me/api.php/provide/vod/", Group: "wujin"},
+	{Name: "森林资源", URL: "https://slapibf.com/api.php/provide/vod/", Group: "senlin"},
+	{Name: "U酷资源", URL: "https://api.ukuapi88.com/api.php/provide/vod/", Group: "uku"},
+	{Name: "U酷资源", URL: "https://api.ukuapi.com/api.php/provide/vod/", Group: "uku"},
+	{Name: "极速资源", URL: "https://jszyapi.com/api.php/provide/vod/", Group: "jisu"},
+	{Name: "新浪点播", URL: "https://api.xinlangapi.com/xinlangapi.php/provide/vod/", Group: "xinlang"},
+	{Name: "索尼资源", URL: "https://suoniapi.com/api.php/provide/vod/", Group: "suoni"},
+	{Name: "暴风资源", URL: "https://bfzyapi.com/api.php/provide/vod/", Group: "baofeng"},
+	{Name: "电影天堂", URL: "https://caiji.dyttzyapi.com/api.php/provide/vod/", Group: "dytt"},
+	{Name: "速播资源", URL: "https://subocaiji.com/api.php/provide/vod/", Group: "subo"},
+	{Name: "量子资源", URL: "https://cj.lziapi.com/api.php/provide/vod/", Group: "liangzi"},
+	{Name: "1080资源", URL: "https://api.1080zyku.com/inc/api.php/provide/vod/", Group: "1080"},
+	{Name: "樱花资源", URL: "https://m3u8.apiyhzy.com/api.php/provide/vod/", Group: "yinghua"},
+	{Name: "快车资源", URL: "https://caiji.kczyapi.com/api.php/provide/vod/", Group: "kuaiche"},
+	{Name: "茅台资源", URL: "https://caiji.maotaizy.cc/api.php/provide/vod/", Group: "maotai"},
+	{Name: "iKun资源", URL: "https://ikunzyapi.com/api.php/provide/vod/", Group: "ikun"},
+	{Name: "天涯资源", URL: "https://tyyszy.com/api.php/provide/vod/", Group: "tianya"},
+	{Name: "魔爪资源", URL: "https://mozhuazy.com/api.php/provide/vod/", Group: "mozhua"},
 }
 
-// presetLiveLists: public IPTV playlists that tested reachable and populated
-// (>= 80 channels each) from ordinary broadband. Several lists are merged so
-// every channel carries multiple fallback URLs.
+// presetLiveLists: public IPTV playlists. The first five healthy lists (in
+// this priority order) are kept.
 var presetLiveLists = []presetEntry{
 	{Name: "iptv-org 中国", URL: "https://iptv-org.github.io/iptv/countries/cn.m3u"},
 	{Name: "自动测速 IPv4", URL: "https://live.zbds.top/tv/iptv4.m3u"},
 	{Name: "光年 GNTV", URL: "https://raw.githubusercontent.com/YueChan/Live/refs/heads/main/GNTV.m3u"},
+	{Name: "vbskycn IPv4", URL: "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u"},
 	{Name: "Kimentanm IPTV", URL: "https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u"},
+	{Name: "月辰 IPTV", URL: "https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u"},
+	{Name: "BurningC4 IPTV", URL: "https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u"},
 }
 
 // PresetCatalog returns a human-readable listing for the Sources screen.
@@ -71,7 +101,7 @@ func PresetCatalog() map[string]any {
 	for _, p := range presetLiveLists {
 		lives = append(lives, map[string]string{"name": p.Name, "url": p.URL})
 	}
-	return map[string]any{"version": PresetVersion, "vodConfigs": vods, "liveLists": lives, "maxVod": maxPresetVOD, "maxBackup": maxBackupVOD}
+	return map[string]any{"version": PresetVersion, "vodConfigs": vods, "liveLists": lives, "maxVod": maxPresetVOD, "maxBackup": maxBackupVOD, "maxLive": maxPresetLive}
 }
 
 // PresetStatus returns the last persisted sync status.
@@ -184,6 +214,7 @@ type vodCandidate struct {
 	api        string
 	format     string
 	searchable bool
+	group      string
 }
 
 type vodProbe struct {
@@ -211,7 +242,7 @@ func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 	out := vodProbe{cand: c}
 	cfg := model.SourceConfig{Key: "probe", Name: c.name, Kind: "cms", API: c.api, Format: c.format, Enabled: true, Searchable: true}
 	ad := NewCMS(cfg, m.client)
-	cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	start := time.Now()
 	items, err := ad.Search(cctx, probeQuery)
@@ -227,7 +258,7 @@ func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 	// A "resource" that only points at streaming-site web pages (iqiyi.com,
 	// youku.com …) cannot be played by the player. Check the first hit's
 	// detail and insist on at least one direct m3u8/mp4 stream.
-	dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
+	dctx, dcancel := context.WithTimeout(ctx, 4*time.Second)
 	d, derr := ad.Detail(dctx, items[0].VodID)
 	dcancel()
 	if derr != nil || d == nil || !hasDirectStream(d) {
@@ -297,7 +328,15 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 			continue
 		}
 		seenAPI[low] = true
-		candidates = append(candidates, vodCandidate{name: src.Name, api: api, format: "json", searchable: true})
+		group := src.Group
+		if group == "" {
+			if u, err := url.Parse(api); err == nil {
+				group = strings.ToLower(u.Hostname())
+			} else {
+				group = low
+			}
+		}
+		candidates = append(candidates, vodCandidate{name: src.Name, api: api, format: "json", searchable: true, group: group})
 	}
 	if len(candidates) == 0 {
 		status.State = "error"
@@ -309,7 +348,7 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 
 	// ---------- 2) probe candidates in parallel ----------
 	probes := make([]vodProbe, len(candidates))
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, 12)
 	var wg sync.WaitGroup
 	for i := range candidates {
 		wg.Add(1)
@@ -344,6 +383,7 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 	}
 	var picked, backup []pickedVod
 	usedHost := map[string]bool{}
+	usedGroup := map[string]bool{}
 	reachable := 0
 	for _, p := range probes {
 		if p.ok {
@@ -360,7 +400,15 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 		if usedHost[host] {
 			continue
 		}
+		group := p.cand.group
+		if group == "" {
+			group = host
+		}
+		if usedGroup[group] {
+			continue
+		}
 		usedHost[host] = true
+		usedGroup[group] = true
 		if len(picked) < maxPresetVOD {
 			picked = append(picked, pickedVod{cand: p.cand, latency: p.latency})
 		} else if len(backup) < maxBackupVOD {
@@ -416,6 +464,10 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 			if liveNotes[i] != "" {
 				status.Details = append(status.Details, liveNotes[i])
 			}
+			continue
+		}
+		if len(pickedLive) >= maxPresetLive {
+			status.Details = append(status.Details, fmt.Sprintf("直播列表「%s」可用（%d 频道），已超出 %d 个上限", lp.name, lp.chans, maxPresetLive))
 			continue
 		}
 		pickedLive = append(pickedLive, lp)
@@ -509,6 +561,9 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 		return status, err
 	}
 	m.Reload()
+	// Right after a (re)sync the home shelves are empty; warm them in the
+	// background so opening the app right away paints from cache.
+	m.Warm()
 
 	// Seed health status for the freshly probed sources so the UI shows real
 	// latencies without waiting for another round of requests.

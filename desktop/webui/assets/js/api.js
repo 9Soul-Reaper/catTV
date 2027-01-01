@@ -123,8 +123,8 @@ export const api = {
   presetSync() { return request('/api/presets/sync', { method: 'POST', body: {} }); },
 
   // Window controls (no-op 501 in headless mode)
-  async window(action) {
-    try { return await request(`/api/window/${action}`, { method: 'POST', body: {} }); }
+  async window(action, body = {}) {
+    try { return await request(`/api/window/${action}`, { method: 'POST', body }); }
     catch (e) { if (e.status === 501) return { ok: false, headless: true }; throw e; }
   },
 };

@@ -34,31 +34,60 @@ import java.util.concurrent.TimeUnit;
 public final class PresetSync {
     private PresetSync() {}
 
-    public static final int VERSION = 5;
-    private static final int MAX_VOD = 6;
+    public static final int VERSION = 6;
+    private static final int MAX_VOD = 15;
     private static final int MAX_BACKUP = 3;
+    private static final int MAX_LIVE = 5;
     private static final String PROBE_QUERY = "庆余年";
 
     private static volatile boolean running = false;
 
     // Verified live at build time (search hits + direct streams). Re-probed on
-    // every sync; dead ones drop out automatically.
+    // every sync; dead ones drop out automatically. Third column groups
+    // mirrors of one catalogue so only one mirror is enabled.
     private static final String[][] VOD_CONFIGS = {
-            {"非凡影视", "https://api.ffzyapi.com/api.php/provide/vod/"},
-            {"红牛资源", "https://www.hongniuzy2.com/api.php/provide/vod/"},
-            {"虎牙资源", "https://www.huyaapi.com/api.php/provide/vod/from/hym3u8"},
-            {"360影视", "https://360zy.com/api.php/provide/vod/"},
-            {"金鹰资源", "https://jyzyapi.com/api.php/provide/vod/"},
-            {"百度资源", "https://api.apibdzy.com/api.php/provide/vod/"},
-            {"光速资源", "https://api.guangsuapi.com/api.php/provide/vod/"},
-            {"魔都资源", "https://mdzyapi.com/api.php/provide/vod/"}
+            {"非凡影视", "https://api.ffzyapi.com/api.php/provide/vod/", "ffzy"},
+            {"红牛资源", "https://www.hongniuzy2.com/api.php/provide/vod/", "hongniu"},
+            {"虎牙资源", "https://www.huyaapi.com/api.php/provide/vod/from/hym3u8", "huya"},
+            {"360影视", "https://360zyzz.com/api.php/provide/vod/", "360"},
+            {"360影视", "https://360zy.com/api.php/provide/vod/", "360"},
+            {"金鹰资源", "https://jyzyapi.com/api.php/provide/vod/", "jinying"},
+            {"百度资源", "https://api.apibdzy.com/api.php/provide/vod/", "baidu"},
+            {"光速资源", "https://api.guangsuapi.com/api.php/provide/vod/", "guangsu"},
+            {"魔都资源", "https://mdzyapi.com/api.php/provide/vod/", "modu"},
+            {"如意资源", "https://cj.rycjapi.com/api.php/provide/vod/", "ruyi"},
+            {"如意资源", "https://cj.rytvapi.com/api.php/provide/vod/", "ruyi"},
+            {"如意资源", "https://bycj.rytvapi.com/api.php/provide/vod/", "ruyi"},
+            {"豪华资源", "https://hhzyapi.com/api.php/provide/vod/", "haohua"},
+            {"无尽资源", "https://api.wujinapi.com/api.php/provide/vod/", "wujin"},
+            {"无尽资源", "https://api.wujinapi.me/api.php/provide/vod/", "wujin"},
+            {"森林资源", "https://slapibf.com/api.php/provide/vod/", "senlin"},
+            {"U酷资源", "https://api.ukuapi88.com/api.php/provide/vod/", "uku"},
+            {"U酷资源", "https://api.ukuapi.com/api.php/provide/vod/", "uku"},
+            {"极速资源", "https://jszyapi.com/api.php/provide/vod/", "jisu"},
+            {"新浪点播", "https://api.xinlangapi.com/xinlangapi.php/provide/vod/", "xinlang"},
+            {"索尼资源", "https://suoniapi.com/api.php/provide/vod/", "suoni"},
+            {"暴风资源", "https://bfzyapi.com/api.php/provide/vod/", "baofeng"},
+            {"电影天堂", "https://caiji.dyttzyapi.com/api.php/provide/vod/", "dytt"},
+            {"速播资源", "https://subocaiji.com/api.php/provide/vod/", "subo"},
+            {"量子资源", "https://cj.lziapi.com/api.php/provide/vod/", "liangzi"},
+            {"1080资源", "https://api.1080zyku.com/inc/api.php/provide/vod/", "1080"},
+            {"樱花资源", "https://m3u8.apiyhzy.com/api.php/provide/vod/", "yinghua"},
+            {"快车资源", "https://caiji.kczyapi.com/api.php/provide/vod/", "kuaiche"},
+            {"茅台资源", "https://caiji.maotaizy.cc/api.php/provide/vod/", "maotai"},
+            {"iKun资源", "https://ikunzyapi.com/api.php/provide/vod/", "ikun"},
+            {"天涯资源", "https://tyyszy.com/api.php/provide/vod/", "tianya"},
+            {"魔爪资源", "https://mozhuazy.com/api.php/provide/vod/", "mozhua"}
     };
 
     private static final String[][] LIVE_LISTS = {
             {"iptv-org 中国", "https://iptv-org.github.io/iptv/countries/cn.m3u"},
             {"自动测速 IPv4", "https://live.zbds.top/tv/iptv4.m3u"},
             {"光年 GNTV", "https://raw.githubusercontent.com/YueChan/Live/refs/heads/main/GNTV.m3u"},
-            {"Kimentanm IPTV", "https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u"}
+            {"vbskycn IPv4", "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u"},
+            {"Kimentanm IPTV", "https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u"},
+            {"月辰 IPTV", "https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u"},
+            {"BurningC4 IPTV", "https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u"}
     };
 
     private static final String[] JUNK_NAMES = {"伦理", "成人", "情色", "18禁", "福利", "国产自拍", "午夜"};
@@ -123,7 +152,7 @@ public final class PresetSync {
     }
 
     private static class Candidate {
-        String name, api, format;
+        String name, api, format, group;
         boolean searchable = true;
         boolean ok = false;
         int items = 0;
@@ -152,6 +181,7 @@ public final class PresetSync {
             seenApi.add(lower);
             Candidate c = new Candidate();
             c.name = cfgEntry[0]; c.api = api; c.format = "json"; c.searchable = true;
+            c.group = cfgEntry.length > 2 ? cfgEntry[2] : "";
             candidates.add(c);
         }
         if (candidates.isEmpty()) {
@@ -166,7 +196,7 @@ public final class PresetSync {
         try { details.put("从 " + candidates.size() + " 个精选候选中实测筛选（探针片名：" + PROBE_QUERY + "）"); } catch (Exception ignored) {}
 
         // ---------- 2) probe candidates in parallel ----------
-        int threads = Math.min(8, candidates.size());
+        int threads = Math.min(10, candidates.size());
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         for (final Candidate c : candidates) {
             pool.submit(() -> {
@@ -196,6 +226,7 @@ public final class PresetSync {
         List<Candidate> picked = new ArrayList<>();
         List<Candidate> backup = new ArrayList<>();
         Set<String> usedHost = new HashSet<>();
+        Set<String> usedGroup = new HashSet<>();
         int reachable = 0;
         for (Candidate c : candidates) {
             if (c.ok) reachable++;
@@ -203,6 +234,8 @@ public final class PresetSync {
             String host = "";
             try { host = new URL(c.api).getHost().toLowerCase(); } catch (Exception ignored) {}
             if (host.isEmpty() || !usedHost.add(host)) continue;
+            String group = (c.group == null || c.group.isEmpty()) ? host : c.group;
+            if (!usedGroup.add(group)) continue;
             if (picked.size() < MAX_VOD) picked.add(c);
             else if (backup.size() < MAX_BACKUP) backup.add(c);
         }
@@ -243,8 +276,8 @@ public final class PresetSync {
             });
         }
         lpool.shutdown();
-        List<LivePick> pickedLive = new ArrayList<>();
-        long ldeadline = System.currentTimeMillis() + 22000;
+        List<LivePick> healthyLive = new ArrayList<>();
+        long ldeadline = System.currentTimeMillis() + 24000;
         for (int i = 0; i < LIVE_LISTS.length; i++) {
             long left = ldeadline - System.currentTimeMillis();
             if (left <= 0) break;
@@ -252,8 +285,20 @@ public final class PresetSync {
                 Future<LivePick> f = lecs.poll(left, TimeUnit.MILLISECONDS);
                 if (f == null) break;
                 LivePick lp = f.get();
-                if (lp != null) pickedLive.add(lp);
+                if (lp != null) healthyLive.add(lp);
             } catch (Exception e) { break; }
+        }
+        // Keep the first MAX_LIVE healthy lists in declared priority order.
+        List<LivePick> pickedLive = new ArrayList<>();
+        for (String[] lv : LIVE_LISTS) {
+            for (LivePick lp : healthyLive) {
+                if (lp.name == null || !lp.name.equals(lv[0])) continue;
+                if (pickedLive.size() < MAX_LIVE) pickedLive.add(lp);
+                else {
+                    synchronized (details) { try { details.put("直播列表「" + lp.name + "」可用（" + lp.chans + " 频道），超出 " + MAX_LIVE + " 个上限"); } catch (Exception ignored) {} }
+                }
+                break;
+            }
         }
 
         // ---------- 4) assemble the new source list ----------

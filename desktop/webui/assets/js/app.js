@@ -8,7 +8,7 @@ import {
 import { api, imageURL, posterURL, backdropURL, playableURL } from './api.js';
 import { Player } from './player.js';
 
-const APP_VERSION = '1.0.2';
+const APP_VERSION = '1.0.3';
 const ACCENTS = ['cinnabar', 'pine', 'indigo', 'ochre'];
 const LANGS = [
   { id: 'zh-cn', label: '简体中文' },
@@ -218,10 +218,13 @@ function buildShell() {
 function updateSourcePill() {
   const el = $('#source-pill'); if (!el) return;
   const enabled = S.sources.filter(s => s.enabled !== false);
+  const vodCount = enabled.filter(s => s.kind !== 'm3u').length;
+  const liveCount = enabled.filter(s => s.kind === 'm3u').length;
   const ready = enabled.filter(s => s.state === 'ready').length;
   const errs = enabled.filter(s => s.state === 'error').length;
   const dot = !enabled.length ? 'idle' : errs && !ready ? 'err' : (ready > 0 ? 'ok' : 'idle');
-  el.innerHTML = `<span class="dot ${dot}"></span><span class="sp-text">${enabled.length} 个片源${ready ? ` · ${ready} 在线` : ''}</span>`;
+  const liveText = liveCount ? ` · ${liveCount} 直播` : '';
+  el.innerHTML = `<span class="dot ${dot}"></span><span class="sp-text">${vodCount} 个影视源${liveText}${ready ? ` · ${ready} 在线` : ''}</span>`;
   el.title = enabled.map(s => `${s.name}：${stateLabel(s)}`).join('\n') || '片源管理';
 }
 
@@ -2476,16 +2479,98 @@ function bindEvents() {
   });
 
   // Titlebar drag + double click maximize.
+  // Window dragging is driven from JS pointer events and POST /api/window/move
+  // because WebView2 keeps mouse capture in its own process, so neither
+  // -webkit-app-region nor ReleaseCapture/WM_NCLBUTTONDOWN can move the window.
   const titlebar = $('#titlebar');
-  titlebar?.addEventListener('mousedown', e => {
-    if (e.button !== 0) return;
-    if (e.target.closest('button, input, .search-slot, .source-pill, .window-controls')) return;
-    api.window('drag').catch(() => {});
-  });
-  titlebar?.addEventListener('dblclick', e => {
-    if (e.target.closest('button, input, .brand, .search-slot, .source-pill, .window-controls')) return;
-    api.window('maximize').catch(() => {});
-  });
+  if (titlebar) {
+    let drag = null;
+    let moveRaf = 0;
+    let moveInFlight = false;
+    let pendingPos = null;
+    let lastSent = { x: NaN, y: NaN };
+    let suppressClick = false;
+
+    const flushMove = () => {
+      moveRaf = 0;
+      if (!pendingPos || moveInFlight) return;
+      const pos = pendingPos;
+      pendingPos = null;
+      if (pos.x === lastSent.x && pos.y === lastSent.y) return;
+      lastSent = pos;
+      moveInFlight = true;
+      api.window('move', pos).catch(() => {}).finally(() => {
+        moveInFlight = false;
+        if (pendingPos && !moveRaf) moveRaf = requestAnimationFrame(flushMove);
+      });
+    };
+    const queueMove = () => {
+      if (!drag || !drag.ready || !drag.moved) return;
+      const dpr = window.devicePixelRatio || 1;
+      pendingPos = {
+        x: Math.round(drag.ox + drag.dx * dpr),
+        y: Math.round(drag.oy + drag.dy * dpr),
+      };
+      if (!moveRaf) moveRaf = requestAnimationFrame(flushMove);
+    };
+    const endDrag = e => {
+      if (!drag || (e && e.pointerId !== undefined && e.pointerId !== drag.id)) return;
+      const moved = drag.moved;
+      drag = null;
+      pendingPos = null;
+      titlebar.classList.remove('is-dragging');
+      if (moved) {
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 60);
+      }
+    };
+
+    titlebar.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      if (e.target.closest('button, input, a, .search-slot, .source-pill, .window-controls, .history-nav')) return;
+      if (!S.windowMode) return; // browser / headless preview has no native window
+      const id = e.pointerId;
+      drag = { id, sx: e.screenX, sy: e.screenY, dx: 0, dy: 0, ox: 0, oy: 0, moved: false, ready: false };
+      // Do not capture on pointerdown: capturing retargets the click event to
+      // the titlebar and breaks normal clicks on the brand / buttons. Capture
+      // only once the pointer has actually moved past the drag threshold.
+      api.window('state').then(st => {
+        if (!drag || drag.id !== id) return;
+        if (st && st.ok !== false) {
+          drag.ox = Number(st.x) || 0;
+          drag.oy = Number(st.y) || 0;
+          drag.ready = true;
+          queueMove();
+        }
+      }).catch(() => {});
+    });
+    titlebar.addEventListener('pointermove', e => {
+      if (!drag || e.pointerId !== drag.id) return;
+      drag.dx = e.screenX - drag.sx;
+      drag.dy = e.screenY - drag.sy;
+      if (!drag.moved) {
+        if (Math.abs(drag.dx) + Math.abs(drag.dy) < 2) return;
+        drag.moved = true;
+        titlebar.classList.add('is-dragging');
+        try { titlebar.setPointerCapture(drag.id); } catch {}
+      }
+      e.preventDefault();
+      queueMove();
+    });
+    titlebar.addEventListener('pointerup', endDrag);
+    titlebar.addEventListener('pointercancel', endDrag);
+    titlebar.addEventListener('lostpointercapture', endDrag);
+    titlebar.addEventListener('click', e => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
+    titlebar.addEventListener('dblclick', e => {
+      if (e.target.closest('button, input, .brand, .search-slot, .source-pill, .window-controls')) return;
+      api.window('maximize').catch(() => {});
+    });
+  }
 
   // Focus hygiene: Chromium keeps focus on inputs/buttons after clicks, which
   // made Space/F/arrows type into an invisible field or re-trigger a button.

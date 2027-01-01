@@ -82,53 +82,75 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 
 `desktop/internal/source/presets.go` 与 `Android PresetSync.java` 维护同一份清单。目标不是「多」，而是**少、快、干净**：只从人工白名单里挑实测能搜、能给直链、响应快的少量源，不再抓任意 TVBox 聚合站。
 
-**点播候选（8 个，均于 2027-01 实测通过「庆余年」搜索与详情直链校验）**
+**点播候选（27 组 / 32 个地址，镜像同组只启用一个）**
 
-| 名称 | 地址 |
-| --- | --- |
-| 非凡影视 | `https://api.ffzyapi.com/api.php/provide/vod/` |
-| 红牛资源 | `https://www.hongniuzy2.com/api.php/provide/vod/` |
-| 虎牙资源 | `https://www.huyaapi.com/api.php/provide/vod/from/hym3u8` |
-| 360影视 | `https://360zy.com/api.php/provide/vod/` |
-| 金鹰资源 | `https://jyzyapi.com/api.php/provide/vod/` |
-| 百度资源 | `https://api.apibdzy.com/api.php/provide/vod/` |
-| 光速资源 | `https://api.guangsuapi.com/api.php/provide/vod/` |
-| 魔都资源 | `https://mdzyapi.com/api.php/provide/vod/` |
+| 组 | 名称 | 主地址 | 镜像 / 备用地址 |
+| --- | --- | --- | --- |
+| ffzy | 非凡影视 | `https://api.ffzyapi.com/api.php/provide/vod/` | — |
+| hongniu | 红牛资源 | `https://www.hongniuzy2.com/api.php/provide/vod/` | — |
+| huya | 虎牙资源 | `https://www.huyaapi.com/api.php/provide/vod/from/hym3u8` | — |
+| 360 | 360影视 | `https://360zyzz.com/api.php/provide/vod/` | `https://360zy.com/api.php/provide/vod/` |
+| jinying | 金鹰资源 | `https://jyzyapi.com/api.php/provide/vod/` | — |
+| baidu | 百度资源 | `https://api.apibdzy.com/api.php/provide/vod/` | — |
+| guangsu | 光速资源 | `https://api.guangsuapi.com/api.php/provide/vod/` | — |
+| modu | 魔都资源 | `https://mdzyapi.com/api.php/provide/vod/` | — |
+| ruyi | 如意资源 | `https://cj.rycjapi.com/api.php/provide/vod/` | `https://cj.rytvapi.com/...`、`https://bycj.rytvapi.com/...` |
+| haohua | 豪华资源 | `https://hhzyapi.com/api.php/provide/vod/` | — |
+| wujin | 无尽资源 | `https://api.wujinapi.com/api.php/provide/vod/` | `https://api.wujinapi.me/...` |
+| senlin | 森林资源 | `https://slapibf.com/api.php/provide/vod/` | — |
+| uku | U酷资源 | `https://api.ukuapi88.com/api.php/provide/vod/` | `https://api.ukuapi.com/...` |
+| jisu | 极速资源 | `https://jszyapi.com/api.php/provide/vod/` | — |
+| xinlang | 新浪点播 | `https://api.xinlangapi.com/xinlangapi.php/provide/vod/` | — |
+| suoni | 索尼资源 | `https://suoniapi.com/api.php/provide/vod/` | — |
+| baofeng | 暴风资源 | `https://bfzyapi.com/api.php/provide/vod/` | — |
+| dytt | 电影天堂 | `https://caiji.dyttzyapi.com/api.php/provide/vod/` | — |
+| subo | 速播资源 | `https://subocaiji.com/api.php/provide/vod/` | — |
+| liangzi | 量子资源 | `https://cj.lziapi.com/api.php/provide/vod/` | — |
+| 1080 | 1080资源 | `https://api.1080zyku.com/inc/api.php/provide/vod/` | — |
+| yinghua | 樱花资源 | `https://m3u8.apiyhzy.com/api.php/provide/vod/` | — |
+| kuaiche | 快车资源 | `https://caiji.kczyapi.com/api.php/provide/vod/` | — |
+| maotai | 茅台资源 | `https://caiji.maotaizy.cc/api.php/provide/vod/` | — |
+| ikun | iKun资源 | `https://ikunzyapi.com/api.php/provide/vod/` | — |
+| tianya | 天涯资源 | `https://tyyszy.com/api.php/provide/vod/` | — |
+| mozhua | 魔爪资源 | `https://mozhuazy.com/api.php/provide/vod/` | — |
 
-> 早期版本里的 13 个候选中 9 个已失效（Cloudflare 拦截 / 超时 / 不支持搜索），v1.0.0 已全部替换为实测可用集合。早期版本还会拉公开 TVBox 聚合目录并把前 N 个站点全部导入（会混入擦边内容站），已弃用并会清理残留。
+> 资源站会频繁换域名或关停，所以候选池故意大于名额：每次同步都会重新实测，失效的自动淘汰、新镜像自动补位；同一组的多个镜像只启用最快的一个，避免重复内容。早期版本里那批已失效的聚合站与旧 TVBox 目录导入早已清理。
 
-**直播列表（实测可用则导入，最多 4 份）**
+**直播候选（7 份，按优先级取前 5 份实测可用列表）**
 
-| 名称 | 地址 |
-| --- | --- |
-| iptv-org 中国 | `https://iptv-org.github.io/iptv/countries/cn.m3u` |
-| 自动测速 IPv4 | `https://live.zbds.top/tv/iptv4.m3u` |
-| 光年 GNTV | `https://raw.githubusercontent.com/YueChan/Live/refs/heads/main/GNTV.m3u` |
-| Kimentanm IPTV | `https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u` |
+| 优先级 | 名称 | 地址 |
+| --- | --- | --- |
+| 1 | iptv-org 中国 | `https://iptv-org.github.io/iptv/countries/cn.m3u` |
+| 2 | 自动测速 IPv4 | `https://live.zbds.top/tv/iptv4.m3u` |
+| 3 | 光年 GNTV | `https://raw.githubusercontent.com/YueChan/Live/refs/heads/main/GNTV.m3u` |
+| 4 | vbskycn IPv4 | `https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u` |
+| 5 | Kimentanm IPTV | `https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u` |
+| 6 | 月辰 IPTV | `https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u` |
+| 7 | BurningC4 IPTV | `https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u` |
 
-筛选流程（Windows / Android 一致，`PresetVersion = 5`，`maxPresetVOD = 6`，`maxBackupVOD = 3`）：
+筛选流程（Windows / Android 一致，`PresetVersion = 6`，`maxPresetVOD = 15`，`maxBackupVOD = 3`，`maxPresetLive = 5`）：
 
 ```text
-候选 = 白名单 8 个 CMS（按 API 去重）
-  → 并发 8 路实测每个候选（6 秒超时）：
+候选 = 白名单 32 个 CMS 地址（按 API 去重，同 Group 镜像归组）
+  → 并发 12 路实测每个候选（搜索 5 秒 / 详情 4 秒超时）：
        GET api?ac=videolist&wd=庆余年&pg=1
        ① 解析出的影片条目（已过内容过滤）必须 ≥ 3
        ② 取第一条命中 → 调详情接口 → 播放地址里必须至少有一条
           .m3u8 / .mp4 / .flv / .mkv 直链（纯网页落地页判不合格）
-  → 通过的按延迟升序排序（同一主机只留一个）：
-       前 6 个 → 启用（enabled=true）
+  → 通过的按延迟升序排序（同一主机、同一组各只留一个）：
+       前 15 个 → 启用（enabled=true）
        其余（最多 3 个）→ 备源（enabled=false，带「备用」标签）
-  → 直播列表并行拉取（20 秒超时），解析出 ≥20 个频道才算成功，最多 4 份
+  → 直播列表并行拉取（20 秒超时），解析出 ≥20 个频道才算成功，按优先级取前 5 份
   → 若本轮 0 个点播源通过：保留现有配置，只记录 error 状态
   → 写入前清理：全部旧 preset 源 + 旧版 TVBox 聚合残留（key 以 preset-cat- 开头、名称含「刺桐」等）
   → 写 preset 状态（state / syncedAt / totalPresetVod / backupVod / totalPresetLive / details）
+  → 同步完成后立即在后台预热首页货架
 ```
 
-实测结果（2027-01，Windows，干净数据目录 + 已同步目录）：
+实测结果（2027-01，Windows）：
 
-- 8 个候选中 6–7 个健康 → 启用 6 个点播源 + 1 个备用源；直播 2–3 份（iptv-org 中国 167、自动测速 IPv4 296、Kimentanm 122；GitHub 列表在部分网络下超时属正常，会在下次同步重试）。
-- 首页聚合冷启动约 1.0 秒（2.2 秒窗口内先到先显示），命中缓存后约 10ms。
-- 发现页「全部片源 · 电影」跨源聚合 22 部（冷 6 秒，热后 1–2 秒）；动漫 20 部约 0.7 秒。
+- 2027-01-01 在受限网络（只能访问部分海外 CDN）实测 32 个候选中 14 个健康、去重后 12 个影视源启用，5 份直播列表全部通过（iptv-org 中国 167、自动测速 IPv4 300、光年 GNTV 160、vbskycn IPv4 300、Kimentanm 122；另有 BurningC4 58 个频道因超出 5 份上限留作下次替补）。在可正常访问国内资源站的网络下，候选池按延迟填满 15 个名额并保留最多 3 个备用。
+- 首页聚合冷启动先到先显示（1.5 秒窗口），未收齐时返回 `stale=true` 让前端补拉一次；同步完成后磁盘缓存命中约 0–10ms。
 - 自动熔断测试：某源连续 2 次请求失败后状态变为 `down` 并进入 4 分钟冷却；后台探针验证备用源可用后将其启用、故障源置为停用。
 
 ### 3.1 内容过滤（`content_filter.go` / `ContentFilter.java`）

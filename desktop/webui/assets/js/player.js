@@ -107,7 +107,7 @@ export class Player {
     this.miniFloating = false;
     this.pipActive = false;
     this.pinned = false;
-    this.quality = { levels: [], index: -1, auto: true };
+    this.quality = { levels: [], index: -1, auto: true, activeLabel: '', h: 0 };
     this._wasPlayingBeforeSeek = false;
     this.triedLines = new Set();
     this.autoSwitching = false;
@@ -335,7 +335,7 @@ export class Player {
           <button class="p-btn" data-p="prev" id="mj-prev" title="上一集">${icon('skip-back', 18)}</button>
           <button class="p-btn" data-p="next" id="mj-next" title="下一集">${icon('skip-forward', 18)}</button>
           <div class="p-spacer"></div>
-          <button class="p-btn p-btn-label is-auto" data-p="quality" id="mj-quality" title="画质" style="display:none">自动</button>
+          <button class="p-btn p-btn-label" data-p="quality" id="mj-quality" title="画质">画质</button>
           <button class="p-btn p-btn-label p-hide-sm" data-p="speed" id="mj-speed" title="播放倍速">1.0×</button>
           <div class="p-divider p-hide-sm"></div>
           <button class="p-btn" data-p="sheet-danmaku" id="mj-dmbtn" title="弹幕 (D)">${icon('message', 19)}</button>
@@ -382,6 +382,10 @@ export class Player {
         return;
       }
       if (e.target.closest('.p-sheet')) return;
+      // Clicks inside the control bar / popovers / sheets are never a
+      // play-pause tap. Without this guard, releasing a seek-bar drag
+      // bubbled to the overlay and paused the video right after seeking.
+      if (e.target.closest('.player-bar, .player-top, .p-pop, .p-sheet')) return;
       if (e.target.closest('.player-center') && e.target.closest('.p-error-card')) return;
       if (!this.sheet) this.togglePlay();
     });
@@ -411,6 +415,7 @@ export class Player {
     v.addEventListener('ended', () => this.onEnded());
     v.addEventListener('error', () => { if (!this.closed && this.video && this.video.error) this.handleError(`媒体错误（${this.video.error.code || '未知'}）`); });
     v.addEventListener('volumechange', () => this.syncVolumeUI());
+    v.addEventListener('resize', () => { this.updateQualityButton(); if (this.qualityMenuOpen) this.renderQualityMenu(); });
     v.addEventListener('ratechange', () => { const el = o.querySelector('#mj-speed'); if (el) el.textContent = `${Number(v.playbackRate.toFixed(2))}×`; });
     const seek = o.querySelector('#mj-seek');
     const previewSeek = () => {
@@ -430,11 +435,13 @@ export class Player {
     seek.addEventListener('change', () => {
       const t = previewSeek();
       if (t === null) return;
-      try { v.currentTime = t; } catch {}
       this._resumeAfterSeek = true;
+      try { v.currentTime = t; } catch {}
       if (!this.isError) {
         const p = v.play();
         if (p && p.catch) p.catch(() => { this.setStatus(`已定位到 ${fmtTime(t)}，按空格继续播放`, 1600); });
+      } else {
+        this.setStatus(`已定位到 ${fmtTime(t)}`, 1200);
       }
       this.showControls(); this.scheduleIdle();
     });
@@ -604,9 +611,10 @@ export class Player {
     this.setStatus(`播放速度 ${next}×`, 1400);
   }
 
-  // ---------- quality (HLS levels) ----------
+  // ---------- quality (HLS levels + single-source resolution) ----------
   setQualityLevels(levels, activeIdx = -1, auto = true) {
-    this.quality = { levels: levels || [], index: activeIdx, auto, activeLabel: '' };
+    const h = this.quality?.h || 0;
+    this.quality = { levels: levels || [], index: activeIdx, auto, activeLabel: '', h };
     this.updateQualityButton();
     if (this.qualityMenuOpen) this.renderQualityMenu();
   }
@@ -617,7 +625,9 @@ export class Player {
 
   // Called once hls.js has parsed the manifest: exposes the level list,
   // restores the user's preference (auto / fixed height) and keeps the
-  // quality button in sync with what is actually playing.
+  // quality button in sync with what is actually playing. The button is
+  // always visible — for single-bitrate / MP4 lines the menu reports the
+  // current source resolution instead of silently hiding the control.
   bindHlsQuality(hls) {
     if (!hls) { this.setQualityLevels([]); return; }
     const raw = Array.isArray(hls.levels) ? hls.levels : [];
@@ -629,14 +639,12 @@ export class Player {
       label: qualityLabel(l),
     })).filter(l => l.height > 0 || l.bitrate > 0);
     this.setQualityLevels(levels, -1, true);
-    const btn = this.overlay?.querySelector('#mj-quality');
-    if (btn) btn.style.display = levels.length > 1 ? '' : 'none';
     if (levels.length > 1) {
       const pref = this.savedQualityPref();
       if (pref && pref !== 'auto') {
         const target = levels.find(l => String(l.height) === String(pref) || l.label === pref);
         if (target) {
-          try { hls.nextLevel = target.index; } catch {}
+          try { hls.currentLevel = target.index; } catch {}
           this.quality.auto = false;
           this.quality.index = target.index;
           this.updateQualityButton();
@@ -658,26 +666,45 @@ export class Player {
     }
   }
 
+  currentResolutionLabel() {
+    const h = (this.video && this.video.videoHeight) || this.quality.h || 0;
+    if (h >= 360) return `${Math.round(h)}P`;
+    return '';
+  }
+
   updateQualityButton() {
     const btn = this.overlay?.querySelector('#mj-quality');
     if (!btn) return;
     const q = this.quality;
-    if (!q.levels.length || q.levels.length < 2) { btn.style.display = 'none'; return; }
-    btn.style.display = '';
-    let text = '自动';
-    if (!q.auto && q.index >= 0 && q.levels[q.index]) text = q.levels[q.index].label;
-    else if (q.auto && q.activeLabel) text = `自动·${q.activeLabel}`;
+    const res = this.currentResolutionLabel();
+    if (res) q.h = Number(res.replace(/\D/g, '')) || q.h;
+    let text = '画质';
+    let auto = true;
+    if (q.levels.length > 1) {
+      if (!q.auto && q.index >= 0 && q.levels[q.index]) {
+        text = q.levels[q.index].label;
+        auto = false;
+      } else {
+        const live = q.activeLabel || res || '';
+        text = live ? `自动·${live}` : '自动';
+      }
+    } else if (q.levels.length === 1) {
+      text = q.levels[0].label || res || '原画';
+    } else if (res) {
+      text = res;
+    }
     btn.textContent = text;
-    btn.classList.toggle('is-auto', !!q.auto);
-    btn.classList.toggle('is-on', !q.auto);
-    btn.title = q.auto ? '画质：自动（点击切换）' : `画质：${text}（点击切换）`;
+    btn.classList.toggle('is-auto', auto);
+    btn.classList.toggle('is-on', !auto);
+    btn.title = q.levels.length > 1
+      ? (auto ? '画质：自动（点击切换）' : `画质：${text}（点击切换）`)
+      : `画质：${text}（当前线路${q.levels.length ? '仅一个清晰度' : ''}）`;
   }
 
   toggleQualityMenu(force) {
     const el = this.overlay?.querySelector('#mj-quality-menu');
     if (!el) return;
     const show = typeof force === 'boolean' ? force : el.hasAttribute('hidden');
-    if (show && this.quality.levels.length < 2) { this.setStatus('当前片源只有一个清晰度', 1400); return; }
     this.qualityMenuOpen = show;
     if (!show) { el.setAttribute('hidden', ''); return; }
     this.renderQualityMenu();
@@ -691,35 +718,59 @@ export class Player {
     if (!el) return;
     const q = this.quality;
     const rows = [];
-    rows.push(`<button class="qm-item ${q.auto ? 'is-active' : ''}" data-p="quality-pick" data-idx="-1"><span>自动（按网速）</span>${q.auto ? icon('check', 15) : ''}</button>`);
+    if (q.levels.length > 1) {
+      rows.push(`<button class="qm-item ${q.auto ? 'is-active' : ''}" data-p="quality-pick" data-idx="-1"><span>自动（按网速）</span>${q.auto ? icon('check', 15) : ''}</button>`);
+    }
     for (const lv of q.levels) {
-      const cur = !q.auto && q.index === lv.index;
+      const cur = q.levels.length === 1 ? true : (!q.auto && q.index === lv.index);
       const mbps = lv.bitrate ? `${(lv.bitrate / 1000000).toFixed(1)} Mbps` : '';
       rows.push(`<button class="qm-item ${cur ? 'is-active' : ''}" data-p="quality-pick" data-idx="${lv.index}"><span>${esc(lv.label)}${mbps ? `<small>${mbps}</small>` : ''}</span>${cur ? icon('check', 15) : ''}</button>`);
     }
-    el.innerHTML = `<div class="qm-title">${icon('quality', 14)} 清晰度</div>${rows.join('')}`;
+    if (!q.levels.length) {
+      const res = this.currentResolutionLabel() || '原画';
+      rows.push(`<button class="qm-item is-active" data-p="quality-pick" data-idx="-1"><span>${esc(res)}（当前线路）</span>${icon('check', 15)}</button>`);
+    }
+    const tip = q.levels.length > 1
+      ? ''
+      : `<div class="qm-tip">${q.levels.length === 1 ? '当前片源只有一个清晰度' : '当前线路未提供多档清晰度'}，可切换片源试试更高画质</div>`;
+    el.innerHTML = `<div class="qm-title">${icon('quality', 14)} 清晰度</div>${rows.join('')}${tip}`;
   }
 
   pickQuality(idx) {
     const hls = this.hls;
     const q = this.quality;
-    if (!hls || !q.levels.length) { this.toggleQualityMenu(false); return; }
-    try {
-      if (idx < 0) {
-        hls.nextLevel = -1;
-        this.quality.auto = true;
-        this.quality.index = -1;
-        try { localStorage.setItem('mj-quality-pref', 'auto'); } catch {}
-        this.setStatus('画质：自动（按网速切换）', 1500);
-      } else if (q.levels[idx]) {
-        hls.nextLevel = idx;
-        this.quality.auto = false;
-        this.quality.index = idx;
-        const lv = q.levels[idx];
-        try { localStorage.setItem('mj-quality-pref', String(lv.height || lv.label)); } catch {}
-        this.setStatus(`画质：${lv.label}（下一段生效）`, 1500);
-      }
-    } catch {}
+    if (q.levels.length > 1) {
+      if (!hls) { this.toggleQualityMenu(false); return; }
+      try {
+        if (idx < 0) {
+          hls.nextLevel = -1;
+          try { hls.currentLevel = -1; } catch {}
+          this.quality.auto = true;
+          this.quality.index = -1;
+          try { localStorage.setItem('mj-quality-pref', 'auto'); } catch {}
+          this.setStatus('画质：自动（按网速切换）', 1500);
+        } else if (q.levels[idx]) {
+          // currentLevel flushes and switches at once; nextLevel keeps the
+          // following fragments in sync so ABR does not immediately revert.
+          hls.nextLevel = idx;
+          try { hls.currentLevel = idx; } catch {}
+          this.quality.auto = false;
+          this.quality.index = idx;
+          const lv = q.levels[idx];
+          try { localStorage.setItem('mj-quality-pref', String(lv.height || lv.label)); } catch {}
+          this.setStatus(`画质：${lv.label}`, 1500);
+        }
+      } catch {}
+    } else if (q.levels.length === 1) {
+      const lv = q.levels[0];
+      this.quality.auto = false;
+      this.quality.index = 0;
+      try { localStorage.setItem('mj-quality-pref', String(lv.height || lv.label)); } catch {}
+      this.setStatus(`画质：${lv.label}（当前片源仅此一档）`, 1600);
+    } else {
+      const res = this.currentResolutionLabel() || '原画';
+      this.setStatus(`当前线路清晰度：${res}`, 1500);
+    }
     this.toggleQualityMenu(false);
     this.updateQualityButton();
   }
@@ -809,10 +860,10 @@ export class Player {
         // every load so a sliding-window manifest never goes stale.
         enableWorker: true,
         lowLatencyMode: false,
-        backBufferLength: 30,
-        maxBufferLength: 16,
-        maxMaxBufferLength: 30,
-        maxBufferSize: 24 * 1000 * 1000,
+        backBufferLength: 20,
+        maxBufferLength: 12,
+        maxMaxBufferLength: 24,
+        maxBufferSize: 16 * 1000 * 1000,
         liveSyncDurationCount: 2,
         liveMaxLatencyDurationCount: 8,
         maxLiveSyncPlaybackRate: 1.25,
@@ -828,10 +879,13 @@ export class Player {
       } : {
         enableWorker: true,
         lowLatencyMode: false,
-        backBufferLength: 30,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        maxBufferSize: 32 * 1000 * 1000,
+        // Keep the MediaSource buffer tight: 30s back-buffer + 60s forward
+        // buffer used to hold ~60-90 MB inside the renderer; a shorter window
+        // cuts WebView2 memory without hurting smoothness.
+        backBufferLength: 15,
+        maxBufferLength: 20,
+        maxMaxBufferLength: 40,
+        maxBufferSize: 24 * 1000 * 1000,
         capLevelToPlayerSize: true,
         testBandwidth: false,
         startLevel: 0,
@@ -881,6 +935,7 @@ export class Player {
       hls.attachMedia(v);
     } else {
       this.hls = null;
+      this.quality.h = 0;
       this.setQualityLevels([]);
       this.toggleQualityMenu(false);
       v.src = url;

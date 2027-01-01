@@ -633,7 +633,7 @@ public class SourceEngine {
     }
 
     // When a source returns metadata without any playable line, look the same
-    // title up on up to six other healthy sources and return the first detail
+    // title up on up to ten other healthy sources and return the first detail
     // that actually carries episodes. Budgeted at ~6.5 seconds.
     private JSONObject fallbackDetail(String excludeKey, JSONObject cur) {
         String title = JsonUtil.str(cur, "title").trim();
@@ -648,7 +648,7 @@ public class SourceEngine {
             if (k.equals(excludeKey) || !JsonUtil.b(c, "enabled", true) || !JsonUtil.b(c, "searchable", true)) continue;
             if (!"cms".equals(JsonUtil.str(c, "kind"))) continue;
             cands.add(JsonUtil.copy(c));
-            if (cands.size() >= 6) break;
+            if (cands.size() >= 10) break;
         }
         if (cands.isEmpty()) return null;
         ExecutorCompletionService<JSONObject> ecs = new ExecutorCompletionService<>(pool);

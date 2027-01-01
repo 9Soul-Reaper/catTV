@@ -21,6 +21,8 @@ branding/icon-512.png
 android/build/
 android/app/src/main/assets/web/
 android/mujian-debug.keystore
+# android/cattv.keystore is intentionally tracked: a stable signing key keeps
+# APK updates installable over previous releases (local builds + CI).
 
 # tooling
 .tools/

@@ -528,7 +528,7 @@ func (p *Proxy) maybePruneImages() {
 		return
 	}
 	ents, err := os.ReadDir(p.imgDir)
-	if err != nil || len(ents) < 180 {
+	if err != nil || len(ents) < 120 {
 		return
 	}
 	type fi struct {
@@ -545,7 +545,7 @@ func (p *Proxy) maybePruneImages() {
 		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
-	for i := 0; i < len(files)-120; i++ {
+	for i := 0; i < len(files)-64; i++ {
 		_ = os.Remove(filepath.Join(p.imgDir, files[i].name))
 	}
 }
