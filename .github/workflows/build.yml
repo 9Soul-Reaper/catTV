@@ -144,7 +144,8 @@ jobs:
   release:
     name: Publish v1.0.0 release
     needs: [ windows, linux, android ]
-    if: github.event_name != 'pull_request'
+    # Only publish from an explicit manual run; normal pushes just build + test.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
