@@ -14,8 +14,16 @@ final class ContentFilter {
             "(?i)人妻|少妇|熟女|偷拍|自拍流出|流出无码|国产自拍|无码|有码|女优|巨乳|爆乳|美乳|嫩模|乱伦|迷奸|强奸|做爱|口交|肛交|" +
             "群交|换妻|约炮|裸聊|艳照|三级片|伦理片|情色|成人片|成人电影|足交|丝袜诱惑|蜜臀|肥臀|大奶|骚妇|淫妻|淫乱|妓女|" +
             "嫖娼|春药|迷药|母子乱伦|父女乱伦|继母|继女|福利姬|裸体|裸照|偷情|高潮|呻吟|性爱|性奴|调教|SM调教|幼女|未成年|" +
-            "萝莉潮|嫩穴|AV女优|无码AV|成人动漫|里番|H漫|工口|NTR");
-    private static final Pattern ADULT_TYPE = Pattern.compile("(伦理|福利|写真|情色|自拍|无码|有码|三级片|色情|成人|午夜|偷拍)");
+            "萝莉潮|嫩穴|AV女优|无码AV|成人动漫|里番|H漫|工口|NTR|" +
+            // Expanded: the explicit vocabulary scraped catalogues actually publish.
+            "淫|骚|馒头逼|嫩逼|逼逼|奶子|爆操|狂操|抽插|后入|颜射|口爆|内射|自慰|轮奸|群P|吃精|吞精|肉棒|鸡巴|母狗|" +
+            "一夜情|炮友|援交|包养|乳交|胸推|推油|蜜穴|潮吹|射精|精液|露点|露奶|走光|不雅|探花|网红流出|外围女|白虎|" +
+            "裸舞|裸替|肉欲|情欲|欲火|强暴|性侵|猥亵|恋童|爱豆传媒|麻豆|天美传媒|蜜桃传媒|星空传媒|精东|糖心|杏吧|" +
+            "海角|草榴|onlyfans|porn|xxx");
+    private static final Pattern ADULT_TYPE = Pattern.compile(
+            "(?i)(伦理|福利|写真|情色|色情|成人|午夜|偷拍|自拍|无码|有码|三级片|三级|探花|网红|主播|外围|传媒|爱豆|麻豆|" +
+            "天美|蜜桃|星空|糖心|杏吧|海角|流出|不雅|女优|AV|SM|调教|人妻|少妇|熟女|萝莉|女同|男同|同性|擦边|辣妹|女神|" +
+            "美女|模特|直播回放|cosplay|cos)");
     private static final Pattern AD_JUNK = Pattern.compile("(?i)" +
             "请勿相信[^。！!\\n]{0,24}广告[。！!]?|请收藏[^。！!\\n]{0,20}[。！!]?|" +
             "本站[^。！!\\n]{0,18}(?:免费|播放|首发|官方)[^。！!\\n]{0,10}|" +
@@ -65,10 +73,11 @@ final class ContentFilter {
         return false;
     }
 
-    /** Short-form “漫剧 / 动态漫画” marketing reels are not real film or TV. */
+    /** Short-form micro-dramas (“短剧/爽文/漫剧”) and marketing reels are not real film or TV. */
     static boolean isJunkType(String type) {
         String t = nz(type);
-        return t.contains("漫剧") || t.contains("动态漫画") || t.contains("短剧推广");
+        return t.contains("漫剧") || t.contains("动态漫画") || t.contains("短剧") || t.contains("爽文")
+                || t.contains("微短剧") || t.contains("小剧场");
     }
 
     /** Promo-labelled play-line names ("请收藏本站", "最新地址" …). */

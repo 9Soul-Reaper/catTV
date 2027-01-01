@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -326,9 +325,16 @@ func (m *Manager) aggSnapshot() ([]model.MediaItem, time.Time) {
 
 // ------------------------------------------------------------------ unified browse
 
-// browseAll fans a category request out to every healthy CMS source. If a
-// source publishes a matching tid in its class list it is queried server-side;
-// otherwise its latest page is filtered locally by type label.
+// browseCacheEntry memoises a unified category page for a short while.
+type browseCacheEntry struct {
+	res model.BrowseResult
+	at  time.Time
+}
+
+// browseAll fans a unified category request out to every healthy CMS source
+// in parallel. Answers are collected inside a short window (2.6s): whatever
+// arrives by then is merged and served while slower sources keep warming their
+// own caches for the next visit. Non-empty pages are memoised for 45s.
 func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.BrowseResult, error) {
 	if page == "" {
 		page = "1"
@@ -341,6 +347,16 @@ func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.Bro
 		name = "全部片源"
 		catKey = ""
 	}
+	cacheKey := catKey + "|" + page
+	m.browseMu.Lock()
+	if m.browseCache != nil {
+		if ce, ok := m.browseCache[cacheKey]; ok && time.Since(ce.at) < 45*time.Second {
+			m.browseMu.Unlock()
+			return ce.res, nil
+		}
+	}
+	m.browseMu.Unlock()
+
 	m.mu.RLock()
 	var targets []*entry
 	for _, e := range m.entries {
@@ -358,37 +374,38 @@ func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.Bro
 		hasMore bool
 		err     error
 	}
-	results := make([]one, len(targets))
-	cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	ch := make(chan one, len(targets))
+	cctx, cancel := context.WithTimeout(ctx, 2600*time.Millisecond)
 	defer cancel()
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
 	var okCount int32
-	for i, e := range targets {
-		wg.Add(1)
-		go func(i int, e *entry) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-cctx.Done():
-				return
-			}
-			defer func() { <-sem }()
+	for _, e := range targets {
+		go func(e *entry) {
 			start := time.Now()
 			tid := ""
 			localFilter := false
 			if cms, ok := e.adapter.(*CMS); ok && catKey != "" {
-				cats := cms.ensureCats(cctx)
-				tid = matchCategoryTID(cats, catKey)
-				if tid == "" {
+				// Never wait on a cold category list: without one, browse the
+				// latest page and filter by type label locally while the class
+				// list warms up in the background.
+				if cats := cms.knownCats(); len(cats) > 0 {
+					tid = matchCategoryTID(cats, catKey)
+					if tid == "" {
+						localFilter = true
+					}
+				} else {
 					localFilter = true
+					go func(c *CMS) {
+						wctx, wcancel := context.WithTimeout(context.Background(), 6*time.Second)
+						defer wcancel()
+						_ = c.ensureCats(wctx)
+					}(cms)
 				}
 			}
 			br, err := e.adapter.Browse(cctx, tid, page)
 			lat := time.Since(start).Milliseconds()
 			if err != nil {
 				e.setStatus(err, lat)
-				results[i] = one{err: err}
+				ch <- one{err: err}
 				return
 			}
 			e.setStatus(nil, lat)
@@ -403,10 +420,19 @@ func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.Bro
 				}
 				items = filtered
 			}
-			results[i] = one{items: items, hasMore: br.HasMore}
-		}(i, e)
+			ch <- one{items: items, hasMore: br.HasMore}
+		}(e)
 	}
-	wg.Wait()
+
+	results := make([]one, 0, len(targets))
+	for i := 0; i < len(targets); i++ {
+		select {
+		case r := <-ch:
+			results = append(results, r)
+		case <-cctx.Done():
+			i = len(targets)
+		}
+	}
 
 	type mergedItem struct {
 		item  model.MediaItem
@@ -432,10 +458,10 @@ func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.Bro
 			if k == "" {
 				continue
 			}
-			if m, ok := merged[k]; ok {
-				m.count++
-				if qualityOf(it) > qualityOf(m.item) {
-					m.item = it
+			if mm, ok := merged[k]; ok {
+				mm.count++
+				if qualityOf(it) > qualityOf(mm.item) {
+					mm.item = it
 				}
 				continue
 			}
@@ -471,7 +497,7 @@ func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.Bro
 		// Feed the leaderboards / home pool with what was just browsed.
 		m.rememberAgg(items)
 	}
-	return model.BrowseResult{
+	res := model.BrowseResult{
 		Source:     "all",
 		SourceName: "全部片源",
 		Categories: GlobalCategories,
@@ -479,7 +505,19 @@ func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.Bro
 		Page:       page,
 		Items:      items,
 		HasMore:    hasMore,
-	}, nil
+	}
+	if len(items) > 0 {
+		m.browseMu.Lock()
+		if m.browseCache == nil {
+			m.browseCache = map[string]browseCacheEntry{}
+		}
+		if len(m.browseCache) > 60 {
+			m.browseCache = map[string]browseCacheEntry{}
+		}
+		m.browseCache[cacheKey] = browseCacheEntry{res: res, at: time.Now()}
+		m.browseMu.Unlock()
+	}
+	return res, nil
 }
 
 // ------------------------------------------------------------------ leaderboards

@@ -11,9 +11,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -538,11 +540,50 @@ public class SourceEngine {
         } catch (Exception e) { setStatus(key, "error", System.currentTimeMillis() - t0, e.getMessage()); throw e; }
     }
 
-    private JSONArray cmsSearch(JSONObject cfg, String q, int readTimeout) throws Exception {
-        Map<String, String> p = new LinkedHashMap<>(); p.put("ac", "videolist"); p.put("wd", q); p.put("pg", "1");
+    private JSONArray cmsSearchPage(JSONObject cfg, String q, int page, int readTimeout) throws Exception {
+        Map<String, String> p = new LinkedHashMap<>(); p.put("ac", "videolist"); p.put("wd", q); p.put("pg", String.valueOf(Math.max(1, page)));
         FetchResult fr = cmsFetch(cfg, p, Math.min(3500, readTimeout), readTimeout);
         Parsed parsed = looksXml(cfg, fr.body) ? parseXmlList(cfg, fr.body, fr.finalUrl) : parseJsonList(cfg, fr.body, fr.finalUrl);
-        return limited(dedupeItems(parsed.items), 36);
+        return dedupeItems(parsed.items);
+    }
+
+    private JSONArray cmsSearch(JSONObject cfg, String q, int readTimeout) throws Exception {
+        return limited(cmsSearchPage(cfg, q, 1, readTimeout), 36);
+    }
+
+    /** Extra result pages (2..4): catalogues sort hits by upload time, so a
+     *  well-known show hides behind same-named micro-dramas on page 1. */
+    private JSONArray cmsSearchMore(JSONObject cfg, String q, int budgetMs) {
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        int left = budgetMs;
+        for (int pg = 2; pg <= 4 && left > 300; pg++) {
+            long t0 = System.currentTimeMillis();
+            try {
+                JSONArray page = cmsSearchPage(cfg, q, pg, Math.min(2600, left));
+                if (page == null || page.length() == 0) break;
+                int before = out.length();
+                for (int i = 0; i < page.length(); i++) {
+                    JSONObject it = page.optJSONObject(i);
+                    String id = it == null ? "" : JsonUtil.str(it, "id");
+                    if (!id.isEmpty() && seen.add(id)) out.put(it);
+                }
+                if (out.length() == before) break; // page repeats / endpoint ignores pg
+            } catch (Exception e) { break; }
+            left -= (int) (System.currentTimeMillis() - t0);
+        }
+        return out;
+    }
+
+    private static boolean hasCloseTitle(JSONArray items, String q) {
+        String nq = normKey(q);
+        if (nq.isEmpty() || items == null) return false;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject it = items.optJSONObject(i);
+            String nt = normKey(it == null ? "" : JsonUtil.str(it, "title"));
+            if (nt.equals(nq) || nt.startsWith(nq)) return true;
+        }
+        return false;
     }
 
     private JSONObject cmsDetail(JSONObject cfg, String vodId) throws Exception {
@@ -734,14 +775,35 @@ public class SourceEngine {
                     long lat = System.currentTimeMillis() - t0;
                     setStatus(key, lat > 2800 ? "slow" : "ready", lat, "");
                     JSONObject r = new JSONObject();
-                    r.put("type", "result"); r.put("source", key); r.put("sourceName", name);
+                    r.put("type", "result"); r.put("phase", "fast"); r.put("source", key); r.put("sourceName", name);
                     r.put("items", items); r.put("latencyMs", lat); r.put("error", "");
                     if (!aborted.get()) try { writeLine(out, r); } catch (IOException e) { aborted.set(true); }
+                    // Deep pages: only when the title the user typed is not in page 1 yet
+                    // and the source answered promptly.
+                    if (aborted.get() || hasCloseTitle(items, q) || lat > 2500) return;
+                    long tMore = System.currentTimeMillis();
+                    JSONArray more = cmsSearchMore(fcfg, q, 3000);
+                    Set<String> ids = new HashSet<>();
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject it = items.optJSONObject(i);
+                        if (it != null) ids.add(JsonUtil.str(it, "id"));
+                    }
+                    JSONArray delta = new JSONArray();
+                    for (int i = 0; i < more.length(); i++) {
+                        JSONObject it = more.optJSONObject(i);
+                        if (it != null && ids.add(JsonUtil.str(it, "id"))) delta.put(it);
+                    }
+                    if (delta.length() > 0 && !aborted.get()) {
+                        JSONObject r2 = new JSONObject();
+                        r2.put("type", "result"); r2.put("phase", "more"); r2.put("source", key); r2.put("sourceName", name);
+                        r2.put("items", limited(delta, 60)); r2.put("latencyMs", lat + (System.currentTimeMillis() - tMore)); r2.put("error", "");
+                        try { writeLine(out, r2); } catch (IOException ignored2) { aborted.set(true); }
+                    }
                 } catch (Exception e) {
                     if (acquired) setStatus(key, "error", 0, e.getMessage());
                     try {
                         JSONObject r = new JSONObject();
-                        r.put("type", "result"); r.put("source", key); r.put("sourceName", name);
+                        r.put("type", "result"); r.put("phase", "fast"); r.put("source", key); r.put("sourceName", name);
                         r.put("items", new JSONArray()); r.put("latencyMs", 0); r.put("error", JsonUtil.trimRunes(e.getMessage() == null ? "请求失败" : e.getMessage(), 140));
                         if (!aborted.get()) writeLine(out, r);
                     } catch (Exception ignored) {}
@@ -1689,11 +1751,23 @@ public class SourceEngine {
             int n = items == null ? 0 : items.length();
             res.put("ok", true);
             res.put("items", n);
+            // Relevance: probes reject sites that ignore `wd` and just dump their
+            // latest uploads.
+            int relevant = 0;
+            JSONObject matched = null;
+            for (int i = 0; i < n; i++) {
+                JSONObject it = items.optJSONObject(i);
+                if (it != null && JsonUtil.str(it, "title").contains(q)) {
+                    relevant++;
+                    if (matched == null) matched = it;
+                }
+            }
+            res.put("relevant", relevant);
             // Landing pages (iqiyi.com/v_xxx.html …) cannot be played by the
-            // player. Check the first hit's detail for a direct media URL.
+            // player. Check the matched hit's detail for a direct media URL.
             boolean direct = false;
             if (n > 0) {
-                JSONObject first = items.optJSONObject(0);
+                JSONObject first = matched != null ? matched : items.optJSONObject(0);
                 String vodId = first == null ? "" : JsonUtil.str(first, "vodId");
                 if (!vodId.isEmpty()) {
                     try {
@@ -1708,7 +1782,8 @@ public class SourceEngine {
                                 for (int j = 0; j < eps.length(); j++) {
                                     JSONObject ep = eps.optJSONObject(j);
                                     String u = ep == null ? "" : JsonUtil.str(ep, "url").toLowerCase();
-                                    if (u.contains(".m3u8") || u.contains(".mp4") || u.contains(".flv") || u.contains(".mkv") || u.startsWith("/api/proxy")) { direct = true; break outer; }
+                                    if (u.contains(".m3u8") || u.contains(".mp4") || u.contains(".flv") || u.contains(".mkv") || u.startsWith("/api/proxy")
+                                            || u.contains("/share/") || u.contains("/play/")) { direct = true; break outer; }
                                 }
                             }
                         }

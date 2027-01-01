@@ -24,7 +24,7 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.3"
+const appVersion = "1.0.4"
 
 // Linux build: the same local server and embedded web UI as the Windows
 // build, hosted in the user's default browser. Opening the URL makes catTV
@@ -105,6 +105,7 @@ func runLinux(serve bool, addr, token string, noOpen bool) error {
 			srv.URL(false), srv.Token(), srv.URL(false), srv.Token())
 		_ = os.Stdout.Sync()
 	} else {
+		srv.SetQuit(func() { os.Exit(0) })
 		uiURL := srv.URL(true)
 		fmt.Printf("catTV %s · 本地服务 %s\n", appVersion, srv.Addr())
 		fmt.Printf("界面地址：%s\n", uiURL)

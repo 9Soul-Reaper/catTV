@@ -34,11 +34,11 @@ import java.util.concurrent.TimeUnit;
 public final class PresetSync {
     private PresetSync() {}
 
-    public static final int VERSION = 6;
+    public static final int VERSION = 7;
     private static final int MAX_VOD = 15;
     private static final int MAX_BACKUP = 3;
     private static final int MAX_LIVE = 5;
-    private static final String PROBE_QUERY = "庆余年";
+    private static final String[] PROBE_QUERIES = {"庆余年", "甄嬛传"};
 
     private static volatile boolean running = false;
 
@@ -59,9 +59,6 @@ public final class PresetSync {
             {"如意资源", "https://cj.rytvapi.com/api.php/provide/vod/", "ruyi"},
             {"如意资源", "https://bycj.rytvapi.com/api.php/provide/vod/", "ruyi"},
             {"豪华资源", "https://hhzyapi.com/api.php/provide/vod/", "haohua"},
-            {"无尽资源", "https://api.wujinapi.com/api.php/provide/vod/", "wujin"},
-            {"无尽资源", "https://api.wujinapi.me/api.php/provide/vod/", "wujin"},
-            {"森林资源", "https://slapibf.com/api.php/provide/vod/", "senlin"},
             {"U酷资源", "https://api.ukuapi88.com/api.php/provide/vod/", "uku"},
             {"U酷资源", "https://api.ukuapi.com/api.php/provide/vod/", "uku"},
             {"极速资源", "https://jszyapi.com/api.php/provide/vod/", "jisu"},
@@ -151,6 +148,18 @@ public final class PresetSync {
         return false;
     }
 
+    /** Primary probe must match the query and expose a playable stream; the
+     *  secondary probe tolerates an empty page (a catalogue may lack that show)
+     *  but rejects rows that ignore the query. */
+    private static boolean probePass(JSONObject r, boolean primary) {
+        if (r == null) return false;
+        if (!r.optBoolean("ok", false)) return !primary;
+        int items = r.optInt("items", 0);
+        if (items == 0) return !primary;
+        if (r.optInt("relevant", 0) < 1) return false;
+        return !primary || r.optBoolean("direct", false);
+    }
+
     private static class Candidate {
         String name, api, format, group;
         boolean searchable = true;
@@ -193,7 +202,7 @@ public final class PresetSync {
             store.savePreset(state);
             return;
         }
-        try { details.put("从 " + candidates.size() + " 个精选候选中实测筛选（探针片名：" + PROBE_QUERY + "）"); } catch (Exception ignored) {}
+        try { details.put("从 " + candidates.size() + " 个精选候选中实测筛选（探针片名：庆余年、甄嬛传）"); } catch (Exception ignored) {}
 
         // ---------- 2) probe candidates in parallel ----------
         int threads = Math.min(10, candidates.size());
@@ -204,12 +213,13 @@ public final class PresetSync {
                     JSONObject cfg = new JSONObject();
                     cfg.put("key", "probe"); cfg.put("name", c.name); cfg.put("kind", "cms");
                     cfg.put("api", c.api); cfg.put("format", c.format); cfg.put("enabled", true);
-                    JSONObject res = engine.searchProbe(cfg, PROBE_QUERY);
-                    int items = res.optInt("items", 0);
-                    boolean direct = res.optBoolean("direct", false);
-                    c.ok = res.optBoolean("ok", false) && items >= 3 && direct;
-                    c.items = items;
-                    c.latency = res.optLong("latencyMs", 0);
+                    // Two different shows: a real catalogue answers both, a site
+                    // that ignores the search term returns nothing relevant.
+                    JSONObject r1 = engine.searchProbe(cfg, "庆余年");
+                    JSONObject r2 = engine.searchProbe(cfg, "甄嬛传");
+                    c.ok = probePass(r1, true) && probePass(r2, false);
+                    c.items = r1.optInt("items", 0);
+                    c.latency = r1.optLong("latencyMs", 0) + r2.optLong("latencyMs", 0);
                 } catch (Exception ignored) {}
             });
         }

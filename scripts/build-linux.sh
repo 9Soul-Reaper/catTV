@@ -8,7 +8,7 @@
 # Requirements: Go 1.23+, python3, tar (no dpkg-deb needed).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.0.3}"
+VERSION="${VERSION:-1.0.4}"
 ARCH="${ARCH:-amd64}"
 BIN="$ROOT/dist/catTV-${VERSION}-linux-x64"
 TAROUT="$ROOT/dist/catTV-${VERSION}-linux-x64.tar.gz"

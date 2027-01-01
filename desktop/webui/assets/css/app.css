@@ -2195,3 +2195,58 @@ html.platform-windows .titlebar-spacer { touch-action: none; }
 @media (max-width: 600px) {
   .p-btn-label { max-width: 92px; overflow: hidden; text-overflow: ellipsis; }
 }
+
+/* ==========================================================================
+   Theme v11 — in-app update card (download progress + install button)
+   ========================================================================== */
+.update-appcard {
+  margin: 14px 2px 4px; padding: 13px 14px 12px; border-radius: 16px;
+  border: 1px solid var(--line); background: var(--surface-sunken);
+}
+.update-appcard-main { display: flex; align-items: center; gap: 11px; }
+.update-appicon {
+  width: 38px; height: 38px; flex: none; display: grid; place-items: center;
+  border-radius: 12px; background: var(--accent-soft); color: var(--accent);
+}
+.update-apptext { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.update-apptext b { font-size: 13.5px; font-weight: 700; color: var(--ink); }
+.update-apptext span { font-size: 12px; line-height: 1.5; color: var(--muted); }
+.update-apppct {
+  flex: none; font-size: 16px; font-weight: 800; color: var(--accent);
+  font-variant-numeric: tabular-nums; letter-spacing: -.01em;
+}
+.update-progress {
+  position: relative; height: 7px; margin-top: 12px; border-radius: 99px; overflow: hidden;
+  background: rgba(128, 128, 128, .18);
+}
+.update-progress[hidden], .update-progress-meta[hidden], .update-err[hidden] { display: none; }
+.update-progress-fill {
+  height: 100%; width: 0; border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2, var(--accent)));
+  transition: width .28s ease;
+}
+.update-progress.is-indeterminate .update-progress-fill {
+  width: 38% !important; animation: upd-slide 1.15s ease-in-out infinite;
+}
+.update-progress.is-error .update-progress-fill { background: var(--err); }
+@keyframes upd-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
+}
+.update-progress-meta {
+  display: flex; justify-content: space-between; gap: 12px; margin-top: 7px;
+  font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.update-err { margin-top: 8px; font-size: 12px; line-height: 1.5; color: var(--err); }
+.update-more { margin-top: 12px; }
+.update-more > summary {
+  cursor: pointer; list-style: none; padding: 5px 2px; font-size: 11px; font-weight: 700;
+  letter-spacing: .12em; text-transform: uppercase; color: var(--faint);
+}
+.update-more > summary::-webkit-details-marker { display: none; }
+.update-more[open] > summary { margin-bottom: 8px; }
+.modal-foot .btn[disabled] { opacity: .62; cursor: default; }
+@media (prefers-reduced-motion: reduce) {
+  .update-progress-fill { transition: none; }
+  .update-progress.is-indeterminate .update-progress-fill { animation: none; width: 100% !important; opacity: .5; }
+}

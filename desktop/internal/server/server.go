@@ -23,6 +23,7 @@ import (
 	"mujian/internal/danmaku"
 	"mujian/internal/model"
 	"mujian/internal/proxy"
+	"mujian/internal/selfupdate"
 	"mujian/internal/source"
 	"mujian/internal/store"
 	"mujian/internal/subtitle"
@@ -52,6 +53,10 @@ type Options struct {
 	Window   WindowController
 	WebView2 string
 	Token    string
+	// Quit stops the desktop process after an in-app update was installed.
+	// Nil in headless mode, where installing is refused instead of killing
+	// the command the user started.
+	Quit func()
 }
 
 // Server is the authenticated local HTTP service that backs both the WebView2
@@ -73,6 +78,7 @@ type Server struct {
 	static  http.Handler
 	seen    atomic.Bool
 	alive   atomic.Bool
+	upd     *selfupdate.Manager
 }
 
 // New constructs a Server. Data is persisted in st, adapters come from mgr.
@@ -87,9 +93,9 @@ func New(st *store.Store, mgr *source.Manager, px *proxy.Proxy, sub *subtitle.Se
 		}
 	}
 	if opt.Version == "" {
-		opt.Version = "1.0.3"
+		opt.Version = "1.0.4"
 	}
-	s := &Server{st: st, mgr: mgr, px: px, sub: sub, dm: dm, opt: opt, token: token, start: time.Now()}
+	s := &Server{st: st, mgr: mgr, px: px, sub: sub, dm: dm, opt: opt, token: token, start: time.Now(), upd: selfupdate.New("")}
 	s.static = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(r.URL.Path, "/")
 		if p == "" || p == "index.html" {
@@ -101,14 +107,11 @@ func New(st *store.Store, mgr *source.Manager, px *proxy.Proxy, sub *subtitle.Se
 			http.NotFound(w, r)
 			return
 		}
-		switch {
-		case strings.HasPrefix(p, "assets/vendor/"):
-			w.Header().Set("Cache-Control", "public, max-age=604800")
-		case strings.HasPrefix(p, "assets/media-"):
-			w.Header().Set("Cache-Control", "public, max-age=86400")
-		default:
-			w.Header().Set("Cache-Control", "public, max-age=3600")
-		}
+		// Never let the WebView serve a stale copy of the bundled UI: the
+		// embedded assets have no content hash, so a cached app.js/util.js
+		// from an earlier build could silently keep old bugs alive after an
+		// update. These files are local (≈200 KB total), so revalidation is free.
+		w.Header().Set("Cache-Control", "no-cache")
 		ext := strings.ToLower(path.Ext(p))
 		if ct := mime.TypeByExtension(ext); ct != "" {
 			w.Header().Set("Content-Type", ct)
@@ -141,6 +144,14 @@ func (s *Server) SetWindow(w WindowController, webviewVersion string) {
 	if webviewVersion != "" {
 		s.opt.WebView2 = webviewVersion
 	}
+	s.mu.Unlock()
+}
+
+// SetQuit registers the callback that ends the desktop process after an
+// in-app update was installed.
+func (s *Server) SetQuit(fn func()) {
+	s.mu.Lock()
+	s.opt.Quit = fn
 	s.mu.Unlock()
 }
 
@@ -309,8 +320,18 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 			s.apiBrowse(w, r)
 		case "update/check":
 			s.apiUpdateCheck(w, r)
+		case "update/download":
+			s.apiUpdateDownload(w, r)
+		case "update/progress":
+			s.apiUpdateProgress(w, r)
+		case "update/install":
+			s.apiUpdateInstall(w, r)
+		case "update/cancel":
+			s.apiUpdateCancel(w, r)
 		case "open":
 			s.apiOpen(w, r)
+		case "resolve":
+			s.apiResolve(w, r)
 		case "ranks":
 			s.apiRanks(w, r)
 		case "search":
@@ -535,7 +556,7 @@ func (s *Server) apiSearch(w http.ResponseWriter, r *http.Request) {
 		stats = append(stats, map[string]any{"source": res.Source, "sourceName": res.SourceNm, "count": len(res.Items), "latencyMs": res.LatencyMs, "error": res.Error})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"groups": source.GroupItems(all), "tookMs": time.Since(start).Milliseconds(), "q": q, "stats": stats,
+		"groups": source.GroupItemsForQuery(all, q), "tookMs": time.Since(start).Milliseconds(), "q": q, "stats": stats,
 	})
 }
 

@@ -82,7 +82,7 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 
 `desktop/internal/source/presets.go` 与 `Android PresetSync.java` 维护同一份清单。目标不是「多」，而是**少、快、干净**：只从人工白名单里挑实测能搜、能给直链、响应快的少量源，不再抓任意 TVBox 聚合站。
 
-**点播候选（27 组 / 32 个地址，镜像同组只启用一个）**
+**点播候选（25 组 / 29 个地址，镜像同组只启用一个）**
 
 | 组 | 名称 | 主地址 | 镜像 / 备用地址 |
 | --- | --- | --- | --- |
@@ -96,8 +96,6 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 | modu | 魔都资源 | `https://mdzyapi.com/api.php/provide/vod/` | — |
 | ruyi | 如意资源 | `https://cj.rycjapi.com/api.php/provide/vod/` | `https://cj.rytvapi.com/...`、`https://bycj.rytvapi.com/...` |
 | haohua | 豪华资源 | `https://hhzyapi.com/api.php/provide/vod/` | — |
-| wujin | 无尽资源 | `https://api.wujinapi.com/api.php/provide/vod/` | `https://api.wujinapi.me/...` |
-| senlin | 森林资源 | `https://slapibf.com/api.php/provide/vod/` | — |
 | uku | U酷资源 | `https://api.ukuapi88.com/api.php/provide/vod/` | `https://api.ukuapi.com/...` |
 | jisu | 极速资源 | `https://jszyapi.com/api.php/provide/vod/` | — |
 | xinlang | 新浪点播 | `https://api.xinlangapi.com/xinlangapi.php/provide/vod/` | — |
@@ -114,7 +112,7 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 | tianya | 天涯资源 | `https://tyyszy.com/api.php/provide/vod/` | — |
 | mozhua | 魔爪资源 | `https://mozhuazy.com/api.php/provide/vod/` | — |
 
-> 资源站会频繁换域名或关停，所以候选池故意大于名额：每次同步都会重新实测，失效的自动淘汰、新镜像自动补位；同一组的多个镜像只启用最快的一个，避免重复内容。早期版本里那批已失效的聚合站与旧 TVBox 目录导入早已清理。
+> 资源站会频繁换域名或关停，所以候选池故意大于名额：每次同步都会重新实测，失效的自动淘汰、新镜像自动补位；同一组的多个镜像只启用最快的一个，避免重复内容。早期版本里那批已失效的聚合站与旧 TVBox 目录导入早已清理。v1.0.4 移除了两条不适合继续保留的候选：森林资源（`slapibf.com`，实测含越界成人内容）与无尽资源（`wujinapi.com / .me`，搜索接口忽略 `wd` 参数、永远返回全量列表）。
 
 **直播候选（7 份，按优先级取前 5 份实测可用列表）**
 
@@ -128,19 +126,22 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 | 6 | 月辰 IPTV | `https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u` |
 | 7 | BurningC4 IPTV | `https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u` |
 
-筛选流程（Windows / Android 一致，`PresetVersion = 6`，`maxPresetVOD = 15`，`maxBackupVOD = 3`，`maxPresetLive = 5`）：
+筛选流程（Windows / Android 一致，`PresetVersion = 7`，`maxPresetVOD = 15`，`maxBackupVOD = 3`，`maxPresetLive = 5`）：
 
 ```text
-候选 = 白名单 32 个 CMS 地址（按 API 去重，同 Group 镜像归组）
-  → 并发 12 路实测每个候选（搜索 5 秒 / 详情 4 秒超时）：
-       GET api?ac=videolist&wd=庆余年&pg=1
-       ① 解析出的影片条目（已过内容过滤）必须 ≥ 3
-       ② 取第一条命中 → 调详情接口 → 播放地址里必须至少有一条
-          .m3u8 / .mp4 / .flv / .mkv 直链（纯网页落地页判不合格）
+候选 = 白名单 29 个 CMS 地址（按 API 去重，同 Group 镜像归组）
+  → 并发 8 路实测每个候选（搜索 10 秒 / 详情 7 秒超时，搜索失败重试一次）：
+       探针 A：GET api?ac=videolist&wd=庆余年&pg=1   —— 必须成功
+       探针 B：GET api?ac=videolist&wd=甄嬛传&pg=1   —— 允许空页 / 失败，但返回结果必须命中搜索词
+       ① 探针 A 解析出的影片条目（已过内容过滤）必须 ≥ 3
+       ② 相关系数：返回条目的标题必须真的包含搜索词（不能忽略 wd 全量返回）
+       ③ 成人判据：原始条目中命中成人词库的占比 > 35% → 整站淘汰
+       ④ 取一条相关命中 → 调详情接口 → 必须至少有一条 .m3u8 / .mp4 / .flv / .mkv 直链
+          或 /share/、/play/ 落地页（播放器会走 /api/resolve 解析出真实地址）
   → 通过的按延迟升序排序（同一主机、同一组各只留一个）：
        前 15 个 → 启用（enabled=true）
        其余（最多 3 个）→ 备源（enabled=false，带「备用」标签）
-  → 直播列表并行拉取（20 秒超时），解析出 ≥20 个频道才算成功，按优先级取前 5 份
+  → 直播列表并行拉取（20 秒超时，失败重试一次），解析出 ≥20 个频道才算成功，按优先级取前 5 份
   → 若本轮 0 个点播源通过：保留现有配置，只记录 error 状态
   → 写入前清理：全部旧 preset 源 + 旧版 TVBox 聚合残留（key 以 preset-cat- 开头、名称含「刺桐」等）
   → 写 preset 状态（state / syncedAt / totalPresetVod / backupVod / totalPresetLive / details）
@@ -149,13 +150,13 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 
 实测结果（2027-01，Windows）：
 
-- 2027-01-01 在受限网络（只能访问部分海外 CDN）实测 32 个候选中 14 个健康、去重后 12 个影视源启用，5 份直播列表全部通过（iptv-org 中国 167、自动测速 IPv4 300、光年 GNTV 160、vbskycn IPv4 300、Kimentanm 122；另有 BurningC4 58 个频道因超出 5 份上限留作下次替补）。在可正常访问国内资源站的网络下，候选池按延迟填满 15 个名额并保留最多 3 个备用。
-- 首页聚合冷启动先到先显示（1.5 秒窗口），未收齐时返回 `stale=true` 让前端补拉一次；同步完成后磁盘缓存命中约 0–10ms。
+- 2027-01-01 v1.0.4 在受限网络（只能访问部分海外 CDN）实测 29 个候选中 12 个健康、去重后 10 个影视源启用（如意、360、U 酷、非凡、豪华、红牛、金鹰、虎牙、魔都、光速），5 份直播列表全部通过（iptv-org 中国 167、自动测速 IPv4 300、光年 GNTV 160、vbskycn IPv4 300、Kimentanm 122；另有 BurningC4 58 个频道因超出 5 份上限留作下次替补，月辰 IPTV 频道数为 0 已跳过）。在可正常访问国内资源站的网络下，候选池按延迟填满 15 个名额并保留最多 3 个备用。
+- 首页聚合冷启动先到先显示（1.1 秒首段窗口 / 3.6 秒硬上限），未收齐时返回 `stale=true` 让前端补拉一次；同步完成后磁盘缓存命中约 0–1ms（6 个货架 58 条）。
 - 自动熔断测试：某源连续 2 次请求失败后状态变为 `down` 并进入 4 分钟冷却；后台探针验证备用源可用后将其启用、故障源置为停用。
 
 ### 3.1 内容过滤（`content_filter.go` / `ContentFilter.java`）
 
-- **丢弃**：标题/类型/备注/演员/导演命中成人词库，或类型属于伦理/福利/写真/自拍等；标题含 `漫剧 / 动态漫画 / 免费看片 / 看片神器 / 下载APP` 等营销词；类型/备注为「漫剧 / 动态漫画 / 短剧推广」；标题是站点公告/测试条目。
+- **丢弃**：标题/类型/备注/演员/导演命中成人词库，或类型属于伦理/福利/写真/自拍等；标题含 `漫剧 / 动态漫画 / 免费看片 / 看片神器 / 下载APP` 等营销词；类型/备注为「漫剧 / 动态漫画 / 短剧推广 / 爽文 / 微短剧 / 小剧场」；标题是站点公告/测试条目。
 - **清洗**：去掉 `请勿相信…广告`、`最新地址…`、`永久域名…`、加群/公众号、网址与域名尾巴、`[地址]` 标记；压缩多余空格；去掉尾部 `AI / HD / 枪版` 等生产标记；去掉全小写 8 位以上或无空格的拼音假英文名（`originalTitle`）。
 - **线路与集数**：线路名命中 `请收藏 / 最新地址 / 广告 / 加群 / 公众号 / 看片 / APP / 网址` 或长度 >24 字 → 整条线路丢弃；集数名走同一套清洗，空名补「第 N 集」。
 - **分类**：CMS 返回的分类表中成人/福利/写真/美女/主播/资讯/攻略/演员等条目直接剔除，不进入统一分类映射。
@@ -169,7 +170,7 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 - **同名频道合并**：频道名先经 `canonicalChannelName` 规范化——去掉括号内容（`(720p)`、`（高清）`）、清晰度后缀（HD/FHD/超清/4K/1080P…）、连接符与空格，`CCTV-1综合` 归一为 `cctv1`。规范化后相同的频道合并成一条，`urls` 最多保留 6 条线路（首条为 `url`）。
 - 合并去重键为「规范化频道名」，URL 级去重键为「小写频道名|URL」；分组取首次出现的分组。分组排序为：央视 → 卫视 → 4K/8K → 地方 → 电影 → 纪录 → 综合 → 新闻 → 体育 → 少儿/动漫 → 音乐，其余分组按名称排序。
 - 含「测试」「备用」「福利」「关注公众号」「更新时间」等明显非频道名称的分组与条目会被过滤；`zonghe`/`general`/`undefined` 分别归一为「综合」「综合」「其他」。
-- 直播聚合结果缓存 5 分钟；`GET /api/live?refresh=1` 强制重取。`/api/live` 的等待窗口 6 秒，慢列表不阻塞其它列表展示。
+- 直播聚合结果缓存 5 分钟内存 + 7 天磁盘（`cache/live_channels.json`）；磁盘缓存过期时先返回旧数据，再由单个后台任务刷新（单飞）；`GET /api/live?refresh=1` 强制重取。`/api/live` 的等待窗口 6 秒，慢列表不阻塞其它列表展示。
 - **线路健康记忆（前端）**：播放器把每条 IPTV URL 的成功/失败写入 `localStorage('mj-live-health')`（最多 80 条）；下次点开频道时，近 24 小时内失败且未恢复的线路排到最后、成功过的排最前。
 
 ## 5. 健康状态与失败语义
@@ -188,10 +189,10 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 
 1. 某个 preset 点播源进入 `down` → `maybeHeal` 单飞触发（同 key 3 分钟内不重复）。
 2. 候选顺序：先是配置里 `preset && cms && !enabled` 的备用源，其次是白名单中尚未安装的源。
-3. 对每个候选执行同样的探针（搜索 ≥3 条 + 详情直链）；第一个通过的即接管：故障源 `enabled=false`，备用源启用（已存在则启用，否则新增 preset 条目），写入「自动切换片源：A 失效，已由 B 接管」到 `preset.details` 并 `Reload`。
+3. 对每个候选执行同样的双片名探针（相关性 + 成人占比 + 详情直链/落地页）；第一个通过的即接管：故障源 `enabled=false`，备用源启用（已存在则启用，否则新增 preset 条目），写入「自动切换片源：A 失效，已由 B 接管」到 `preset.details` 并 `Reload`。
 4. 全部候选都不通过 → 故障源冷却时间再延长 10 分钟，等待下次重试。
 5. 同步流程运行期间不执行接管，避免互相覆盖。
 
 ## 6. 并发上限
 
-`settings.concurrency` 控制同时进行的搜索请求数（默认 40，允许 4–96；Android 端相同）。单源超时由 `searchTimeoutMs` 决定（默认 7000 ms）。流式搜索只要某个源返回就立刻写出，不会等最慢的源；界面的状态条把尚未返回的源实时标为「搜索中 / 超时未返回」。
+`settings.concurrency` 控制同时进行的搜索请求数（默认 40，允许 4–96；Android 端相同）。单源超时由 `searchTimeoutMs` 决定（默认 7000 ms）。流式搜索只要某个源返回就立刻写出，不会等最慢的源：先是各源第 1 页（`phase: "fast"`），随后补 2–4 页深层结果（`phase: "more"`），命中精确片名后跳过深层翻页；结果按片名相关性（精确 / 前缀 / 包含 / 反向包含）再按来源覆盖数排序。界面的状态条把尚未返回的源实时标为「搜索中 / 超时未返回」。

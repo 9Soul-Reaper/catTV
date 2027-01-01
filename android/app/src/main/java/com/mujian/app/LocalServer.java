@@ -186,7 +186,9 @@ public class LocalServer {
                 if (path.contains("..")) { ex.sendText(404, "not found"); return; }
                 String rel = path.substring(1);
                 String ct = mime(rel);
-                String cache = rel.startsWith("assets/vendor/") ? "public, max-age=604800" : rel.startsWith("assets/media-") ? "public, max-age=86400" : "public, max-age=3600";
+                // No stale UI cache: bundle assets are unhashed, so an updated
+                // APK must not keep serving the previous build's js/css.
+                String cache = "no-cache";
                 serveAsset(ex, "web/" + rel, ct, cache);
                 return;
             }

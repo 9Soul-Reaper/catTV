@@ -193,7 +193,8 @@ type Group struct {
 
 // SearchSourceResult is one line of the streaming search response.
 type SearchSourceResult struct {
-	Type      string      `json:"type"` // result | done
+	Type      string      `json:"type"`            // result | done
+	Phase     string      `json:"phase,omitempty"` // fast (page 1) | more (deep pages delta)
 	Source    string      `json:"source,omitempty"`
 	SourceNm  string      `json:"sourceName,omitempty"`
 	LatencyMs int64       `json:"latencyMs,omitempty"`

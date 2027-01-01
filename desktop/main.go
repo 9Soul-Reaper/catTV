@@ -33,7 +33,7 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.3"
+const appVersion = "1.0.4"
 
 var (
 	user32               = windows.NewLazySystemDLL("user32.dll")
@@ -48,14 +48,48 @@ var (
 	procGetCursorPos     = user32.NewProc("GetCursorPos")
 	procReleaseCapture   = user32.NewProc("ReleaseCapture")
 	procSendMessageW     = user32.NewProc("SendMessageW")
+	procPostMessageW     = user32.NewProc("PostMessageW")
 	procMessageBoxW      = user32.NewProc("MessageBoxW")
 	procSetForeground    = user32.NewProc("SetForegroundWindow")
 	procSetFocus         = user32.NewProc("SetFocus")
+	procEnumChildWindows = user32.NewProc("EnumChildWindows")
+	procGetClassNameW    = user32.NewProc("GetClassNameW")
 	procDwmSetAttr       = dwmapi.NewProc("DwmSetWindowAttribute")
 	procCallWindowProcW  = user32.NewProc("CallWindowProcW")
 	kernel32             = windows.NewLazySystemDLL("kernel32.dll")
 	procCreateMutexW     = kernel32.NewProc("CreateMutexW")
 )
+
+// focusView moves keyboard focus onto the WebView2 child window. Calling
+// SetFocus on the top-level frame (what fullscreen/mini toggles used to do)
+// can leave focus on the frame itself, after which Space/F/L silently stop
+// reaching the page until the user clicks inside the video again.
+func focusView(hwnd uintptr) {
+	if child := webviewChild(hwnd); child != 0 {
+		_, _, _ = procSetFocus.Call(child)
+		return
+	}
+	_, _, _ = procSetFocus.Call(hwnd)
+}
+
+// webviewChild finds the Chromium widget window hosted inside the frame.
+func webviewChild(hwnd uintptr) uintptr {
+	var found uintptr
+	cb := syscall.NewCallback(func(child, _ uintptr) uintptr {
+		var buf [64]uint16
+		n, _, _ := procGetClassNameW.Call(child, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		if n > 0 {
+			cls := syscall.UTF16ToString(buf[:n])
+			if strings.HasPrefix(cls, "Chrome_WidgetWin") {
+				found = child
+				return 0
+			}
+		}
+		return 1
+	})
+	_, _, _ = procEnumChildWindows.Call(hwnd, cb, 0)
+	return found
+}
 
 // singleInstanceHandle keeps the named mutex alive for the process lifetime.
 var singleInstanceHandle uintptr
@@ -98,6 +132,7 @@ const (
 
 	monitorDefaultToNearest = 2
 	wmNCLButtonDown         = 0x00A1
+	wmClose                 = 0x0010
 	htCaption               = 2
 	wmActivate              = 0x0006
 	waInactive              = 0
@@ -141,6 +176,13 @@ func framelessProc(hwnd, msg, wp, lp uintptr) uintptr {
 		}
 	}
 	r, _, _ := procCallWindowProcW.Call(prevWndProc, hwnd, msg, wp, lp)
+	// Whenever the frame becomes active again (taskbar click, Alt+Tab, bring
+	// to front, modal-less switch back), hand keyboard focus to the WebView
+	// child on the UI thread. Otherwise focus can stay on the frame and every
+	// shortcut silently stops working until the page is clicked again.
+	if msg == wmActivate && wp&0xFFFF != waInactive {
+		focusView(hwnd)
+	}
 	return r
 }
 
@@ -197,6 +239,15 @@ func newWinCtrl(wv webview2.WebView) *winCtrl {
 // calls are safe from any thread, and skipping the WebView2 dispatch keeps
 // them instant (the dispatch path could stall up to 900 ms when the page
 // thread was busy, which made rapid pin / fullscreen clicks feel dead).
+// focusViewAsync hands keyboard focus back to the WebView child on the UI
+// thread. SetFocus from an HTTP handler goroutine is silently ignored by
+// Windows (a thread may only focus windows it created), which left shortcuts
+// dead after fullscreen / mini toggles and window refocus until the user
+// clicked inside the page again.
+func (c *winCtrl) focusViewAsync() {
+	c.wv.Dispatch(func() { focusView(c.hwnd) })
+}
+
 func (c *winCtrl) currentRect() rect {
 	var r rect
 	_, _, _ = procGetWindowRect.Call(c.hwnd, uintptr(unsafe.Pointer(&r)))
@@ -274,7 +325,7 @@ func (c *winCtrl) ToggleMini() bool {
 		c.isMini.Store(false)
 		c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
 		_, _, _ = procSetForeground.Call(c.hwnd)
-		_, _, _ = procSetFocus.Call(c.hwnd)
+		c.focusViewAsync()
 		return false
 	}
 	if c.isFull.Load() {
@@ -299,7 +350,7 @@ func (c *winCtrl) ToggleMini() bool {
 		c.isMini.Store(true)
 		_, _, _ = procSetWindowPos.Call(c.hwnd, hwndTopmost, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpShowWindow)
 		_, _, _ = procSetForeground.Call(c.hwnd)
-		_, _, _ = procSetFocus.Call(c.hwnd)
+		c.focusViewAsync()
 	}
 	return c.isMini.Load()
 }
@@ -371,7 +422,7 @@ func (c *winCtrl) ToggleFullscreen() bool {
 		_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, c.style)
 		c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
 		_, _, _ = procSetForeground.Call(c.hwnd)
-		_, _, _ = procSetFocus.Call(c.hwnd)
+		c.focusViewAsync()
 		return false
 	}
 	if !c.isMax {
@@ -391,7 +442,7 @@ func (c *winCtrl) ToggleFullscreen() bool {
 		// switches away, unless the window was explicitly pinned.
 		_, _, _ = procSetWindowPos.Call(c.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
 		_, _, _ = procSetForeground.Call(c.hwnd)
-		_, _, _ = procSetFocus.Call(c.hwnd)
+		c.focusViewAsync()
 	}
 	return c.isFull.Load()
 }
@@ -416,7 +467,17 @@ func (c *winCtrl) StartDrag() {
 }
 
 func (c *winCtrl) Close() {
-	c.wv.Dispatch(func() { c.wv.Destroy() })
+	// Post WM_CLOSE straight to the frame window. go-webview2 destroys the
+	// window on WM_CLOSE and its WM_DESTROY handler quits the message loop, so
+	// this exits cleanly without relying on the UI-thread dispatch queue (which
+	// could be dropped while the page thread was busy — leaving the X dead).
+	// A watchdog force-exits a few seconds later in case the message loop is
+	// already wedged, so pressing X always closes the app.
+	_, _, _ = procPostMessageW.Call(c.hwnd, wmClose, 0, 0)
+	go func() {
+		time.Sleep(4 * time.Second)
+		os.Exit(0)
+	}()
 }
 
 func messageBox(title, text string) {
@@ -542,6 +603,10 @@ func run(serve bool, addr, token string, debug bool) error {
 		<-ctx.Done()
 		return nil
 	}
+
+	// In-app update: the server swaps the downloaded build in place and then
+	// ends this process so the helper script can replace the file and relaunch.
+	srv.SetQuit(func() { os.Exit(0) })
 
 	if os.Getenv("CATTV_MULTI") == "" && !acquireSingleInstance() {
 		messageBox("catTV", "catTV已经在运行。\n请在任务栏中切换到已打开的窗口。")

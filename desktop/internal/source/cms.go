@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -356,7 +357,16 @@ func (c *CMS) parseXMLItems(raw []byte, base string) ([]model.MediaItem, []model
 	}
 	items := make([]model.MediaItem, 0, len(doc.List))
 	for _, v := range doc.List {
-		if strings.TrimSpace(v.ID) == "" || strings.TrimSpace(v.Name) == "" {
+		name := CleanText(v.Name)
+		typ := CleanText(v.Type)
+		note := CleanText(v.Note)
+		actors := CleanText(v.Actor)
+		director := CleanText(v.Director)
+		if strings.TrimSpace(v.ID) == "" || name == "" {
+			continue
+		}
+		// Same hygiene as JSON rows: no adult listings, promos or micro-dramas.
+		if IsSpamItem(name) || IsJunkType(typ) || IsJunkType(note) || IsAdultContent(name, typ, note, actors, director) {
 			continue
 		}
 		// XML list rows sometimes carry an empty play_url ("$$$"); drop them
@@ -369,17 +379,17 @@ func (c *CMS) parseXMLItems(raw []byte, base string) ([]model.MediaItem, []model
 			Source:      c.cfg.Key,
 			SourceName:  c.cfg.Name,
 			VodID:       strings.TrimSpace(v.ID),
-			Title:       strings.TrimSpace(v.Name),
+			Title:       name,
 			Year:        strings.TrimSpace(v.Year),
-			Type:        strings.TrimSpace(v.Type),
-			Area:        strings.TrimSpace(v.Area),
-			Lang:        strings.TrimSpace(v.Lang),
-			Remarks:     strings.TrimSpace(v.Note),
+			Type:        typ,
+			Area:        CleanText(v.Area),
+			Lang:        CleanText(v.Lang),
+			Remarks:     note,
 			Poster:      resolveRef(strings.TrimSpace(v.Pic), base),
-			Description: stripHTML(v.Des),
+			Description: CleanDescription(stripHTML(v.Des)),
 			Score:       strings.TrimSpace(v.Score),
-			Actors:      strings.TrimSpace(v.Actor),
-			Director:    strings.TrimSpace(v.Director),
+			Actors:      actors,
+			Director:    director,
 			UpdatedAt:   strings.TrimSpace(v.Last),
 			Ref:         originOf(base),
 		})
@@ -603,10 +613,15 @@ func parseIntSafe(s string) (int, error) {
 	return n, nil
 }
 
-func (c *CMS) Search(ctx context.Context, q string) ([]model.MediaItem, error) {
-	ctx, cancel := withTimeout(ctx, 7*time.Second)
+// searchPage fetches one results page for q.
+func (c *CMS) searchPage(ctx context.Context, q string, page int, budget time.Duration) ([]model.MediaItem, error) {
+	pctx, cancel := withTimeout(ctx, budget)
 	defer cancel()
-	raw, _, base, err := c.get(ctx, map[string]string{"ac": "videolist", "wd": q, "pg": "1"})
+	params := map[string]string{"ac": "videolist", "wd": q}
+	if page > 1 {
+		params["pg"] = strconv.Itoa(page)
+	}
+	raw, _, base, err := c.get(pctx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -621,7 +636,135 @@ func (c *CMS) Search(ctx context.Context, q string) ([]model.MediaItem, error) {
 		return nil, err
 	}
 	c.rememberCats(cats)
-	return limitItems(dedupeItems(items), 36), nil
+	return dedupeItems(items), nil
+}
+
+// Search returns the first page of matches. State after a sync search.
+func (c *CMS) Search(ctx context.Context, q string) ([]model.MediaItem, error) {
+	items, err := c.searchPage(ctx, q, 1, 7*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return limitItems(items, 36), nil
+}
+
+// SearchAuditStats describes one raw search page and how much of it survived
+// content hygiene. Source probing uses it to reject adult/junk catalogues.
+type SearchAuditStats struct {
+	Raw   int
+	Kept  int
+	Adult int // rows that were dropped as adult content
+}
+
+// rawRowAdult mirrors the adult check applied to parsed rows.
+func rawRowAdult(v map[string]any) bool {
+	title := CleanText(mapStr(v, "vod_name", "name", "title"))
+	typ := CleanText(mapStr(v, "type_name", "vod_class", "type"))
+	remarks := CleanText(mapStr(v, "vod_remarks", "note", "remarks", "vod_state"))
+	actors := CleanText(mapStr(v, "vod_actor", "actor"))
+	director := CleanText(mapStr(v, "vod_director", "director"))
+	return IsAdultContent(title, typ, remarks, actors, director)
+}
+
+// SearchAudit fetches page 1 for q and reports raw/adult/kept row counts so
+// probes can spot catalogues that are mostly adult filler.
+func (c *CMS) SearchAudit(ctx context.Context, q string) ([]model.MediaItem, SearchAuditStats, error) {
+	pctx, cancel := withTimeout(ctx, 10*time.Second)
+	defer cancel()
+	raw, _, base, err := c.get(pctx, map[string]string{"ac": "videolist", "wd": q, "pg": "1"})
+	if err != nil {
+		return nil, SearchAuditStats{}, err
+	}
+	var items []model.MediaItem
+	var cats []model.Category
+	total, adult := 0, 0
+	if detectFormat(c.format, raw) == "xml" {
+		var doc *xmlCMS
+		items, cats, doc, err = c.parseXMLItems(raw, base)
+		if err != nil {
+			return nil, SearchAuditStats{}, err
+		}
+		if doc != nil {
+			total = len(doc.List)
+			for _, v := range doc.List {
+				if IsAdultContent(CleanText(v.Name), CleanText(v.Type), CleanText(v.Note), CleanText(v.Actor), CleanText(v.Director)) {
+					adult++
+				}
+			}
+		}
+	} else {
+		m, derr := decodeFlexMap(raw)
+		if derr != nil {
+			return nil, SearchAuditStats{}, fmt.Errorf("解析 JSON 失败: %w", derr)
+		}
+		list := parseListField(m)
+		total = len(list)
+		items = make([]model.MediaItem, 0, len(list))
+		for _, v := range list {
+			if rawRowAdult(v) {
+				adult++
+			}
+			if !listPlayPayloadUsable(v, base) {
+				continue
+			}
+			if it := c.itemFromMap(v, base); it.VodID != "" {
+				items = append(items, it)
+			}
+		}
+		cats = parseClassList(m)
+	}
+	c.rememberCats(cats)
+	items = dedupeItems(items)
+	return items, SearchAuditStats{Raw: total, Kept: len(items), Adult: adult}, nil
+}
+
+// SearchMore queries further result pages in parallel. Catalogues sort search
+// hits by upload time, so a well-known show sits on page 2-4 behind dozens of
+// similarly named micro-dramas; scanning those pages is what makes the real
+// show show up in results.
+func (c *CMS) SearchMore(ctx context.Context, q string, fromPage, toPage int) ([]model.MediaItem, error) {
+	if fromPage < 2 {
+		fromPage = 2
+	}
+	if toPage < fromPage {
+		return nil, nil
+	}
+	if toPage > 6 {
+		toPage = 6
+	}
+	n := toPage - fromPage + 1
+	type pageRes struct {
+		items []model.MediaItem
+		err   error
+	}
+	res := make([]pageRes, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			items, err := c.searchPage(ctx, q, fromPage+i, 3*time.Second)
+			res[i] = pageRes{items: items, err: err}
+		}(i)
+	}
+	wg.Wait()
+	var all []model.MediaItem
+	var firstErr error
+	okCount := 0
+	for _, r := range res {
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			continue
+		}
+		okCount++
+		all = append(all, r.items...)
+	}
+	if okCount == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return limitItems(dedupeItems(all), 90), nil
 }
 
 func (c *CMS) Detail(ctx context.Context, id string) (*model.Detail, error) {

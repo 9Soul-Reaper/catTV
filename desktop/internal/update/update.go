@@ -27,6 +27,7 @@ type Asset struct {
 	Size     int64  `json:"size,omitempty"`
 	Platform string `json:"platform,omitempty"` // windows | android | linux | other
 	Label    string `json:"label,omitempty"`
+	Digest   string `json:"digest,omitempty"` // "sha256:<hex>" when the feed provides it
 }
 
 // Result is the payload returned by /api/update/check and shown in the dialog.
@@ -56,6 +57,7 @@ type githubRelease struct {
 		Name               string `json:"name"`
 		BrowserDownloadURL string `json:"browser_download_url"`
 		Size               int64  `json:"size"`
+		Digest             string `json:"digest"`
 	} `json:"assets"`
 	// Flat shape used by simple mirrors and local test feeds.
 	Version string  `json:"version"`
@@ -137,7 +139,7 @@ func Check(ctx context.Context, client *http.Client, current, feed string) Resul
 		if a.BrowserDownloadURL == "" {
 			continue
 		}
-		res.Assets = append(res.Assets, classify(a.Name, a.BrowserDownloadURL, a.Size))
+		res.Assets = append(res.Assets, classify(a.Name, a.BrowserDownloadURL, a.Size, a.Digest))
 	}
 	for _, a := range raw.Files {
 		if a.URL == "" {
@@ -237,9 +239,9 @@ func labelOf(name, platform string) string {
 	}
 }
 
-func classify(name, url string, size int64) Asset {
+func classify(name, url string, size int64, digest string) Asset {
 	p := platformOf(name)
-	return Asset{Name: name, URL: url, Size: size, Platform: p, Label: labelOf(name, p)}
+	return Asset{Name: name, URL: url, Size: size, Platform: p, Label: labelOf(name, p), Digest: strings.TrimSpace(digest)}
 }
 
 // ErrNotModified is reserved for future conditional requests.

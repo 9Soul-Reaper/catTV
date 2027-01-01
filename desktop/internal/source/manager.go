@@ -162,9 +162,16 @@ type Manager struct {
 	presetMu      sync.Mutex
 	presetRunning bool
 
-	liveMu    sync.Mutex
-	liveAt    time.Time
-	liveCache model.LiveResult
+	liveMu         sync.Mutex
+	liveAt         time.Time
+	liveCache      model.LiveResult
+	liveRefreshing bool
+
+	// browse cache (unified category pages) & detail cache.
+	browseMu    sync.Mutex
+	browseCache map[string]browseCacheEntry
+	detailMu    sync.RWMutex
+	detailCache map[string]detailCacheEntry
 
 	// aggregate cache feeds the home shelves and leaderboards.
 	aggMu    sync.RWMutex
@@ -187,6 +194,9 @@ type Manager struct {
 func NewManager(st *store.Store, client *http.Client) *Manager {
 	m := &Manager{st: st, client: client}
 	m.Reload()
+	// Channel lists change slowly; paint the live page from last session's
+	// snapshot instantly and refresh it in the background.
+	m.loadLiveCache()
 	return m
 }
 
@@ -253,6 +263,9 @@ func (m *Manager) Reload() {
 	m.liveCache = model.LiveResult{}
 	m.liveAt = time.Time{}
 	m.liveMu.Unlock()
+	m.browseMu.Lock()
+	m.browseCache = nil
+	m.browseMu.Unlock()
 	m.mu.Lock()
 	m.entries = entries
 	m.mu.Unlock()
@@ -328,7 +341,7 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 		}
 		launched++
 		e.mu.RLock()
-		fresh := e.hasCache && time.Since(e.cachedAt) < 4*time.Minute
+		fresh := e.hasCache && time.Since(e.cachedAt) < 8*time.Minute
 		cached := e.sections
 		hasCache := e.hasCache && len(cached) > 0
 		e.mu.RUnlock()
@@ -352,13 +365,13 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 		}
 		return composeHome(raw, all), m.Sources(), staleUsed
 	}
-	// Arriving sources are shown immediately; 1.5s is enough to collect the
+	// Arriving sources are shown immediately; 1.1s is enough to collect the
 	// fast ones. If NOTHING has arrived by then (cold start against slow
-	// upstreams), keep waiting up to 4.5s instead of returning an empty home
+	// upstreams), keep waiting up to 3.6s instead of returning an empty home
 	// page. Returning early marks the result stale so the page pulls once more
 	// a few seconds later, after the remaining sources land in the cache.
-	first := time.NewTimer(1500 * time.Millisecond)
-	hard := time.NewTimer(4500 * time.Millisecond)
+	first := time.NewTimer(1100 * time.Millisecond)
+	hard := time.NewTimer(3600 * time.Millisecond)
 	defer first.Stop()
 	defer hard.Stop()
 	done := 0
@@ -403,7 +416,7 @@ collect:
 // background revalidation: the result is only written into the cache.
 func (m *Manager) fetchHome(e *entry, ch chan []model.Section) {
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 4200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 3800*time.Millisecond)
 		defer cancel()
 		if !m.acquire(ctx) {
 			if ch != nil {
@@ -552,6 +565,11 @@ func (m *Manager) Warm() {
 		defer cancel()
 		_, _, _ = m.Home(ctx, false, false)
 	}()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		_, _ = m.Live(ctx, false)
+	}()
 }
 
 // Browse forwards a category/page request to one source. key == "all" (or
@@ -630,6 +648,10 @@ func (m *Manager) Detail(ctx context.Context, key, id string) (*model.Detail, er
 	if e == nil {
 		return nil, errors.New("未找到该片源")
 	}
+	ck := key + "|" + id
+	if cached := m.cachedDetail(ck); cached != nil {
+		return cached, nil
+	}
 	start := time.Now()
 	cctx, cancel := withTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -650,10 +672,51 @@ func (m *Manager) Detail(ctx context.Context, key, id string) (*model.Detail, er
 	// healthy sources and serve the first one that actually has episodes.
 	if err == nil && d != nil && len(d.Lines) == 0 && strings.TrimSpace(d.Title) != "" {
 		if alt := m.fallbackDetail(ctx, d); alt != nil {
+			m.storeDetail(ck, alt)
 			return alt, nil
 		}
 	}
+	if err == nil && d != nil && len(d.Lines) > 0 {
+		m.storeDetail(ck, d)
+	}
 	return d, err
+}
+
+type detailCacheEntry struct {
+	d  *model.Detail
+	at time.Time
+}
+
+func (m *Manager) cachedDetail(key string) *model.Detail {
+	m.detailMu.RLock()
+	e, ok := m.detailCache[key]
+	m.detailMu.RUnlock()
+	if ok && time.Since(e.at) < 10*time.Minute {
+		return e.d
+	}
+	return nil
+}
+
+func (m *Manager) storeDetail(key string, d *model.Detail) {
+	if d == nil {
+		return
+	}
+	m.detailMu.Lock()
+	if m.detailCache == nil {
+		m.detailCache = map[string]detailCacheEntry{}
+	}
+	if len(m.detailCache) >= 180 {
+		for k, v := range m.detailCache {
+			if time.Since(v.at) > 5*time.Minute {
+				delete(m.detailCache, k)
+			}
+		}
+		if len(m.detailCache) >= 240 {
+			m.detailCache = map[string]detailCacheEntry{}
+		}
+	}
+	m.detailCache[key] = detailCacheEntry{d: d, at: time.Now()}
+	m.detailMu.Unlock()
 }
 
 // titleKey normalises a title for cross-source matching (case, spaces and
@@ -744,7 +807,7 @@ func (m *Manager) fallbackDetail(ctx context.Context, cur *model.Detail) *model.
 // result per source as soon as it answers. Closing ch signals completion.
 func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.SearchSourceResult {
 	q = strings.TrimSpace(q)
-	ch := make(chan model.SearchSourceResult, 64)
+	ch := make(chan model.SearchSourceResult, 96)
 	go func() {
 		defer close(ch)
 		if q == "" {
@@ -760,6 +823,14 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 		if timeout < 1500*time.Millisecond {
 			timeout = 7 * time.Second
 		}
+		send := func(ev model.SearchSourceResult) bool {
+			select {
+			case ch <- ev:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
 		for _, e := range entries {
 			if !e.cfg.Enabled || !e.cfg.Searchable || e.isDown() {
 				continue
@@ -773,8 +844,8 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 				defer m.release()
 				start := time.Now()
 				cctx, cancel := context.WithTimeout(ctx, timeout)
-				defer cancel()
 				items, err := e.adapter.Search(cctx, q)
+				cancel()
 				lat := time.Since(start).Milliseconds()
 				e.setStatus(err, lat)
 				if err != nil {
@@ -783,13 +854,53 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 				if ctx.Err() != nil {
 					return
 				}
-				if len(items) > 0 || err != nil {
-					// Non-blocking if the consumer has gone away; buffer is generous.
-					select {
-					case ch <- model.SearchSourceResult{Type: "result", Source: e.cfg.Key, SourceNm: e.cfg.Name, Items: limitItems(items, 36), LatencyMs: lat, Error: errString(err)}:
-					case <-ctx.Done():
+				// Always report page 1 (even when empty) so the UI can settle
+				// that source's chip instead of leaving it spinning.
+				if !send(model.SearchSourceResult{
+					Type: "result", Phase: "fast", Source: e.cfg.Key, SourceNm: e.cfg.Name,
+					Items: limitItems(items, 36), LatencyMs: lat, Error: errString(err),
+				}) {
+					return
+				}
+				if err != nil || hasCloseTitle(items, q) {
+					return
+				}
+				// Deep-page pass: catalogues sort by upload time, so a real show
+				// is buried on page 2-4 behind same-named micro-dramas. Only the
+				// CMS adapter can page; emitters stream the extra rows as a delta.
+				cms, ok := e.adapter.(*CMS)
+				if !ok {
+					return
+				}
+				// Slow sources would only stretch the "searching…" state; their
+				// first page already arrived late, so skip deep pages for them.
+				if lat > 2500 {
+					return
+				}
+				mctx, mcancel := context.WithTimeout(ctx, 3200*time.Millisecond)
+				more, merr := cms.SearchMore(mctx, q, 2, 4)
+				mcancel()
+				if ctx.Err() != nil || merr != nil || len(more) == 0 {
+					return
+				}
+				seen := make(map[string]bool, len(items))
+				for _, it := range items {
+					seen[it.ID] = true
+				}
+				var delta []model.MediaItem
+				for _, it := range more {
+					if !seen[it.ID] {
+						seen[it.ID] = true
+						delta = append(delta, it)
 					}
 				}
+				if len(delta) == 0 {
+					return
+				}
+				send(model.SearchSourceResult{
+					Type: "result", Phase: "more", Source: e.cfg.Key, SourceNm: e.cfg.Name,
+					Items: limitItems(delta, 60), LatencyMs: time.Since(start).Milliseconds(),
+				})
 			}(e)
 		}
 		wg.Wait()
@@ -804,17 +915,63 @@ func errString(err error) string {
 	return truncateRunes(err.Error(), 140)
 }
 
-// Search collects and merges results from every source.
+// hasCloseTitle reports whether the page already contains the title the user
+// typed (exact or prefix); when it does there is no need to scan deeper pages.
+func hasCloseTitle(items []model.MediaItem, q string) bool {
+	nq := normTitle(q)
+	if nq == "" {
+		return false
+	}
+	for _, it := range items {
+		nt := normTitle(it.Title)
+		if nt == nq || strings.HasPrefix(nt, nq) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) Search(ctx context.Context, q string) []model.Group {
 	var all []model.MediaItem
 	for res := range m.StreamSearch(ctx, q) {
 		all = append(all, res.Items...)
 	}
-	return GroupItems(all)
+	return GroupItemsForQuery(all, q)
 }
 
-// GroupItems merges same-title hits so the UI can offer a source picker.
+// searchRelevance ranks how well a group title matches the query: exact
+// match first, then prefix, then substring. Without it a page full of
+// "狂飙之XXX" micro-dramas buries the actual show 《狂飙》.
+func searchRelevance(title, q string) int {
+	nq := normTitle(q)
+	if nq == "" {
+		return 0
+	}
+	nt := normTitle(title)
+	if nt == "" {
+		return 0
+	}
+	switch {
+	case nt == nq:
+		return 100
+	case strings.HasPrefix(nt, nq):
+		return 70
+	case strings.Contains(nt, nq):
+		return 40
+	case len([]rune(nt)) >= 2 && strings.Contains(nq, nt):
+		return 20
+	}
+	return 0
+}
+
+// GroupItems groups by normalized title (no query ranking).
 func GroupItems(items []model.MediaItem) []model.Group {
+	return GroupItemsForQuery(items, "")
+}
+
+// GroupItemsForQuery groups cross-source items by title, ordering groups by
+// relevance to q first and by cross-source coverage second.
+func GroupItemsForQuery(items []model.MediaItem, q string) []model.Group {
 	groups := []*model.Group{}
 	index := map[string]*model.Group{}
 	for _, it := range items {
@@ -840,6 +997,10 @@ func GroupItems(items []model.MediaItem) []model.Group {
 		g.Items = append(g.Items, it)
 	}
 	sort.SliceStable(groups, func(i, j int) bool {
+		ri, rj := searchRelevance(groups[i].Title, q), searchRelevance(groups[j].Title, q)
+		if ri != rj {
+			return ri > rj
+		}
 		if len(groups[i].Items) != len(groups[j].Items) {
 			return len(groups[i].Items) > len(groups[j].Items)
 		}
@@ -888,12 +1049,60 @@ func (m *Manager) Live(ctx context.Context, refresh bool) (model.LiveResult, []m
 	// Playlists barely change within a few minutes: serving the last aggregate
 	// keeps repeat visits and channel zapping instant.
 	m.liveMu.Lock()
-	if !refresh && len(m.liveCache.Channels) > 0 && time.Since(m.liveAt) < 5*time.Minute {
-		cached := m.liveCache
-		m.liveMu.Unlock()
+	hasCache := len(m.liveCache.Channels) > 0
+	fresh := hasCache && time.Since(m.liveAt) < 5*time.Minute
+	cached := m.liveCache
+	m.liveMu.Unlock()
+	if !refresh && fresh {
 		return cached, m.Sources()
 	}
+	// Stale snapshot? Serve it right away and refresh in the background so
+	// opening the live tab never waits on five playlist downloads.
+	if !refresh && hasCache {
+		go m.refreshLiveAsync()
+		return cached, m.Sources()
+	}
+	// Synchronous path (first load after a source change, or manual refresh).
+	m.liveMu.Lock()
+	already := m.liveRefreshing
+	if !already {
+		m.liveRefreshing = true
+	}
 	m.liveMu.Unlock()
+	if already {
+		if hasCache {
+			return cached, m.Sources()
+		}
+		return m.liveBuild(ctx)
+	}
+	defer func() {
+		m.liveMu.Lock()
+		m.liveRefreshing = false
+		m.liveMu.Unlock()
+	}()
+	return m.liveBuild(ctx)
+}
+
+// refreshLiveAsync updates the live cache in the background (single flight).
+func (m *Manager) refreshLiveAsync() {
+	m.liveMu.Lock()
+	if m.liveRefreshing {
+		m.liveMu.Unlock()
+		return
+	}
+	m.liveRefreshing = true
+	m.liveMu.Unlock()
+	defer func() {
+		m.liveMu.Lock()
+		m.liveRefreshing = false
+		m.liveMu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	_, _ = m.liveBuild(ctx)
+}
+
+func (m *Manager) liveBuild(ctx context.Context) (model.LiveResult, []model.SourceStatus) {
 	m.mu.RLock()
 	entries := make([]*entry, len(m.entries))
 	copy(entries, m.entries)
@@ -1058,8 +1267,66 @@ func (m *Manager) Live(ctx context.Context, refresh bool) (model.LiveResult, []m
 		m.liveCache = out
 		m.liveAt = time.Now()
 		m.liveMu.Unlock()
+		go m.saveLiveCache(out)
 	}
 	return out, m.Sources()
+}
+
+const liveCacheFile = "live_channels.json"
+
+type liveCacheDoc struct {
+	SavedAt int64            `json:"savedAt"`
+	Result  model.LiveResult `json:"result"`
+}
+
+func (m *Manager) liveCachePath() string {
+	if m.st == nil || m.st.Dir() == "" {
+		return ""
+	}
+	return filepath.Join(m.st.Dir(), "cache", liveCacheFile)
+}
+
+// loadLiveCache restores the last live channel snapshot from disk so the
+// live tab paints instantly after a restart.
+func (m *Manager) loadLiveCache() {
+	p := m.liveCachePath()
+	if p == "" {
+		return
+	}
+	b, err := os.ReadFile(p)
+	if err != nil || len(b) == 0 {
+		return
+	}
+	var doc liveCacheDoc
+	if json.Unmarshal(b, &doc) != nil || len(doc.Result.Channels) == 0 {
+		return
+	}
+	at := time.UnixMilli(doc.SavedAt)
+	if time.Since(at) > 7*24*time.Hour {
+		return
+	}
+	m.liveMu.Lock()
+	m.liveCache = doc.Result
+	m.liveAt = at
+	m.liveMu.Unlock()
+}
+
+func (m *Manager) saveLiveCache(res model.LiveResult) {
+	p := m.liveCachePath()
+	if p == "" || len(res.Channels) == 0 {
+		return
+	}
+	b, err := json.Marshal(liveCacheDoc{SavedAt: time.Now().UnixMilli(), Result: res})
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	tmp := p + ".tmp"
+	if os.WriteFile(tmp, b, 0o644) == nil {
+		_ = os.Rename(tmp, p)
+	}
 }
 
 // ---------- Source management & import ----------

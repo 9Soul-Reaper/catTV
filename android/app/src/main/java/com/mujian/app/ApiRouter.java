@@ -8,11 +8,15 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Android implementation of the desktop's local HTTP API (same JSON shapes). */
 public class ApiRouter implements LocalServer.Handler {
-    public static final String VERSION = "1.0.3";
+    public static final String VERSION = "1.0.4";
 
     private final Store store;
     private final SourceEngine engine;
@@ -21,6 +25,15 @@ public class ApiRouter implements LocalServer.Handler {
     private final DanmakuService danmaku;
     private final LocalServer server;
     private final long started = System.currentTimeMillis();
+    /** Resolved share pages (url -> direct stream URL, or "" when none). */
+    private final Map<String, String> resolveCache = new ConcurrentHashMap<>();
+    private static final Pattern[] RESOLVE_PATTERNS = {
+            Pattern.compile("(https?://[^\\s\"'<>\\\\]+\\.m3u8(?:\\?[^\\s\"'<>\\\\]*)?)", Pattern.CASE_INSENSITIVE),
+            Pattern.compile("(?i)(?:const|let|var)\\s+(?:url|playUrl|play_url|videoUrl|video_url|m3u8|streamUrl)\\s*=\\s*[\"']([^\"']+)[\"']"),
+            Pattern.compile("\"(?:url|playUrl|play_url|videoUrl|video_url|m3u8|streamUrl)\"\\s*:\\s*\"([^\"]+)\""),
+            Pattern.compile("[\"']([^\"']+\\.m3u8(?:\\?[^\"']*)?)[\"']"),
+            Pattern.compile("[\"']([^\"']+\\.(?:mp4|flv)(?:\\?[^\"']*)?)[\"']"),
+    };
 
     public ApiRouter(Store store, SourceEngine engine, Proxy proxy, SubtitleService subtitles,
                      DanmakuService danmaku, LocalServer server) {
@@ -46,6 +59,11 @@ public class ApiRouter implements LocalServer.Handler {
                 case "home": apiHome(ex); break;
                 case "browse": apiBrowse(ex); break;
                 case "update/check": apiUpdateCheck(ex); break;
+                case "update/download": apiUpdateDownload(ex); break;
+                case "update/progress": apiUpdateProgress(ex); break;
+                case "update/install": apiUpdateInstall(ex); break;
+                case "update/cancel": apiUpdateCancel(ex); break;
+                case "resolve": apiResolve(ex); break;
                 case "ranks": apiRanks(ex); break;
                 case "search/stream": apiSearchStream(ex); break;
                 case "search": apiSearch(ex); break;
@@ -181,6 +199,127 @@ public class ApiRouter implements LocalServer.Handler {
     private void apiUpdateCheck(Exchange ex) throws Exception {
         if (!isGet(ex)) { ex.sendErr(405, "method not allowed"); return; }
         ex.sendJson(200, UpdateChecker.check(ApiRouter.VERSION, "1".equals(ex.q("force"))));
+    }
+
+    // ------------------------------------------------------------------ in-app update
+
+    private void apiUpdateDownload(Exchange ex) throws Exception {
+        if (!isPost(ex)) { ex.sendErr(405, "method not allowed"); return; }
+        JSONObject info = UpdateChecker.check(ApiRouter.VERSION, true);
+        if (!info.optBoolean("ok", false)) { ex.sendErr(502, info.optString("error", "无法连接更新服务")); return; }
+        if (!info.optBoolean("hasUpdate", false)) { ex.sendErr(409, "已经是最新版本 v" + VERSION); return; }
+        JSONObject pick = null;
+        JSONArray assets = info.optJSONArray("assets");
+        if (assets != null) {
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject a = assets.optJSONObject(i);
+                if (a != null && "android".equals(a.optString("platform")) && a.optString("name").toLowerCase(Locale.ROOT).endsWith(".apk")) { pick = a; break; }
+            }
+        }
+        if (pick == null) { ex.sendErr(404, "没有找到适用于 Android 的安装包"); return; }
+        try {
+            JSONObject st = AppUpdater.start(info.optString("version"), pick.optString("name"), pick.optString("url"), pick.optLong("size", 0));
+            JSONObject o = new JSONObject();
+            o.put("ok", true); o.put("state", st);
+            ex.sendJson(200, o);
+        } catch (Exception e) {
+            ex.sendErr(400, e.getMessage() == null ? "无法开始下载" : e.getMessage());
+        }
+    }
+
+    private void apiUpdateProgress(Exchange ex) throws Exception {
+        if (!isGet(ex)) { ex.sendErr(405, "method not allowed"); return; }
+        ex.sendJson(200, AppUpdater.state());
+    }
+
+    private void apiUpdateInstall(Exchange ex) throws Exception {
+        if (!isPost(ex)) { ex.sendErr(405, "method not allowed"); return; }
+        try {
+            JSONObject st = AppUpdater.install();
+            JSONObject o = new JSONObject();
+            o.put("ok", true); o.put("state", st);
+            ex.sendJson(200, o);
+        } catch (Exception e) {
+            ex.sendErr(500, e.getMessage() == null ? "无法安装更新" : e.getMessage());
+        }
+    }
+
+    private void apiUpdateCancel(Exchange ex) throws Exception {
+        if (!isPost(ex)) { ex.sendErr(405, "method not allowed"); return; }
+        AppUpdater.cancel();
+        JSONObject o = new JSONObject();
+        o.put("ok", true); o.put("state", AppUpdater.state());
+        ex.sendJson(200, o);
+    }
+
+    // ------------------------------------------------------------------ share-page resolver
+
+    private static boolean isDirectMedia(String url) {
+        String p = url.toLowerCase(Locale.ROOT);
+        int q = p.indexOf('?');
+        if (q >= 0) p = p.substring(0, q);
+        for (String ext : new String[]{".m3u8", ".mp4", ".flv", ".mkv", ".webm", ".mov", ".ts"}) {
+            if (p.endsWith(ext)) return true;
+        }
+        return false;
+    }
+
+    private static String extractStream(String html, String base) {
+        for (Pattern re : RESOLVE_PATTERNS) {
+            Matcher m = re.matcher(html);
+            int n = 0;
+            while (m.find() && n++ < 6) {
+                String c = m.group(1);
+                if (c == null) continue;
+                c = c.trim().replace("\\/", "/");
+                if (c.isEmpty()) continue;
+                try {
+                    java.net.URL abs = new java.net.URL(new java.net.URL(base), c);
+                    String proto = abs.getProtocol();
+                    if ("http".equals(proto) || "https".equals(proto)) return abs.toString();
+                } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private void apiResolve(Exchange ex) throws Exception {
+        if (!isGet(ex)) { ex.sendErr(405, "method not allowed"); return; }
+        String raw = ex.q("url").trim();
+        if (!raw.startsWith("http://") && !raw.startsWith("https://")) { ex.sendErr(400, "播放地址无效"); return; }
+        if (isDirectMedia(raw)) {
+            JSONObject o = new JSONObject();
+            o.put("ok", true); o.put("url", raw); o.put("direct", true);
+            ex.sendJson(200, o);
+            return;
+        }
+        String hit = resolveCache.get(raw);
+        if (hit != null) {
+            JSONObject o = new JSONObject();
+            if (!hit.isEmpty()) { o.put("ok", true); o.put("url", hit); }
+            else { o.put("ok", false); o.put("error", "没有找到可播放的视频流"); }
+            ex.sendJson(200, o);
+            return;
+        }
+        String found = null;
+        try {
+            java.net.URL u = new java.net.URL(raw);
+            Map<String, String> h = new LinkedHashMap<>();
+            h.put("User-Agent", Net.DESKTOP_UA);
+            h.put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            h.put("Referer", u.getProtocol() + "://" + u.getHost() + "/");
+            Net.Resp r = Net.open("GET", raw, h, null, 7000, 7000, 3);
+            if (r.code >= 200 && r.code < 400) {
+                String body = new String(Net.readAll(r, 512 << 10), StandardCharsets.UTF_8);
+                found = extractStream(body, r.finalUrl == null ? raw : r.finalUrl);
+            }
+        } catch (Exception ignored) {}
+        if (resolveCache.size() > 300) resolveCache.clear();
+        resolveCache.put(raw, found == null ? "" : found);
+        JSONObject o = new JSONObject();
+        if (found != null) { o.put("ok", true); o.put("url", found); }
+        else { o.put("ok", false); o.put("error", "没有找到可播放的视频流"); }
+        ex.sendJson(200, o);
     }
 
     private void apiRanks(Exchange ex) throws Exception {

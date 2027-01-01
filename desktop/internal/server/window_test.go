@@ -9,23 +9,23 @@ import (
 )
 
 type fakeWindow struct {
-	moveX, moveY int
-	moves        int
-	refuse       bool
+	moveX, moveY   int
+	moves          int
+	refuse         bool
 	bx, by, bw, bh int
 }
 
-func (f *fakeWindow) Minimize()                 {}
-func (f *fakeWindow) ToggleMaximize() bool      { return false }
-func (f *fakeWindow) Close()                    {}
-func (f *fakeWindow) StartDrag()                {}
-func (f *fakeWindow) ToggleFullscreen() bool    { return false }
-func (f *fakeWindow) Maximized() bool           { return false }
-func (f *fakeWindow) Fullscreen() bool          { return false }
-func (f *fakeWindow) ToggleMini() bool          { return false }
-func (f *fakeWindow) Mini() bool                { return false }
-func (f *fakeWindow) ToggleTop() bool           { return false }
-func (f *fakeWindow) Top() bool                 { return false }
+func (f *fakeWindow) Minimize()                    {}
+func (f *fakeWindow) ToggleMaximize() bool         { return false }
+func (f *fakeWindow) Close()                       {}
+func (f *fakeWindow) StartDrag()                   {}
+func (f *fakeWindow) ToggleFullscreen() bool       { return false }
+func (f *fakeWindow) Maximized() bool              { return false }
+func (f *fakeWindow) Fullscreen() bool             { return false }
+func (f *fakeWindow) ToggleMini() bool             { return false }
+func (f *fakeWindow) Mini() bool                   { return false }
+func (f *fakeWindow) ToggleTop() bool              { return false }
+func (f *fakeWindow) Top() bool                    { return false }
 func (f *fakeWindow) Bounds() (int, int, int, int) { return f.bx, f.by, f.bw, f.bh }
 func (f *fakeWindow) MoveTo(x, y int) bool {
 	if f.refuse {

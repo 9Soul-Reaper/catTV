@@ -8,7 +8,7 @@ import {
 import { api, imageURL, posterURL, backdropURL, playableURL } from './api.js';
 import { Player } from './player.js';
 
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.0.4';
 const ACCENTS = ['cinnabar', 'pine', 'indigo', 'ochre'];
 const LANGS = [
   { id: 'zh-cn', label: '简体中文' },
@@ -881,6 +881,19 @@ function finishSearch(st) {
   updateSearchBody();
 }
 
+// How well a result title matches what the user typed: exact > prefix >
+// substring > partial reverse match. Without this a page full of
+// "狂飙之XXX" micro-dramas buries the actual show 《狂飙》.
+function searchTitleRank(title, q) {
+  const t = normTitle(title || ''), n = normTitle(q || '');
+  if (!n || !t) return 0;
+  if (t === n) return 100;
+  if (t.startsWith(n)) return 70;
+  if (t.includes(n)) return 40;
+  if (t.length >= 2 && n.includes(t)) return 20;
+  return 0;
+}
+
 function handleSearchEvent(st, evt) {
   if (!evt) return;
   if (evt.type === 'done') { finishSearch(st); return; }
@@ -888,10 +901,15 @@ function handleSearchEvent(st, evt) {
   const key = evt.source;
   if (!key) return;
   const items = Array.isArray(evt.items) ? evt.items : [];
+  const phase = evt.phase || 'fast';
+  const prev = st.statuses[key];
+  const more = phase === 'more' && prev && prev.state === 'done';
   st.statuses[key] = {
-    state: evt.error && !items.length ? 'error' : 'done',
-    name: evt.sourceName || st.statuses[key]?.name || key,
-    count: items.length, latency: evt.latencyMs || 0, error: evt.error || '',
+    state: more ? 'done' : (evt.error && !items.length ? 'error' : 'done'),
+    name: evt.sourceName || prev?.name || key,
+    count: (more ? (prev.count || 0) : 0) + items.length,
+    latency: evt.latencyMs || prev?.latency || 0,
+    error: more ? '' : (evt.error || ''),
   };
   for (const item of items) {
     registerItem(item);
@@ -906,8 +924,12 @@ function handleSearchEvent(st, evt) {
       if (!g.sources.some(x => x.source === item.source)) g.sources.push({ source: item.source, sourceName: item.sourceName || item.source, item });
     }
   }
-  // Built-in (fast, high confidence) first, then multi-source groups.
-  st.groups.sort((a, b) => (b.sources.length - a.sources.length) || (Number(b.sources.some(s => s.source === 'mujian')) - Number(a.sources.some(s => s.source === 'mujian'))));
+  // Relevance first (exact / prefix / substring), then cross-source coverage.
+  st.groups.sort((a, b) =>
+    (searchTitleRank(b.title, st.q) - searchTitleRank(a.title, st.q)) ||
+    (b.sources.length - a.sources.length) ||
+    (Number(b.sources.some(s => s.source === 'mujian')) - Number(a.sources.some(s => s.source === 'mujian'))) ||
+    String(a.title || '').localeCompare(String(b.title || ''), 'zh'));
   updateSearchBody();
 }
 
@@ -2737,22 +2759,182 @@ function renderUpdateNotes(md) {
   return html || '<p>本次更新带来了一些体验改进与问题修复。</p>';
 }
 
-function showUpdateModal(info) {
+// ---------- In-app update: download + install without leaving catTV ----------
+const updFlow = { ctx: null, timer: 0 };
+
+function updateAssetForPlatform(info) {
   const pk = updatePlatformKey();
-  const assets = Array.isArray(info.assets) ? info.assets : [];
+  const assets = Array.isArray(info?.assets) ? info.assets : [];
   const sorted = [...assets].sort((a, b) => Number(b.platform === pk) - Number(a.platform === pk));
-  const main = sorted.find(a => a.platform === pk) || sorted[0] || null;
+  return { sorted, main: sorted.find(a => a.platform === pk) || sorted[0] || null };
+}
+
+function updStopPolling() {
+  clearTimeout(updFlow.timer);
+  updFlow.timer = 0;
+}
+
+function updPhaseText(state, info) {
+  const v = info?.version || '';
+  switch (state?.phase) {
+    case 'downloading': return { head: `正在下载 v${v}`, sub: '在软件内直接下载，进度与网速实时显示' };
+    case 'verifying': return { head: `正在校验 v${v} 安装包…`, sub: '校验通过后即可一键安装，确保文件完整' };
+    case 'ready': return { head: `v${v} 已下载完成`, sub: '点击「重启并安装」，catTV 会自动替换为新版本并重新打开' };
+    case 'installing': return state?.android
+      ? { head: '已打开系统安装界面', sub: '在系统弹窗里点「安装」并等待完成，装好后打开新版本 catTV 即可' }
+      : { head: '正在重启并安装…', sub: '窗口会自动关闭并重新打开新版本，请稍候' };
+    case 'error': return { head: '更新没有完成', sub: '可以点击右下角重试，或前往发布页手动下载' };
+    default: return { head: `应用内更新到 v${v}`, sub: '自动下载并安装，无需打开浏览器；下载完成后点击重启即可' };
+  }
+}
+
+function updRender() {
+  const ctx = updFlow.ctx;
+  if (!ctx || !ctx.root || !ctx.root.isConnected) return;
+  const { root, info } = ctx;
+  const st = ctx.state || { phase: 'idle' };
+  const phase = st.phase || 'idle';
+  const txt = updPhaseText(st, info);
+  const q = sel => root.querySelector(sel);
+  const head = q('#mj-upd-head'), sub = q('#mj-upd-sub'), pct = q('#mj-upd-pct');
+  const prog = q('#mj-upd-prog'), fill = q('#mj-upd-fill'), meta = q('#mj-upd-meta'), err = q('#mj-upd-err');
+  const btn = q('[data-update-main]'), skip = q('[data-update-skip]');
+  if (head) head.textContent = txt.head;
+  if (sub) sub.textContent = txt.sub;
+  const busy = phase === 'downloading' || phase === 'verifying' || phase === 'installing';
+  const showBar = busy || phase === 'ready' || phase === 'error';
+  if (prog) {
+    prog.hidden = !showBar;
+    prog.classList.toggle('is-indeterminate', phase === 'verifying' || phase === 'installing');
+    prog.classList.toggle('is-error', phase === 'error');
+  }
+  if (meta) meta.hidden = !showBar;
+  const rawPct = clamp(Number(st.percent) || 0, 0, 100);
+  const shown = ['verifying', 'ready', 'installing'].includes(phase) ? 100 : rawPct;
+  if (fill) fill.style.width = `${shown.toFixed(1)}%`;
+  if (pct) pct.textContent = phase === 'downloading' ? `${rawPct.toFixed(rawPct < 10 ? 1 : 0)}%` : (['verifying', 'ready', 'installing'].includes(phase) ? '100%' : '');
+  const sizeEl = q('#mj-upd-size'), spEl = q('#mj-upd-speed');
+  if (phase === 'downloading') {
+    const tot = Number(st.total) || 0;
+    if (sizeEl) sizeEl.textContent = tot > 0 ? `${fmtBytes(st.received || 0)} / ${fmtBytes(tot)}` : `${fmtBytes(st.received || 0)}`;
+    if (spEl) spEl.textContent = Number(st.speedBps) > 0 ? `${fmtBytes(st.speedBps)}/s` : '连接中…';
+  } else if (phase === 'verifying') {
+    if (sizeEl) sizeEl.textContent = '校验安装包…';
+    if (spEl) spEl.textContent = st.asset || '';
+  } else if (phase === 'ready') {
+    if (sizeEl) sizeEl.textContent = `${fmtBytes(st.received || st.total || 0)} · 校验通过`;
+    if (spEl) spEl.textContent = st.asset || '';
+  } else if (phase === 'installing') {
+    if (sizeEl) sizeEl.textContent = '即将重启';
+    if (spEl) spEl.textContent = '';
+  } else if (phase === 'error') {
+    if (sizeEl) sizeEl.textContent = st.error || '下载失败';
+    if (spEl) spEl.textContent = '';
+  } else {
+    if (sizeEl) sizeEl.textContent = '';
+    if (spEl) spEl.textContent = '';
+  }
+  if (err) { err.hidden = phase !== 'error'; err.textContent = phase === 'error' ? (st.error || '更新失败，请重试') : ''; }
+  if (btn) {
+    btn.disabled = busy;
+    if (phase === 'downloading') btn.innerHTML = `${icon('download', 15)} 下载中 ${rawPct.toFixed(0)}%`;
+    else if (phase === 'verifying') btn.innerHTML = `${icon('refresh', 15)} 正在校验…`;
+    else if (phase === 'ready') btn.innerHTML = `${icon('refresh', 15)} 重启并安装 v${esc(info.version || '')}`;
+    else if (phase === 'installing') btn.innerHTML = st.android ? `${icon('check', 15)} 等待系统安装完成` : `${icon('refresh', 15)} 正在重启并安装…`;
+    else if (phase === 'error') btn.innerHTML = `${icon('refresh', 15)} 重新下载`;
+    else btn.innerHTML = `${icon('download', 15)} 立即更新到 v${esc(info.version || '')}`;
+  }
+  if (skip) skip.disabled = busy;
+}
+
+function updPoll() {
+  const ctx = updFlow.ctx;
+  if (!ctx) return;
+  if (!ctx.root || !ctx.root.isConnected) { updFlow.ctx = null; updStopPolling(); return; }
+  api.updateProgress().then(st => {
+    if (updFlow.ctx !== ctx) return;
+    ctx.state = st || { phase: 'idle' };
+    updRender();
+    const ph = ctx.state.phase;
+    if (ph === 'downloading') updFlow.timer = setTimeout(updPoll, 320);
+    else if (ph === 'verifying') updFlow.timer = setTimeout(updPoll, 260);
+    else if (ph === 'installing') updFlow.timer = setTimeout(updPoll, 1200);
+  }).catch(() => {
+    if (updFlow.ctx === ctx && ctx.state?.phase === 'downloading') updFlow.timer = setTimeout(updPoll, 1200);
+  });
+}
+
+async function updStartDownload(ctx) {
+  updStopPolling();
+  ctx.state = { phase: 'downloading', version: ctx.info.version, percent: 0, received: 0, total: 0, speedBps: 0 };
+  updRender();
+  try {
+    const res = await api.updateDownload();
+    if (updFlow.ctx !== ctx || !ctx.root.isConnected) return;
+    ctx.state = res?.state || { phase: 'downloading' };
+    updRender();
+    updPoll();
+  } catch (e) {
+    if (updFlow.ctx !== ctx) return;
+    const status = e && e.status;
+    if (status === 404 || status === 405 || status === 501) {
+      // Older server builds have no in-app download endpoint: fall back.
+      const { main } = updateAssetForPlatform(ctx.info);
+      toast('当前版本不支持应用内更新，已为你打开下载页', 'info', 2800);
+      openExternalURL(main ? main.url : ctx.info.url);
+      ctx.state = { phase: 'idle' };
+      updRender();
+      return;
+    }
+    ctx.state = { phase: 'error', error: e.message || '无法开始下载' };
+    updRender();
+  }
+}
+
+async function updInstallNow(ctx) {
+  if (!ctx.state || ctx.state.phase !== 'ready') return;
+  ctx.state = { ...ctx.state, phase: 'installing', percent: 100 };
+  updRender();
+  try {
+    await api.updateInstall();
+    if (updFlow.ctx !== ctx) return;
+    if (updatePlatformKey() === 'android') {
+      // The system package installer is now in front; nothing left to poll.
+      ctx.state = { ...ctx.state, phase: 'installing', android: true };
+      updRender();
+      return;
+    }
+    // The helper script swaps the binary and relaunches after this process exits.
+    updFlow.timer = setTimeout(updPoll, 1200);
+  } catch (e) {
+    ctx.state = { ...ctx.state, phase: 'error', error: e.message || '无法自动安装' };
+    updRender();
+  }
+}
+
+function showUpdateModal(info) {
+  const { sorted, main } = updateAssetForPlatform(info);
   const pub = info.publishedAt ? new Date(info.publishedAt) : null;
   const pubText = pub && !isNaN(pub.getTime()) ? fmtDate(pub.getTime()) : '';
-  const assetHtml = sorted.length ? `<div class="update-assets-title">直接下载</div>
-      <div class="update-assets">${sorted.map(a => `<button class="update-asset ${a.platform === pk ? 'is-primary' : ''}" data-update-url="${esc(a.url)}">
+  const assetHtml = sorted.length ? `<details class="update-more"><summary>手动下载 / 其他平台安装包</summary>
+      <div class="update-assets">${sorted.map(a => `<button class="update-asset ${a.platform === updatePlatformKey() ? 'is-primary' : ''}" data-update-url="${esc(a.url)}">
         ${icon(a.platform === 'windows' ? 'monitor' : a.platform === 'android' ? 'pip' : 'download', 16)}
-        <span><b>${esc(a.label || a.name || '下载')}</b><small>${a.size ? fmtBytes(a.size) : ''}${a.platform === pk ? ' · 推荐' : ''}</small></span>
-      </button>`).join('')}</div>` : '';
+        <span><b>${esc(a.label || a.name || '下载')}</b><small>${a.size ? fmtBytes(a.size) : ''}${a.platform === updatePlatformKey() ? ' · 推荐' : ''}</small></span>
+      </button>`).join('')}</div></details>` : '';
   const body = `<div class="update-hero">
       <div class="update-badge">${icon('sparkle', 14)} 发现新版本</div>
       <div class="update-title">catTV v${esc(info.version)} 已经可以更新</div>
       <div class="update-ver"><span>当前 v${esc(info.current || APP_VERSION)}</span>${icon('arrow-right', 14)}<b>v${esc(info.version)}</b>${pubText ? `<em>${esc(pubText)} 发布</em>` : ''}</div>
+    </div>
+    <div class="update-appcard">
+      <div class="update-appcard-main">
+        <div class="update-appicon">${icon('download', 19)}</div>
+        <div class="update-apptext"><b id="mj-upd-head">应用内更新到 v${esc(info.version)}</b><span id="mj-upd-sub">自动下载并安装，无需打开浏览器</span></div>
+        <span class="update-apppct" id="mj-upd-pct"></span>
+      </div>
+      <div class="update-progress" id="mj-upd-prog" hidden><div class="update-progress-fill" id="mj-upd-fill"></div></div>
+      <div class="update-progress-meta" id="mj-upd-meta" hidden><span id="mj-upd-size"></span><span id="mj-upd-speed"></span></div>
+      <div class="update-err" id="mj-upd-err" hidden></div>
     </div>
     <div class="update-notes">${renderUpdateNotes(info.notes)}</div>
     ${assetHtml}`;
@@ -2761,16 +2943,36 @@ function showUpdateModal(info) {
     body,
     width: 580,
     className: 'update-modal',
-    footer: `${info.url ? `<button class="btn btn-ghost btn-sm" data-update-url="${esc(info.url)}">${icon('external', 15)} 前往发布页</button>` : ''}<span class="spacer"></span><button class="btn btn-ghost btn-sm" data-update-skip>跳过此版本</button><button class="btn btn-primary btn-sm" data-update-main>${icon('download', 15)} ${main ? '立即下载 v' + esc(info.version) : '前往查看'}</button>`,
+    footer: `${info.url ? `<button class="btn btn-ghost btn-sm" data-update-url="${esc(info.url)}">${icon('external', 15)} 发布页</button>` : ''}<span class="spacer"></span><button class="btn btn-ghost btn-sm" data-update-skip>跳过此版本</button><button class="btn btn-primary btn-sm" data-update-main>${icon('download', 15)} 立即更新到 v${esc(info.version)}</button>`,
   });
   const root = modal.el;
+  const ctx = { info, root, modal, state: { phase: 'idle' } };
+  updStopPolling();
+  updFlow.ctx = ctx;
+  updRender();
   root.querySelectorAll('[data-update-url]').forEach(b => b.addEventListener('click', e => { e.preventDefault(); openExternalURL(b.dataset.updateUrl); }));
-  root.querySelector('[data-update-main]')?.addEventListener('click', () => openExternalURL(main ? main.url : info.url));
+  root.querySelector('[data-update-main]')?.addEventListener('click', () => {
+    const ph = ctx.state.phase;
+    if (ph === 'ready') updInstallNow(ctx);
+    else if (ph === 'idle' || ph === 'error') updStartDownload(ctx);
+  });
   root.querySelector('[data-update-skip]')?.addEventListener('click', () => {
+    if (ctx.state.phase === 'downloading' || ctx.state.phase === 'verifying') api.updateCancel().catch(() => {});
     try { localStorage.setItem('mj-update-skip', info.version || ''); } catch {}
     toast(`已跳过 v${info.version}，之后可在「设置 → 检查更新」重新查看`, 'info', 2600);
     modal.close();
   });
+  // A download may still be running from a dialog that was closed earlier:
+  // pick its progress back up instead of starting from zero.
+  api.updateProgress().then(st => {
+    if (updFlow.ctx !== ctx || !root.isConnected) return;
+    const active = ['downloading', 'verifying', 'ready', 'installing', 'error'].includes(st?.phase);
+    if (st && st.version === info.version && active) {
+      ctx.state = st;
+      updRender();
+      if (['downloading', 'verifying', 'installing'].includes(st.phase)) updPoll();
+    }
+  }).catch(() => {});
 }
 
 async function maybeCheckUpdate(manual = false) {

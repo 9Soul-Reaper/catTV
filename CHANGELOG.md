@@ -2,6 +2,26 @@
 
 All notable changes to catTV are documented here. The format loosely follows Keep a Changelog and the project uses semantic versioning.
 
+## [1.0.4] - 2027-01-01
+
+### Added
+- **In-app self-update**: the update dialog now downloads, verifies and installs inside catTV. `internal/selfupdate` streams the platform asset with live progress / speed / size, verifies the GitHub release `digest` (SHA-256) before making it installable, and exposes `POST /api/update/download|progress|install|cancel`. Windows stages a `.bat` that waits for the process to exit, swaps the EXE and relaunches; Linux unpacks the `.tar.gz` and relaunches; Android ships `AppUpdater` + `UpdateFileProvider` (downloads to cache, then opens the system package installer); servers without the endpoints fall back to the release page.
+- **Two-phase search**: `CMS.searchPage` / `SearchMore` stream page 1 from every source first (`phase: "fast"`) and deep pages 2–4 afterwards (`phase: "more"`), stopping deep paging once an exact title hit is found. Results are re-ranked by relevance (exact 100 > prefix 70 > contains 40 > reverse contains 20) then coverage, on both desktop and Android.
+- **Share-page resolver**: `/api/resolve` (Go) and `ApiRouter.apiResolve` (Java) extract the real `.m3u8` / `.mp4` from `/share/` and `/play/` landing pages returned by some sources; the player resolves such lines before choosing HLS vs progressive.
+
+### Fixed
+- **Confirm dialog left an invisible full-screen blocker**: clicking a confirm dialog's backdrop resolved the promise without closing the modal, so the next click on the confirm button did nothing (history was not cleared) and every later click — including the titlebar close X — was swallowed by the stale `.modal-backdrop`. `openModal` now supports `onClose`, every close path (X, Escape, backdrop, programmatic) funnels through it, and `confirmDialog` resolves exactly once.
+- **Titlebar close X did nothing**: `winCtrl.Close()` now posts `WM_CLOSE` straight to the frame window (go-webview2's wndproc destroys the window and quits the message loop) with a 4-second watchdog that force-exits if the loop is wedged, instead of relying on the UI-thread dispatch queue.
+- **Shortcuts dying after a while / after toggles**: `SetFocus` called from HTTP handler goroutines is ignored by Windows (a thread can only focus windows it created), so fullscreen / mini / pin toggles (and returning to the app) could leave keyboard focus on the frame. Focus now moves to the WebView child through `wv.Dispatch` on the UI thread, and `WM_ACTIVATE` re-focuses the page whenever the window becomes active. Player shortcuts also ignore focus left on range sliders / buttons (`isTextEntry`) and the progress readout tracks `_seeking` instead of `activeElement`, so dragging the seek bar no longer freezes the timer or kills Space/F/L/arrows.
+- **Stale UI after updates**: bundled assets are unhashed and were served with `max-age=3600`; both the Go server and Android `LocalServer` now send `Cache-Control: no-cache` for `/assets/*`, so a WebView never keeps running an older build's `app.js` / `util.js`.
+- **Unreliable sources**: stricter audit — dual probes (`庆余年`, `甄嬛传`), a candidate must return relevant results (titles must actually contain the query), adult-content share over 35% rejects the site, search failure is retried once, and a real playable link (`.m3u8/.mp4/.flv/.mkv` or a `/share/` / `/play/` page) is required. Removed the out-of-bounds 森林资源 (`slapibf.com`) and query-ignoring 无尽资源 (`wujinapi.com/.me`).
+
+### Changed
+- **Faster & lighter**: `Home` first wait 1.5s → 1.1s (hard cap 3.6s, per-source 3.8s, fresh window 8 min); discover `browseAll` fetches every source concurrently with a 2.6s collection window and 45s in-memory cache; `Live` caches 5 min in memory plus a 7-day disk cache (`cache/live_channels.json`) with stale-while-revalidate; `Detail` keeps a 10-min in-memory cache; browsing no longer goes through the 6-source concurrency cap.
+- Content filter expanded (adult vocabulary + short-drama junk types); live preset candidates 7 → first 5 healthy.
+- Source pack: 25 site groups / 29 candidate URLs (`PresetVersion = 7`), still up to 15 enabled + 3 backups.
+- Version bumped to 1.0.4 across desktop, Linux, Android (`versionName 1.0.4` / `versionCode 5`), scripts, workflow and docs. Sizes: Windows EXE 2.78 MiB, Android APK 0.47 MiB, Linux tar.gz / DEB 2.63 MiB.
+
 ## [1.0.3] - 2027-01-01
 
 ### Fixed

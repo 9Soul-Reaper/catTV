@@ -25,6 +25,19 @@ const SPEEDS = [0.75, 1, 1.25, 1.5, 2, 2.5, 3];
 
 function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }
 function looksHls(url) { return /\.m3u8(\?|#|$)/i.test(url || '') || /\.m3u8/i.test(decodeURIComponent(url || '')); }
+// Only real text fields swallow keyboard shortcuts. Range sliders (seek bar,
+// volume), checkboxes and buttons inside the player must never do so: Chromium
+// keeps focus on <input type="range"> after a drag, which silently killed
+// Space/F/L/arrows and froze the progress readout.
+function isTextEntry(el) {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'textarea') return true;
+  if (tag !== 'input') return false;
+  const type = (el.getAttribute('type') || 'text').toLowerCase();
+  return !['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'color', 'image'].includes(type);
+}
 function qualityLabel(level) {
   if (!level) return '';
   const h = Number(level.height) || 0;
@@ -387,7 +400,11 @@ export class Player {
       // bubbled to the overlay and paused the video right after seeking.
       if (e.target.closest('.player-bar, .player-top, .p-pop, .p-sheet')) return;
       if (e.target.closest('.player-center') && e.target.closest('.p-error-card')) return;
-      if (!this.sheet) this.togglePlay();
+      if (!this.sheet) {
+        const ae = document.activeElement;
+        if (ae && ae !== document.body && isTextEntry(ae)) { try { ae.blur(); } catch {} }
+        this.togglePlay();
+      }
     });
     o.addEventListener('dblclick', e => {
       if (this.locked) return;
@@ -428,13 +445,24 @@ export class Player {
       if (c) c.textContent = fmtTime(t);
       return t;
     };
-    seek.addEventListener('pointerdown', () => { this._wasPlayingBeforeSeek = !v.paused && !v.ended; });
+    const releaseSeek = () => {
+      this._seeking = false;
+      // Drop focus off the slider so Space / F / L work again right away.
+      try { if (document.activeElement === seek) seek.blur(); } catch {}
+    };
+    seek.addEventListener('pointerdown', () => {
+      this._wasPlayingBeforeSeek = !v.paused && !v.ended;
+      this._seeking = true;
+    });
+    seek.addEventListener('pointerup', releaseSeek);
+    seek.addEventListener('pointercancel', releaseSeek);
     seek.addEventListener('input', previewSeek);
     // Seek and auto-resume: dragging the bar used to leave the video paused
     // (or buffer-stalled) so the user had to click play again every time.
     seek.addEventListener('change', () => {
+      this._seeking = false;
       const t = previewSeek();
-      if (t === null) return;
+      if (t === null) { releaseSeek(); return; }
       this._resumeAfterSeek = true;
       try { v.currentTime = t; } catch {}
       if (!this.isError) {
@@ -444,6 +472,7 @@ export class Player {
         this.setStatus(`已定位到 ${fmtTime(t)}`, 1200);
       }
       this.showControls(); this.scheduleIdle();
+      releaseSeek();
     });
     const vol = o.querySelector('#mj-vol');
     vol.value = String(this.video.volume);
@@ -455,6 +484,7 @@ export class Player {
     vol.addEventListener('change', () => {
       if (this.opts.onVolume) this.opts.onVolume(this.video.volume);
     });
+    vol.addEventListener('pointerup', () => { try { if (document.activeElement === vol) vol.blur(); } catch {} });
   }
 
   action(a, btn, e) {
@@ -573,7 +603,7 @@ export class Player {
     const cur = o.querySelector('#mj-cur'), dur = o.querySelector('#mj-dur'), seek = o.querySelector('#mj-seek');
     if (cur) cur.textContent = fmtTime(c);
     if (dur) dur.textContent = this.isLive ? '直播' : (d ? fmtTime(d) : '--:--');
-    if (seek && document.activeElement !== seek) {
+    if (seek && !this._seeking) {
       const val = d ? clamp(c / d, 0, 1) : 0;
       seek.value = String(Math.round(val * 1000));
       seek.style.setProperty('--p', `${(val * 100).toFixed(1)}%`);
@@ -833,6 +863,16 @@ export class Player {
     let url = '';
     try { url = playableURL(ep.url, this.item.ref || ''); } catch {}
     if (!url) { this.handleError('播放地址无效'); return; }
+
+    // Share pages (/share/<hash>) embed the real m3u8 inside their HTML.
+    // Ask the local server to resolve them before choosing the player engine.
+    if (!looksHls(ep.url) && !/\/api\/(?:proxy|stream|media)/i.test(ep.url || '') && !/\.(?:mp4|flv|mkv|webm|mov)(\?|#|$)/i.test(ep.url || '')) {
+      try {
+        const rs = await api.resolve(ep.url);
+        if (this.closed || token !== this.tokens.play) return;
+        if (rs && rs.ok && rs.url) url = playableURL(rs.url, this.item.ref || '');
+      } catch {}
+    }
 
     const isHls = looksHls(ep.url) || /\/api\/(?:proxy|stream|media)/i.test(ep.url || '');
     if (this.sheet === 'eps' || this.sheet === 'subs') this.openSheet(null);
@@ -1521,7 +1561,7 @@ export class Player {
 
   bindDanmakuSheet(root) {
     const input = root.querySelector('#mj-dm-input');
-    if (input) input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); this.sendDanmaku(); } });
+    if (input) input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); this.sendDanmaku(); try { input.blur(); } catch {} } });
     const mode = root.querySelector('#mj-dm-mode');
     if (mode) mode.addEventListener('change', () => { this.dmUi.mode = Number(mode.value) || 1; });
     root.querySelectorAll('[data-dm-opt]').forEach(inp => {
@@ -2163,19 +2203,21 @@ export class Player {
   onKey(e) {
     if (this.closed) return;
     const target = e.target;
-    const tag = (target && target.tagName) || '';
     const inPlayer = !!(target && target.closest && target.closest('#mj-player'));
-    // Typing only counts while the focus is inside the player's own inputs.
-    // A stale input behind the overlay (search box, settings key field) must
-    // never swallow shortcuts; clear it and keep handling the key.
     const active = document.activeElement;
-    const activeTag = (active && active.tagName) || '';
-    const staleEditable = !inPlayer && (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT' || !!(active && active.isContentEditable));
-    if (staleEditable && active && active.blur) { try { active.blur(); } catch {} }
-    const editing = inPlayer && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(target && target.isContentEditable));
-    // IME composition should only hide keys while typing into an input. A stuck
-    // composition flag on the page (keyCode 229 / isComposing) used to kill all
-    // shortcuts until the player was reopened; outside inputs we trust code/key.
+    const activeInPlayer = !!(active && active !== document.body && active.closest && active.closest('#mj-player'));
+    // A stale text field behind the overlay (search box, settings key field)
+    // must never swallow shortcuts: clear it and keep handling the key.
+    if (!inPlayer && isTextEntry(active)) {
+      try { active.blur(); } catch {}
+    }
+    // Only text entry counts as typing. Focused range sliders/buttons inside
+    // the player (left behind after dragging the seek bar, clicking play, …)
+    // must keep every shortcut working.
+    const editing = (inPlayer && isTextEntry(target)) || (activeInPlayer && isTextEntry(active));
+    // IME composition should only hide keys while typing into a text field. A
+    // stuck composition flag on the page (keyCode 229 / isComposing) used to
+    // kill all shortcuts until the player was reopened; elsewhere trust code/key.
     if ((e.isComposing || e.keyCode === 229) && editing) return;
     const code = e.code || '';
     const k = String(e.key || '').toLowerCase();

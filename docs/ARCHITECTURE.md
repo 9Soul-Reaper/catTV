@@ -292,3 +292,40 @@ WebView2 的鼠标捕获在浏览器进程，宿主线程 `ReleaseCapture()` 无
 - CSS Theme v10：高频小浮层去掉 `backdrop-filter` 改半透明实底，`.glass` 26px / `.glass-strong` 30px，`.p-pop/.p-sheet/.suggest` 16px；
 - `main.go`：`SetMemoryLimit(32 MiB)`、`SetGCPercent(50)`，HTTP 空闲连接 32/4/30s，WebView2 只保留 4 个播放相关开关 + 失败自动回退默认参数（`newWebView` recover 后重试一次）；`proxy.go` 图片缓存阈值 180→120、保留 64 张；
 - 体积：EXE 2.72 MiB（UPX）、APK 0.44 MiB、Linux tar.gz 2.57 MiB、DEB 2.58 MiB。
+
+
+## 13. v1.0.4：应用内更新、两阶段搜索、源审计加固、焦点/遮罩/关闭修复
+
+### 13.1 应用内更新（`internal/selfupdate`）
+- 服务端 `Server.upd = selfupdate.New("")`，路由 `POST /api/update/download|progress|install|cancel`（`api_update.go`）；`Options.Quit` / `SetQuit` 在安装完成后结束进程（桌面 `os.Exit(0)`，headless 拒绝安装并返回 501）。
+- `Manager.Start(Asset)` 校验 URL（仅 http/https）与文件名（`cleanSegment` 去掉路径分隔符与 `..`），随后在独立 goroutine 流式下载到 `<dir>/<version>/<name>.part`，每 140ms 刷新一次 `State{Phase, Version, Asset, Received, Total, Percent, SpeedBps}`（速度做 0.72/0.28 指数平滑），读完后先切 `verifying`，按 GitHub Release API 的 `digest`（`sha256:<hex>`）校验，通过才 `Rename` 成正式文件并进入 `ready`；`readyFile()` 会复查文件存在且非空。取消/中断删除 `.part` 并回到 `idle`。
+- Windows `install_windows.go` 写出 `.bat`：等待当前 PID 退出 → 复制覆盖 `os.Executable()` → 启动新版本 → 自删；Linux `install_linux.go` 解包 `.tar.gz` 找到新二进制替换后重启；其它平台返回不支持。Android 为 `AppUpdater`（下载到 `cache/update/`，经 `UpdateFileProvider` 交给系统安装器）与 `AppUpdater.state()`；`ApiRouter` 暴露同名四个接口。
+- 前端 `app.js` 的更新弹窗重写：`updFlow` 单一上下文 + `updPoll()` 320ms 轮询进度，按钮在「立即更新 → 下载中 N% → 正在校验 → 重启并安装 → 正在重启」之间切换；`<details>` 里保留手动下载 / 发布页；旧服务 404/405/501 时回退外链；Android 分支提示去系统安装界面。
+
+### 13.2 搜索两阶段与相关性
+- `CMS.searchPage(ctx, q, page, budget)` + `SearchMore(ctx, q, from, to)` 并行抓 2–4 页；`Manager.StreamSearch` 先下发每个源的第 1 页事件（`phase: "fast"`），再下发深层增量（`phase: "more"`），`hasCloseTitle` 命中精确片名后跳过深层页；首包慢（`lat > 2500ms`）的源也只影响自己。
+- `GroupItemsForQuery(items, q)`：精确 100 / 前缀 70 / 包含 40 / 反向包含 20，再按来源覆盖数与年份排序；`/api/search` 与 Android `SourceEngine` 共用同一规则，前端 `searchTitleRank` 再排一次保证流式增量追加时顺序稳定。
+
+### 13.3 源审计加固（`presets.go` / `PresetSync.java`）
+- `PresetVersion = 7`；白名单 25 组 / 29 地址（删除森林资源 `slapibf.com` 与无尽资源 `wujinapi.com/.me`）。
+- 双探针 `probeQueries = {"庆余年","甄嬛传"}`：首探针必须成功；`probeRelevance` 要求结果标题真的包含查询词；`SearchAudit` 返回 `Raw / Kept / Adult`，`Adult*100 > Raw*35` 判为成人站淘汰；`hasDirectStream` 接受 `.m3u8/.mp4/.flv/.mkv` 以及 `/share/`、`/play/` 落地页（后者由 `/api/resolve` 解析）；搜索失败重试一次；探针并发 8，搜索 10s / 详情 7s；同步状态 `details` 第一行写「启用：A、B、…」。
+- `content_filter.go` / `ContentFilter.java` 扩充成人词库（`淫|骚|…|onlyfans|porn|xxx` 等）与短剧 / 爽文 / 微短剧 / 小剧场垃圾类型。
+- `/api/resolve`（`api_resolve.go`）与 `ApiRouter.apiResolve` 用正则从 share 页 HTML 提取真实 `m3u8` / `mp4` 并缓存；`player.js` 对非直链先 `api.resolve()`。
+
+### 13.4 缓存与性能
+- `Home()`：首段等待 1.1s、硬上限 3.6s、单源 3.8s、fresh 8 分钟；`browseAll` 全并发 + 2.6s 收集窗口 + 45s 内存缓存（`browseCache`，`Reload` 清空，`GetWindow` 取消 6 并发信号量）；`Live()` 5 分钟内存 + 磁盘 `cache/live_channels.json`（7 天）+ 过期先回后刷（`refreshLiveAsync` 单飞）；`Detail()` 10 分钟内存缓存（上限 180–240 条）；`Warm()` 同时预热首页与直播。
+
+### 13.5 按键失灵（焦点）三处根因
+- `<input type="range">` / 按钮拖动后保持焦点：`isTextEntry(el)` 仅把 textarea、文本类 input、contentEditable 当输入态；seek / vol 在 `pointerdown` 记录 `_seeking`、`pointerup/pointercancel/change` 清并 `blur()`；`updateProgressUI` 用 `this._seeking` 而不是 `activeElement !== seek`，拖动期间时间不再冻结。
+- `onKey` 只在 `inPlayer && isTextEntry(target)` 或 `activeInPlayer && isTextEntry(active)` 时进入编辑态返回；IME 的 `isComposing/keyCode 229` 仅在编辑态生效；遮罩外的输入框残留焦点会被先 `blur()` 再继续处理按键。
+- `focusView(hwnd)`（`main.go`）：通过 `EnumChildWindows` + `GetClassNameW` 找 `Chrome_WidgetWin*` 子窗口并 `SetFocus`。HTTP 处理 goroutine 不是窗口所属线程，`SetFocus` 会被 Windows 忽略 —— 新增 `focusViewAsync()` 用 `wv.Dispatch` 在 UI 线程执行；`ToggleMini/ToggleFullscreen` 改调它；`framelessProc` 在 `WM_ACTIVATE`（非 `WA_INACTIVE`）时也调 `focusView`，窗口重新激活后键盘直接可用。
+
+### 13.6 「点了没反应」
+- `util.js openModal` 增加 `onClose` 回调，`close()` 是所有关闭路径（X、Esc、点遮罩、程序关闭）的唯一出口；`confirmDialog` 改为 `dismissable: true` + `onClose: () => finish(false)`，`finish` 保证 Promise 只结算一次。旧实现里点遮罩只 `finish(false)` 不关闭，会留下一个全屏 `.modal-backdrop` 拦截之后的所有点击（清空记录点确定没反应、× 点不动的直接原因）。
+- `winCtrl.Close()` 直接 `PostMessageW(hwnd, WM_CLOSE, 0, 0)`（go-webview2 的 wndproc 在 `WM_CLOSE` 时 `DestroyWindow`，`WM_DESTROY` 时 `PostQuitMessage` 退出消息循环），并起一个 4 秒后 `os.Exit(0)` 的看门狗。
+- 静态资源缓存：`server.go` 对 `/assets/*` 统一 `Cache-Control: no-cache`（原 `assets/vendor` 7 天、`assets/media-*` 1 天、其余 1 小时），Android `LocalServer` 同样改为 `no-cache`；未带内容哈希的 JS/CSS 不再跨版本残留。
+
+### 13.7 测试与构建
+- Go：`internal/selfupdate/selfupdate_test.go`（下载+校验+ready、校验失败、HTTP 404、取消、非法输入、digest 规范化）、`internal/server`（window/update 路由）全部通过；`go vet ./...` 干净。
+- 浏览器端到端（Edge 159 + CDP）：遮罩关闭、清空记录成功/失败分支、Esc/取消、× 请求、`Ctrl+K`、无页面错误，14/14 通过。
+- 三端构建：Windows EXE 2.78 MiB（UPX）、Android APK 0.45 MiB（versionName 1.0.4 / versionCode 5，v2+v3 验签 + zipalign 通过）、Linux tar.gz / DEB 2.63 MiB。

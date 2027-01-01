@@ -18,9 +18,23 @@ var adultRe = regexp.MustCompile(`(?i)` + strings.Join([]string{
 	`春药`, `迷药`, `母子乱伦`, `父女乱伦`, `继母`, `继女`, `福利姬`, `裸体`, `裸照`, `偷情`,
 	`高潮`, `呻吟`, `性爱`, `性奴`, `调教`, `SM调教`, `幼女`, `未成年`, `萝莉潮`, `嫩穴`,
 	`AV女优`, `无码AV`, `成人动漫`, `里番`, `H漫`, `工口`, `NTR`,
+	// Expanded: the explicit vocabulary scraped catalogues actually publish.
+	`淫`, `骚`, `馒头逼`, `嫩逼`, `逼逼`, `奶子`, `爆操`, `狂操`, `抽插`, `后入`, `颜射`,
+	`口爆`, `内射`, `自慰`, `轮奸`, `群P`, `吃精`, `吞精`, `肉棒`, `鸡巴`, `母狗`, `一夜情`,
+	`炮友`, `援交`, `包养`, `乳交`, `胸推`, `推油`, `蜜穴`, `潮吹`, `喷水`, `射精`, `精液`,
+	`露点`, `露奶`, `走光`, `不雅`, `探花`, `网红流出`, `外围女`, `白虎`, `裸舞`, `裸替`,
+	`肉欲`, `情欲`, `欲火`, `强暴`, `性侵`, `猥亵`, `恋童`,
+	`爱豆传媒`, `麻豆`, `天美传媒`, `蜜桃传媒`, `星空传媒`, `精东`, `糖心`, `杏吧`, `海角`,
+	`草榴`, `onlyfans`, `porn`, `xxx`,
 }, "|"))
 
-var adultTypeRe = regexp.MustCompile(`(伦理|福利|写真|情色|自拍|无码|有码|三级片|色情|成人|午夜|偷拍)`)
+var adultTypeRe = regexp.MustCompile(`(` + strings.Join([]string{
+	`伦理`, `福利`, `写真`, `情色`, `色情`, `成人`, `午夜`, `偷拍`, `自拍`, `无码`, `有码`,
+	`三级片`, `三级`, `探花`, `网红`, `主播`, `外围`, `传媒`, `爱豆`, `麻豆`, `天美`, `蜜桃`,
+	`星空`, `糖心`, `杏吧`, `海角`, `流出`, `不雅`, `女优`, `AV`, `SM`, `调教`, `人妻`,
+	`少妇`, `熟女`, `萝莉`, `女同`, `男同`, `同性`, `擦边`, `辣妹`, `女神`, `美女`, `模特`,
+	`直播回放`, `cosplay`, `cos`,
+}, "|") + `)`)
 
 // adJunkRe matches the promotional noise that CMS sites inject into titles,
 // remarks and summaries: URLs, invite groups, mirror domains and so on.
@@ -103,9 +117,16 @@ func IsSpamItem(title string) bool {
 }
 
 // IsJunkType reports whether a category label describes short-form vertical
-// “漫剧/动态漫画” marketing reels rather than proper film or TV.
+// micro-dramas / marketing reels rather than proper film or TV. Catalogue
+// sites are flooded with AI-generated "爽文短剧", which drown out real shows
+// in search results, so they are dropped before reaching any screen.
 func IsJunkType(typ string) bool {
-	return strings.Contains(typ, "漫剧") || strings.Contains(typ, "动态漫画") || strings.Contains(typ, "短剧推广")
+	for _, k := range []string{"漫剧", "动态漫画", "短剧", "爽文", "微短剧", "小剧场"} {
+		if strings.Contains(typ, k) {
+			return true
+		}
+	}
+	return false
 }
 
 // junkLineRe matches promo noise CMS sites use as play-line labels

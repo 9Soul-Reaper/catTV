@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"regexp"
 	"sort"
@@ -17,7 +18,7 @@ import (
 
 // PresetVersion bumps whenever the bundled pack list or selection policy
 // changes, so existing installs refresh their curated sources on next launch.
-const PresetVersion = 6
+const PresetVersion = 7
 
 // maxPresetVOD is the number of curated on-demand sources kept enabled after
 // probing. The pool is much larger than the cap; only the fastest healthy
@@ -31,9 +32,6 @@ const maxBackupVOD = 3
 
 // maxPresetLive is the number of public IPTV playlists kept enabled.
 const maxPresetLive = 5
-
-// probeQuery is the well-known title every candidate must answer to qualify.
-const probeQuery = "庆余年"
 
 type presetEntry struct {
 	Name  string
@@ -58,9 +56,6 @@ var presetVODSources = []presetEntry{
 	{Name: "如意资源", URL: "https://cj.rytvapi.com/api.php/provide/vod/", Group: "ruyi"},
 	{Name: "如意资源", URL: "https://bycj.rytvapi.com/api.php/provide/vod/", Group: "ruyi"},
 	{Name: "豪华资源", URL: "https://hhzyapi.com/api.php/provide/vod/", Group: "haohua"},
-	{Name: "无尽资源", URL: "https://api.wujinapi.com/api.php/provide/vod/", Group: "wujin"},
-	{Name: "无尽资源", URL: "https://api.wujinapi.me/api.php/provide/vod/", Group: "wujin"},
-	{Name: "森林资源", URL: "https://slapibf.com/api.php/provide/vod/", Group: "senlin"},
 	{Name: "U酷资源", URL: "https://api.ukuapi88.com/api.php/provide/vod/", Group: "uku"},
 	{Name: "U酷资源", URL: "https://api.ukuapi.com/api.php/provide/vod/", Group: "uku"},
 	{Name: "极速资源", URL: "https://jszyapi.com/api.php/provide/vod/", Group: "jisu"},
@@ -236,36 +231,124 @@ func nameLooksClean(name string) bool {
 	return true
 }
 
-// probeCandidate asks a candidate CMS for a well-known title. It answers two
-// questions at once: is the API alive, and does its search actually work.
+// probeQueries are two well-known shows every real catalogue must find. Two
+// different titles catch sites that ignore the search term and simply return
+// their latest uploads (which used to slip past a single-title probe).
+var probeQueries = []string{"庆余年", "甄嬛传"}
+
+func probeRelevance(items []model.MediaItem, q string) int {
+	n := 0
+	for _, it := range items {
+		if strings.Contains(it.Title, q) {
+			n++
+		}
+	}
+	return n
+}
+
+// probeSearch runs one audit lookup and retries once on a transient error
+// (parallel probing across 12 candidates occasionally time a single request
+// out even on a healthy site).
+func probeSearch(ctx context.Context, ad *CMS, q string) ([]model.MediaItem, SearchAuditStats, error) {
+	items, stats, err := ad.SearchAudit(ctx, q)
+	if err != nil && ctx.Err() == nil {
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, stats, ctx.Err()
+		}
+		items, stats, err = ad.SearchAudit(ctx, q)
+	}
+	return items, stats, err
+}
+
+// probeCandidate asks a candidate CMS for two well-known titles. It answers
+// three questions at once: is the API alive, does search actually respect the
+// query, and does the catalogue carry real streams instead of adult filler?
 func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 	out := vodProbe{cand: c}
 	cfg := model.SourceConfig{Key: "probe", Name: c.name, Kind: "cms", API: c.api, Format: c.format, Enabled: true, Searchable: true}
 	ad := NewCMS(cfg, m.client)
-	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	start := time.Now()
-	items, err := ad.Search(cctx, probeQuery)
+
+	type probeRes struct {
+		items []model.MediaItem
+		stats SearchAuditStats
+		err   error
+	}
+	results := make([]probeRes, len(probeQueries))
+	var wg sync.WaitGroup
+	for i, q := range probeQueries {
+		wg.Add(1)
+		go func(i int, q string) {
+			defer wg.Done()
+			items, stats, err := probeSearch(ctx, ad, q)
+			results[i] = probeRes{items: items, stats: stats, err: err}
+		}(i, q)
+	}
+	wg.Wait()
+
+	var anchor *model.MediaItem
+	for i, q := range probeQueries {
+		r := results[i]
+		if r.err != nil {
+			// The primary show must answer. A flaky second lookup is skipped:
+			// by then the catalogue already proved it respects the query.
+			if i == 0 {
+				log.Printf("preset probe %s: search %q failed: %v", c.name, q, r.err)
+				return out
+			}
+			log.Printf("preset probe %s: secondary search %q skipped: %v", c.name, q, r.err)
+			continue
+		}
+		if r.stats.Raw == 0 {
+			// A catalogue may simply not carry one of the two shows; only the
+			// mega-hit (probe 1) must be found somewhere.
+			if i == 0 {
+				log.Printf("preset probe %s: search %q returned nothing", c.name, q)
+				return out
+			}
+			continue
+		}
+		// Rows came back, so the title the user typed must be among them —
+		// otherwise the site ignores `wd` and just dumps its latest uploads.
+		if probeRelevance(r.items, q) < 1 {
+			log.Printf("preset probe %s: search %q ignored (raw=%d kept=%d)", c.name, q, r.stats.Raw, r.stats.Kept)
+			return out
+		}
+		// Reject catalogues where a large share of the page is adult content:
+		// those "sources" are porn sites with a thin film skin. (Short-form
+		// micro-dramas are filtered from results but do not disqualify a site —
+		// main-stream catalogues carry plenty of them too.)
+		if r.stats.Raw >= 5 && r.stats.Adult*100 > r.stats.Raw*35 {
+			log.Printf("preset probe %s: adult ratio too high for %q (raw=%d adult=%d)", c.name, q, r.stats.Raw, r.stats.Adult)
+			return out
+		}
+		if anchor == nil {
+			for k := range r.items {
+				if strings.Contains(r.items[k].Title, q) {
+					anchor = &r.items[k]
+					break
+				}
+			}
+		}
+	}
+	if anchor == nil {
+		return out
+	}
 	out.latency = time.Since(start)
-	if err != nil {
-		return out
-	}
-	// Require several clean hits: a catalogue that only returns junk or a
-	// single stale row is not worth a slot in the home screen.
-	if len(items) < 3 {
-		return out
-	}
 	// A "resource" that only points at streaming-site web pages (iqiyi.com,
-	// youku.com …) cannot be played by the player. Check the first hit's
+	// youku.com …) cannot be played by the player. Check the matched title's
 	// detail and insist on at least one direct m3u8/mp4 stream.
-	dctx, dcancel := context.WithTimeout(ctx, 4*time.Second)
-	d, derr := ad.Detail(dctx, items[0].VodID)
+	dctx, dcancel := context.WithTimeout(ctx, 7*time.Second)
+	d, derr := ad.Detail(dctx, anchor.VodID)
 	dcancel()
 	if derr != nil || d == nil || !hasDirectStream(d) {
+		log.Printf("preset probe %s: detail %s not playable (err=%v)", c.name, anchor.VodID, derr)
 		return out
 	}
 	out.ok = true
-	out.items = len(items)
+	out.items = len(results[0].items)
 	return out
 }
 
@@ -282,6 +365,11 @@ func hasDirectStream(d *model.Detail) bool {
 				return true
 			}
 			if strings.Contains(u, ".m3u8") || strings.Contains(u, ".mp4") || strings.Contains(u, ".flv") || strings.Contains(u, ".mkv") {
+				return true
+			}
+			// Share/player pages embed the real m3u8 in their HTML; the local
+			// resolver (/api/resolve) turns them into a direct stream on play.
+			if strings.Contains(u, "/share/") || strings.Contains(u, "/play/") {
 				return true
 			}
 		}
@@ -344,11 +432,11 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 		_ = m.st.SavePreset(status)
 		return status, errors.New(status.LastError)
 	}
-	status.Details = append(status.Details, fmt.Sprintf("从 %d 个精选候选中实测筛选（探针片名：%s）", len(candidates), probeQuery))
+	status.Details = append(status.Details, fmt.Sprintf("从 %d 个精选候选中实测筛选（探针片名：%s）", len(candidates), strings.Join(probeQueries, "、")))
 
 	// ---------- 2) probe candidates in parallel ----------
 	probes := make([]vodProbe, len(candidates))
-	sem := make(chan struct{}, 12)
+	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i := range candidates {
 		wg.Add(1)
@@ -444,6 +532,10 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 			defer cancel()
 			start := time.Now()
 			raw, _, _, err := fetchBytes(cctx, m.client, p.URL, defaultHeaders(nil), 8<<20)
+			if err != nil && ctx.Err() == nil {
+				// One retry: GitHub raw / CDN edges drop connections now and then.
+				raw, _, _, err = fetchBytes(cctx, m.client, p.URL, defaultHeaders(nil), 8<<20)
+			}
 			lat := time.Since(start)
 			if err != nil {
 				liveNotes[i] = fmt.Sprintf("直播列表 %s 拉取失败：%s", p.Name, errString(err))
@@ -596,9 +688,14 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 	status.SyncedAt = time.Now().Unix()
 	status.UpdatedAt = time.Now().UnixMilli()
 	status.State = "done"
+	enabledNames := make([]string, 0, len(picked))
+	for _, pv := range picked {
+		enabledNames = append(enabledNames, pv.cand.name)
+	}
 	status.Details = append([]string{
 		fmt.Sprintf("实测 %d 个候选：%d 个健康，启用 %d 个点播源 + %d 个备用 + %d 个直播列表",
 			len(candidates), reachable, status.TotalPresetVOD, status.BackupVOD, status.TotalPresetLive),
+		"启用：" + strings.Join(enabledNames, "、"),
 	}, status.Details...)
 	if len(status.Details) > 24 {
 		status.Details = status.Details[:24]

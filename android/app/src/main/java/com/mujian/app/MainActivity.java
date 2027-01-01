@@ -45,6 +45,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppUpdater.init(this);
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(0x07, 0x08, 0x0A));
         webView = new WebView(this);

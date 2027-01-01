@@ -114,9 +114,16 @@ export const api = {
   danmakuImport(payload) { return request('/api/danmaku/import', { method: 'POST', body: payload }); },
   danmakuClear(key) { return request(`/api/danmaku/local?${qs({ key })}`, { method: 'DELETE' }); },
 
-  // Update check + opening release links in the system browser
+  // Update check, in-app download/install and opening release links
   updateCheck(force = false) { return request('/api/update/check' + (force ? '?force=1' : '')); },
+  updateDownload() { return request('/api/update/download', { method: 'POST', body: {} }); },
+  updateProgress() { return request('/api/update/progress'); },
+  updateInstall() { return request('/api/update/install', { method: 'POST', body: {} }); },
+  updateCancel() { return request('/api/update/cancel', { method: 'POST', body: {} }); },
   openExternal(url) { return request('/api/open', { method: 'POST', body: { url } }); },
+  // Share/player pages hide the real m3u8 in their HTML; ask the local server
+  // to resolve them before the player chooses HLS vs progressive.
+  resolve(url) { return request(`/api/resolve?${qs({ url })}`); },
 
   // Built-in source pack (TVBox configs + IPTV lists)
   presetStatus() { return request('/api/presets/status'); },

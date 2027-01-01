@@ -176,7 +176,7 @@ export function toast(msg, type = 'info', ms = 2600) {
 let modalStack = [];
 let modalSeq = 0;
 
-export function openModal({ title = '', body = '', footer = '', width = 480, dismissable = true, onMount = null, className = '' }) {
+export function openModal({ title = '', body = '', footer = '', width = 480, dismissable = true, onMount = null, onClose = null, className = '' }) {
   const root = $('#modal-root');
   const id = `modal-${++modalSeq}`;
   const wrap = document.createElement('div');
@@ -197,6 +197,10 @@ export function openModal({ title = '', body = '', footer = '', width = 480, dis
     closed = true;
     wrap.remove();
     modalStack = modalStack.filter(x => x !== close);
+    // Every close path (X button, Escape, backdrop click, programmatic)
+    // funnels through here, so promise-based dialogs always settle exactly
+    // once and never leave a dead full-screen backdrop behind.
+    if (typeof onClose === 'function') { try { onClose(); } catch {} }
     if (prevFocus && prevFocus.isConnected && prevFocus.focus) { try { prevFocus.focus({ preventScroll: true }); } catch {} }
   };
   wrap.addEventListener('mousedown', e => { if (e.target === wrap && dismissable) close(); });
@@ -232,20 +236,24 @@ export function confirmDialog({ title = '请确认', text = '', okText = '确定
   return new Promise(resolve => {
     let done = false;
     const finish = v => { if (!done) { done = true; resolve(v); } };
-    const m = openModal({
+    // dismissable + onClose: clicking the backdrop, the X button or pressing
+    // Escape all close the dialog AND resolve(false). Previously only the two
+    // footer buttons resolved the promise; a backdrop click resolved false
+    // without closing, leaving an invisible full-screen backdrop that
+    // swallowed every later click (close button, settings, etc.).
+    openModal({
       title,
       width: 420,
-      dismissable: false,
+      dismissable: true,
       body: `<div style="line-height:1.8;color:var(--ink-2)">${text}</div>`,
       footer: `<button class="btn btn-ghost btn-sm" data-cancel>${esc(cancelText)}</button>
                <button class="btn ${danger ? 'btn-danger' : 'btn-primary'} btn-sm" data-ok>${esc(okText)}</button>`,
+      onClose: () => finish(false),
       onMount(el, close) {
         el.querySelector('[data-cancel]').addEventListener('click', () => { finish(false); close(); });
         el.querySelector('[data-ok]').addEventListener('click', () => { finish(true); close(); });
-        el.querySelector('[data-modal-close]').addEventListener('click', () => finish(false));
       },
     });
-    m.wrap.addEventListener('mousedown', e => { if (e.target === m.wrap) finish(false); });
   });
 }
 
