@@ -8,7 +8,7 @@ import {
 import { api, imageURL, posterURL, backdropURL, playableURL } from './api.js';
 import { Player } from './player.js';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 const ACCENTS = ['cinnabar', 'pine', 'indigo', 'ochre'];
 const LANGS = [
   { id: 'zh-cn', label: '简体中文' },
@@ -2437,6 +2437,26 @@ function bindEvents() {
     if (e.target.closest('button, input, .brand, .search-slot, .source-pill, .window-controls')) return;
     api.window('maximize').catch(() => {});
   });
+
+  // Focus hygiene: Chromium keeps focus on inputs/buttons after clicks, which
+  // made Space/F/arrows type into an invisible field or re-trigger a button.
+  // Releasing focus when clicking elsewhere keeps shortcuts working everywhere.
+  document.addEventListener('pointerdown', e => {
+    const active = document.activeElement;
+    if (!active || active === document.body) return;
+    const tag = (active.tagName || '').toLowerCase();
+    const editable = tag === 'input' || tag === 'textarea' || tag === 'select' || active.isContentEditable;
+    if (!editable) return;
+    const t = e.target;
+    if (t && t.closest && t.closest('input, textarea, select, [contenteditable="true"], .p-sheet')) return;
+    try { active.blur(); } catch {}
+  }, true);
+  document.addEventListener('click', e => {
+    const btn = e.target && e.target.closest && e.target.closest('button, [role="button"]');
+    if (!btn) return;
+    if (btn.closest('.modal') || btn.closest('.p-sheet') || btn.closest('#mj-player')) return;
+    setTimeout(() => { try { if (document.activeElement === btn) btn.blur(); } catch {} }, 0);
+  }, false);
 
   // Global keyboard shortcuts.
   window.addEventListener('keydown', e => {

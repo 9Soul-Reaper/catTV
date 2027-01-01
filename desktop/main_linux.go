@@ -24,15 +24,15 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.0"
+const appVersion = "1.0.1"
 
 // Linux build: the same local server and embedded web UI as the Windows
 // build, hosted in the user's default browser. Opening the URL makes catTV
 // feel like a regular desktop app while keeping the binary tiny and
 // dependency-free (no WebKit/GTK runtime needed).
 func main() {
-	debug.SetMemoryLimit(64 << 20)
-	debug.SetGCPercent(45)
+	debug.SetMemoryLimit(48 << 20)
+	debug.SetGCPercent(40)
 	var (
 		serve     = flag.Bool("serve", false, "run the local server without opening a browser")
 		addr      = flag.String("addr", "", "listen address, e.g. 127.0.0.1:8799 (default: random free port)")

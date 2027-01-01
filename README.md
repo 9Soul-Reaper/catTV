@@ -2,7 +2,7 @@
 
 > 一只住在你电脑里的看片猫。轻量、快、干净、本地优先。
 
-![catTV](https://img.shields.io/badge/version-1.0.0-F3A651?style=flat-square)
+![catTV](https://img.shields.io/badge/version-1.0.1-F3A651?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20Linux-2b2b2b?style=flat-square)
 ![Size](https://img.shields.io/badge/Windows%20EXE-8.7%20MB-2b2b2b?style=flat-square)
 ![Android](https://img.shields.io/badge/Android%20APK-0.48%20MB-2b2b2b?style=flat-square)
@@ -10,7 +10,8 @@
 
 **catTV** 是一款免费、开源、本地优先的影视聚合播放器。它不生产内容，只做一件事：把公开维护的片源接口、直播列表、字幕和弹幕，收拾成一个**打开就能看、没有广告套路、不会卡顿**的小放映厅。
 
-- 🐱 **小到离谱**：Windows 单文件 EXE 约 **8.7 MB**，Android APK 约 **0.48 MB**，空载 Go 核心堆约 **2 MB**。
+- 🐱 **小到离谱**：Windows 单文件 EXE 约 **8.0 MB**，Android APK 约 **0.48 MB**，空载 Go 核心堆约 **1.7 MB**。
+- 🧊 **真·毛玻璃**：鲜明的环境光晕 + 高饱和冷萃玻璃，顶栏、侧栏、Hero 文字卡、筛选条、详情/设置面板与弹窗都是可见的磨砂玻璃。
 - ⚡ **快**：首页跨源聚合约 2 秒出片（缓存后毫秒级），搜索边搜边出，起播 2–5 秒；打开详情页时已经提前预热播放清单。
 - 🧹 **干净**：种子源全部实测筛选；成人词、引流广告、垃圾线路名、无效播放地址在解析层直接丢弃；起播前弹出「请勿相信视频中的广告」安全提示。
 - 🔒 **顺手的小功能**：播放器**锁定防误触**、桌面**迷你小窗**（原生置顶小窗，浏览器/无窗口环境自动切换悬浮小窗）、Android **原生画中画**、检查更新弹窗。
@@ -28,10 +29,10 @@
 
 | 系统 | 安装包 | 大小（约） | 说明 |
 | --- | --- | --- | --- |
-| Windows 10/11 x64 | `catTV-1.0.0-windows-x64.exe` | 8.7 MB | 单文件绿色版，双击即用；依赖系统 WebView2 运行时（Win11 自带，Win10 可能需要安装） |
-| Android 7.0+ | `catTV-1.0.0-android.apk` | 0.48 MB | 纯 API 实现、零第三方库；支持原生画中画 |
-| Linux x64（通用） | `catTV-1.0.0-linux-x64.tar.gz` | 3.4 MB | 便携包：解压后 `./catTV`，可 `bash install.sh` 装入应用菜单 |
-| Linux x64（Debian/Ubuntu） | `catTV-1.0.0-linux-amd64.deb` | 3.4 MB | `sudo apt install ./catTV-1.0.0-linux-amd64.deb` |
+| Windows 10/11 x64 | `catTV-1.0.1-windows-x64.exe` | 8.0 MB | 单文件绿色版，双击即用；依赖系统 WebView2 运行时（Win11 自带，Win10 可能需要安装） |
+| Android 7.0+ | `catTV-1.0.1-android.apk` | 0.48 MB | 纯 API 实现、零第三方库；支持原生画中画 |
+| Linux x64（通用） | `catTV-1.0.1-linux-x64.tar.gz` | 3.4 MB | 便携包：解压后 `./catTV`，可 `bash install.sh` 装入应用菜单 |
+| Linux x64（Debian/Ubuntu） | `catTV-1.0.1-linux-amd64.deb` | 3.4 MB | `sudo apt install ./catTV-1.0.1-linux-amd64.deb` |
 | 校验文件 | `SHA256SUMS.txt` | < 1 KB | 所有发布资产的 SHA-256 |
 
 > 所有安装包均从本仓库源码构建（本地与 GitHub Actions 使用同一套脚本，CI 每次推送都会在三端重新构建并跑健康检查），并附带 SHA-256 校验；你也可以按下方「从源码构建」自行编译。
@@ -40,11 +41,11 @@
 
 ```powershell
 # 双击即可；常用命令行参数：
-catTV-1.0.0-windows-x64.exe                     # 正常启动（WebView2 窗口）
-catTV-1.0.0-windows-x64.exe --version           # 打印版本
-catTV-1.0.0-windows-x64.exe --debug             # 打开开发者工具与右键菜单
-catTV-1.0.0-windows-x64.exe --data-dir D:\catTV # 指定数据目录
-catTV-1.0.0-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无窗口本地服务
+catTV-1.0.1-windows-x64.exe                     # 正常启动（WebView2 窗口）
+catTV-1.0.1-windows-x64.exe --version           # 打印版本
+catTV-1.0.1-windows-x64.exe --debug             # 打开开发者工具与右键菜单
+catTV-1.0.1-windows-x64.exe --data-dir D:\catTV # 指定数据目录
+catTV-1.0.1-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无窗口本地服务
 ```
 
 默认数据目录为 `%APPDATA%\catTV`（若检测到旧版目录会自动沿用，收藏与观看历史不丢）。首次启动会在后台实测并同步内置精选源仓，界面不会卡在启动页。
@@ -59,13 +60,13 @@ catTV-1.0.0-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无
 
 ```bash
 # 便携包
-tar xzf catTV-1.0.0-linux-x64.tar.gz
-cd catTV-1.0.0-linux-x64
+tar xzf catTV-1.0.1-linux-x64.tar.gz
+cd catTV-1.0.1-linux-x64
 ./catTV                 # 启动本地服务并用默认浏览器打开界面
 bash install.sh         # 可选：安装到 ~/.local/bin 并注册应用菜单
 
 # DEB
-sudo apt install ./catTV-1.0.0-linux-amd64.deb
+sudo apt install ./catTV-1.0.1-linux-amd64.deb
 catTV
 ```
 
@@ -122,6 +123,13 @@ Linux 版是一个零依赖的静态 Go 核心，启动后在回环地址提供�
 
 ---
 
+## v1.0.1 更新说明
+
+- 🔧 **按键失灵修复**：焦点卡在隐藏输入框 / 搜索框 / 按钮上时，空格、F、方向键、L 等快捷键会被吞掉或误触发按钮。现在点击非输入区域立即释放焦点、播放器打开时收回焦点，并且输入法残留的 `isComposing / keyCode 229` 只在真正输入时才屏蔽快捷键；另新增全局焦点清理与按钮失焦逻辑。
+- 🧊 **真·毛玻璃（Theme v7）**：之前的玻璃面板背后几乎是纯色，看不出磨砂效果。新版在界面背后铺了琥珀 / 青蓝 / 玫瑰 / 紫罗兰的环境光晕，降低玻璃白度、提高模糊（顶栏 34px、面板 26px）与饱和度，顶栏、侧栏、搜索框、筛选条、Hero 文字卡、详情/设置面板、更新弹窗全部变成可见的通透玻璃；浅色「暖纸」主题同样生效，并提供不支持 `backdrop-filter` 时的回退。
+- 📦 **体积与占用继续下降**：网页资源改为构建期 gzip 预压缩嵌入（812 KB → 228 KB，-72%），Windows EXE **9.08 MB → 8.39 MB**（Linux 核心 8.37 → 7.70 MB，tar.gz 3.50 MB，DEB 3.51 MB，APK 0.49 MB）；Go 内存上限 64→48 MiB、GC 更积极（空载堆约 1.7 MB）；WebView2 加单渲染进程、关闭后台联网/组件更新/同步/翻译等参数并把磁盘与媒体缓存压到 32 MB / 16 MB；图片缓存磁盘上限 420→180 张（保留 120 张）；相对连接数减半。
+- 🎨 细节：macOS/Windows 主题下页面背景重新设计、卡片悬浮光晕、按钮玻璃底。
+
 ## v1.0.0 更新说明
 
 首个正式版本，整合了此前的全部能力，并新增：
@@ -151,16 +159,16 @@ scripts/          构建脚本（Windows / Linux / 图标生成）
 docs/             架构、源协议、字幕弹幕、更新日志与横幅
 
 # Windows（Go 1.23+，Git Bash / Linux 交叉编译）
-bash scripts/build-windows.sh          # → dist/catTV-1.0.0-windows-x64.exe
+bash scripts/build-windows.sh          # → dist/catTV-1.0.1-windows-x64.exe
 # 若需自定义 EXE 图标资源：go install github.com/akavel/rsrc@v0.10.2
 #   cd desktop && rsrc -ico ../branding/icon.ico -arch amd64 -o rsrc_windows_amd64.syso
 
 # Linux（在 Linux / WSL 或交叉编译）
-bash scripts/build-linux.sh            # → dist/catTV-1.0.0-linux-x64.tar.gz + .deb
+bash scripts/build-linux.sh            # → dist/catTV-1.0.1-linux-x64.tar.gz + .deb
 
 # Android（JDK 17 + Android SDK platforms;android-35 + build-tools 35，无需 Gradle）
 export ANDROID_SDK_ROOT=/path/to/android-sdk
-bash android/scripts/build-apk.sh      # → android/build/catTV-1.0.0-android.apk
+bash android/scripts/build-apk.sh      # → android/build/catTV-1.0.1-android.apk
 
 # 图标重建（需要 playwright-core 与 Chromium/Edge）
 node scripts/gen-icons.js

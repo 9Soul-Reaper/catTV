@@ -153,6 +153,11 @@ export class Player {
     this.overlay = root.querySelector('#mj-player');
     this.overlay.classList.toggle('is-live', this.isLive);
     this.video = root.querySelector('#mj-video');
+    // Pull focus out of any search box / settings field behind the player and
+    // hand it to the overlay so Space/F/L/arrows always reach the shortcut
+    // handler, even after typing Chinese in a previous screen.
+    try { const a = document.activeElement; if (a && a !== document.body && a.blur) a.blur(); } catch {}
+    try { this.overlay.focus({ preventScroll: true }); } catch {}
     this.dm = new DanmakuEngine(root.querySelector('#mj-danmaku'), {
       getTime: () => (this.video ? this.video.currentTime || 0 : 0),
       isPaused: () => (!this.video || this.video.paused || this.closed),
@@ -1881,10 +1886,22 @@ export class Player {
   }
 
   onKey(e) {
-    if (this.closed || e.isComposing || e.keyCode === 229) return;
+    if (this.closed) return;
     const target = e.target;
     const tag = (target && target.tagName) || '';
-    const editing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(target && target.isContentEditable);
+    const inPlayer = !!(target && target.closest && target.closest('#mj-player'));
+    // Typing only counts while the focus is inside the player's own inputs.
+    // A stale input behind the overlay (search box, settings key field) must
+    // never swallow shortcuts; clear it and keep handling the key.
+    const active = document.activeElement;
+    const activeTag = (active && active.tagName) || '';
+    const staleEditable = !inPlayer && (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT' || !!(active && active.isContentEditable));
+    if (staleEditable && active && active.blur) { try { active.blur(); } catch {} }
+    const editing = inPlayer && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(target && target.isContentEditable));
+    // IME composition should only hide keys while typing into an input. A stuck
+    // composition flag on the page (keyCode 229 / isComposing) used to kill all
+    // shortcuts until the player was reopened; outside inputs we trust code/key.
+    if ((e.isComposing || e.keyCode === 229) && editing) return;
     const code = e.code || '';
     const k = String(e.key || '').toLowerCase();
 

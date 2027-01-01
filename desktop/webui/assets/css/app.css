@@ -1886,3 +1886,157 @@ html.is-pip .player video { object-fit: contain; }
   .update-assets { grid-template-columns: 1fr; }
   .p-lock-pill { top: 12px; right: 12px; height: 38px; padding: 0 14px; font-size: 12px; }
 }
+
+/* ==========================================================================
+   Theme v7 — 真·毛玻璃：鲜明环境光 + 通透冷萃玻璃
+   The earlier "glass" panels sat on a nearly flat background, so blur had
+   nothing to show. v7 paints a vivid ambient mesh behind the UI (amber /
+   teal / rose / violet), lowers glass fills and raises blur/saturation so
+   every frosted surface visibly refracts colour behind it.
+   ========================================================================== */
+:root, :root[data-theme="dark"] {
+  --blob-1: rgba(255, 148, 62, .40);
+  --blob-2: rgba(64, 142, 190, .30);
+  --blob-3: rgba(206, 92, 58, .30);
+  --blob-4: rgba(118, 92, 200, .26);
+  --orb-1: rgba(255, 172, 88, .30);
+  --orb-2: rgba(72, 158, 188, .26);
+  --glass-top: rgba(60, 53, 46, .46);
+  --glass-bottom: rgba(17, 16, 17, .38);
+  --glass-border: rgba(255, 246, 232, .16);
+  --glass-inset: rgba(255, 250, 240, .18);
+  --glass-highlight: rgba(255, 246, 230, .12);
+  --control-top: rgba(255, 255, 255, .10);
+  --control-bottom: rgba(255, 255, 255, .035);
+  --control-border: rgba(255, 246, 232, .14);
+  --glass-shadow: 0 20px 52px rgba(0, 0, 0, .34);
+  --panel-shadow: 0 16px 40px rgba(0, 0, 0, .24);
+}
+:root[data-theme="light"] {
+  --blob-1: rgba(255, 176, 92, .55);
+  --blob-2: rgba(96, 170, 210, .38);
+  --blob-3: rgba(236, 122, 96, .34);
+  --blob-4: rgba(150, 122, 220, .26);
+  --orb-1: rgba(255, 206, 150, .50);
+  --orb-2: rgba(126, 186, 190, .34);
+  --glass-top: rgba(255, 255, 255, .62);
+  --glass-bottom: rgba(255, 249, 240, .40);
+  --glass-border: rgba(255, 255, 255, .80);
+  --glass-inset: rgba(255, 255, 255, .96);
+  --glass-highlight: rgba(255, 255, 255, .85);
+  --control-top: rgba(255, 255, 255, .72);
+  --control-bottom: rgba(255, 255, 255, .42);
+  --control-border: rgba(255, 255, 255, .84);
+  --glass-shadow: 0 18px 46px rgba(70, 44, 18, .14);
+  --panel-shadow: 0 14px 34px rgba(70, 44, 18, .10);
+}
+
+/* Vivid ambient mesh behind everything (what the frosted glass refracts). */
+body {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(880px 640px at -8% -12%, var(--blob-1), transparent 64%),
+    radial-gradient(860px 640px at 104% -6%, var(--blob-2), transparent 64%),
+    radial-gradient(920px 700px at 96% 110%, var(--blob-3), transparent 66%),
+    radial-gradient(760px 620px at -4% 106%, var(--blob-4), transparent 64%);
+  background-attachment: fixed;
+}
+body::before {
+  background:
+    radial-gradient(340px 340px at 13% 30%, var(--orb-1), transparent 70%),
+    radial-gradient(320px 320px at 87% 68%, var(--orb-2), transparent 72%),
+    var(--vignette);
+}
+
+/* Frosted chrome */
+.glass, .glass-strong {
+  background: linear-gradient(152deg, var(--glass-top), var(--glass-bottom));
+  -webkit-backdrop-filter: blur(calc(34px * var(--glass-scale))) saturate(185%) brightness(1.05);
+  backdrop-filter: blur(calc(34px * var(--glass-scale))) saturate(185%) brightness(1.05);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-inset), inset 0 -1px 0 rgba(0, 0, 0, .10);
+}
+.titlebar { border-radius: 22px; }
+.rail { border-radius: 28px; }
+
+/* Frosted content panels */
+.filter-bar, .detail-section, .panel, .settings-section, .live-groups, .source-strip {
+  background: linear-gradient(152deg, var(--glass-top), var(--glass-bottom)) !important;
+  -webkit-backdrop-filter: blur(calc(26px * var(--glass-scale))) saturate(175%);
+  backdrop-filter: blur(calc(26px * var(--glass-scale))) saturate(175%);
+  border: 1px solid var(--glass-border) !important;
+  box-shadow: var(--panel-shadow), inset 0 1px 0 var(--glass-inset) !important;
+}
+.panel, .settings-section { border-radius: 24px; }
+
+/* Hero caption becomes a frosted card floating over the artwork */
+.hero-content {
+  left: clamp(20px, 3vw, 36px); bottom: 26px; padding: 20px 22px 22px; border-radius: 22px;
+  background: linear-gradient(152deg, rgba(26, 22, 18, .42), rgba(12, 10, 9, .24));
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  backdrop-filter: blur(20px) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, .14);
+  box-shadow: 0 22px 52px rgba(0, 0, 0, .34), inset 0 1px 0 rgba(255, 255, 255, .16);
+}
+.hero-meta .pill, .hero-badge, .hero-dots, .btn-hero-glass, .hero-arrow {
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  backdrop-filter: blur(18px) saturate(170%);
+}
+
+/* Frosted controls */
+.searchbox, .chip, .filter-scroll .chip, .rank-tab, .line-tab, .segmented, .tabs, .tabs-mini,
+.icon-btn, .btn-ghost, .episode-btn, .alt-source, .source-pill,
+.key-row input, .field input, .field select, .field textarea {
+  background: linear-gradient(152deg, var(--control-top), var(--control-bottom));
+  -webkit-backdrop-filter: blur(calc(16px * var(--glass-scale))) saturate(165%);
+  backdrop-filter: blur(calc(16px * var(--glass-scale))) saturate(165%);
+  border: 1px solid var(--control-border);
+}
+.searchbox:focus-within { background: linear-gradient(152deg, var(--glass-top), var(--glass-bottom)); border-color: var(--accent-line); }
+.chip.is-active, .rank-tab.is-active, .line-tab.is-active, .tab.is-active, .seg-btn.is-active, .tabs-mini button.is-active, .episode-btn.is-current {
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+}
+.tab, .seg-btn, .tabs-mini button { border: 1px solid transparent; border-radius: 9px; }
+.source-pill, .searchbox { border-radius: 13px; }
+
+/* Poster frames pick up a thin frosted rim and a soft accent halo on hover */
+.poster { border: 1px solid rgba(255, 255, 255, .10); }
+:root[data-theme="light"] .poster { border-color: rgba(255, 255, 255, .78); }
+.poster-card:hover .poster {
+  box-shadow: var(--shadow-card-hover), 0 0 0 1px var(--glass-border), 0 0 26px var(--accent-soft);
+}
+.poster-badge, .poster-count {
+  -webkit-backdrop-filter: blur(14px) saturate(170%); backdrop-filter: blur(14px) saturate(170%);
+}
+
+/* Toast & modal */
+.toast { -webkit-backdrop-filter: blur(22px) saturate(170%); backdrop-filter: blur(22px) saturate(170%); }
+.modal-backdrop { -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass, .glass-strong, .filter-bar, .detail-section, .panel, .settings-section, .live-groups, .source-strip {
+    background: var(--surface-strong) !important;
+  }
+  .hero-content { background: rgba(14, 12, 10, .72); }
+}
+
+@media (max-width: 760px) {
+  .hero { height: 272px; }
+  .hero-content { left: 10px; right: 10px; bottom: 10px; max-width: none; padding: 13px 14px 14px; border-radius: 16px; gap: 6px; }
+  .hero-title { font-size: 26px; }
+  .hero-tagline { -webkit-line-clamp: 2; }
+  .filter-bar, .detail-section, .panel, .settings-section { -webkit-backdrop-filter: blur(18px) saturate(150%); backdrop-filter: blur(18px) saturate(150%); }
+}
+
+/* v7 specificity fix: the dark-theme body override above has higher specificity,
+   so restate the vivid ambient mesh for it (otherwise dark mode kept the old,
+   nearly flat background and the frosted glass had little to refract). */
+:root[data-theme="dark"] body {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(880px 640px at -8% -12%, var(--blob-1), transparent 64%),
+    radial-gradient(860px 640px at 104% -6%, var(--blob-2), transparent 64%),
+    radial-gradient(920px 700px at 96% 110%, var(--blob-3), transparent 66%),
+    radial-gradient(760px 620px at -4% 106%, var(--blob-4), transparent 64%);
+  background-attachment: fixed;
+}

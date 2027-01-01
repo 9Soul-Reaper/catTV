@@ -214,3 +214,20 @@ Android 端没有任何第三方依赖（无 OkHttp、无 Kotlin 协程、无 An
 
 ### 9.5 CI 与发布
 - `.github/workflows/build.yml`：`windows`（rsrc 由 `branding/icon.ico.b64` 解码生成、构建、`--serve` 健康检查）、`linux`（`icon-256.png.b64` 解码、GOOS=linux vet、打包、二进制健康检查）、`android`（`android-icons.tar.gz.b64` 解码启动图标、无 Gradle 构建、apksigner 验签）三个构建 job；`release` job 汇总产物、生成 `SHA256SUMS.txt` 并用 `softprops/action-gh-release` 创建/更新 `v1.0.0` 发布，正文取自 `docs/RELEASE_NOTES.md`。
+
+
+## 10. v1.0.1：键盘可靠性、真毛玻璃与体积/占用优化
+
+### 10.1 按键失灵修复
+- `app.js`：全局 `pointerdown` 捕获阶段——若当前焦点在 input/textarea/select/contentEditable 且点击目标不在可编辑区域或播放器面板内，立即 `blur()`；全局 `click` 后把触发按钮（弹窗与播放器面板除外）在下一拍失焦，避免 Chromium 把下一次空格再当成按钮激活。
+- `player.js`：`open()` 时主动 `blur()` 页面遗留焦点并对播放器浮层 `focus()`；`onKey()` 仅当焦点在 `#mj-player` 内部的可编辑控件时才把 `editing / isComposing / keyCode 229` 当作输入态，外部遗留焦点自动清除并继续处理快捷键（`code` 优先），修复中文输入法残留状态吞键。
+
+### 10.2 Theme v7 真毛玻璃
+- 根因：旧版玻璃背后的 `body` 只有接近纯色的微弱径向渐变，且 `:root[data-theme="dark"] body`（高优先级）覆盖了新版环境光，导致 `backdrop-filter` 无内容可折射。
+- v7：`body` 四角环境光晕（`--blob-1..4`：琥珀 / 青蓝 / 玫瑰 / 紫罗兰）+ `body::before` 两枚光球；深/浅两套 `--glass-*` 与 `--control-*` 变量，降低玻璃填充透明度（.46/.38），提高模糊至 34px（chrome）/26px（面板）/16px（控件）与饱和度 165–185%；`.glass/.glass-strong`、`.filter-bar/.detail-section/.panel/.settings-section/.live-groups/.source-strip`、Hero `.hero-content` 文字卡、`.searchbox/.chip/.rank-tab/.line-tab/...` 全部玻璃化；`@supports not (backdrop-filter)` 回退；深色背景优先级在文末再次声明修正。
+
+### 10.3 体积与占用
+- 嵌入资源预压缩：`desktop/webui/pack_embed.go`（`//go:build ignore`）遍历 `index.html` 与 `assets/`，文本类写成 `emb/<path>.gz`、其余原样复制；`webui.go` 改为 `//go:embed all:emb` 并提供 `ReadAsset(name) (data, gz, err)`；`server.go` 自建静态 handler 按扩展名设置 MIME，对 `.gz` 返回 `Content-Encoding: gzip` 与 `Vary: Accept-Encoding`。`index.html` 与 `server.go` 的 `serveIndex` 同步支持。效果：812 KB → 228 KB（-72%）。
+- 构建脚本（`build-windows.sh/.ps1`、`build-linux.sh`、CI windows job）在 `go build` 前执行 `go run pack_embed.go`，并加 `-buildid=`；EXE 9.08 MB → 8.39 MB，Linux 二进制 8.37 MB → 7.70 MB。
+- Go：`SetMemoryLimit(48 MiB)`、`SetGCPercent(40)`；主 HTTP Transport 空闲连接 96/16 → 48/8，代理 Transport 64/16 → 32/8；图片磁盘缓存阈值 420→180（保留 120）。
+- WebView2 启动参数新增 `--renderer-process-limit=1`、`--disable-background-networking`、`--disable-component-update`、`--disable-sync`、`--disable-extensions`、`--disable-default-apps`、`--disable-translate`、`--no-pings`、`--disable-domain-reliability`、`--disable-breakpad`、`--disk-cache-size=33554432`、`--media-cache-size=16777216`、`--js-flags=--max-old-space-size=96`。

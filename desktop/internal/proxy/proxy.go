@@ -146,8 +146,8 @@ func New(cacheDir string) *Proxy {
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   16,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 18 * time.Second,
@@ -528,7 +528,7 @@ func (p *Proxy) maybePruneImages() {
 		return
 	}
 	ents, err := os.ReadDir(p.imgDir)
-	if err != nil || len(ents) < 420 {
+	if err != nil || len(ents) < 180 {
 		return
 	}
 	type fi struct {
@@ -545,7 +545,7 @@ func (p *Proxy) maybePruneImages() {
 		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
-	for i := 0; i < len(files)-300; i++ {
+	for i := 0; i < len(files)-120; i++ {
 		_ = os.Remove(filepath.Join(p.imgDir, files[i].name))
 	}
 }

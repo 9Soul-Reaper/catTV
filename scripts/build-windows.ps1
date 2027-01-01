@@ -13,7 +13,7 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 $desktop = Join-Path $root "desktop"
-if (-not $Out) { $Out = Join-Path $root "dist\catTV-1.0.0-windows-x64.exe" }
+if (-not $Out) { $Out = Join-Path $root "dist\catTV-1.0.1-windows-x64.exe" }
 elseif (-not [System.IO.Path]::IsPathRooted($Out)) { $Out = Join-Path $root $Out }
 
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
@@ -23,11 +23,14 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
 $distDir = Split-Path -Parent $Out
 if ($distDir -and -not (Test-Path $distDir)) { New-Item -ItemType Directory -Force -Path $distDir | Out-Null }
 
+Push-Location (Join-Path $desktop "webui")
+try { go run pack_embed.go } finally { Pop-Location }
+
 Push-Location $desktop
 try {
   $env:CGO_ENABLED = "0"
   # -trimpath keeps local paths out of the binary; -s -w strips symbols; -H=windowsgui hides the console.
-  go build -trimpath -ldflags "-s -w -H=windowsgui" -o $Out .
+  go build -trimpath -ldflags "-s -w -H=windowsgui -buildid=" -o $Out .
   if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location

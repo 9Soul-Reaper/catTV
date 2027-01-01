@@ -65,7 +65,7 @@ function buildIco(entries) {
   const browser = await chromium.launch({ executablePath: EDGE, headless: true, args: ['--no-sandbox'] });
 
   // 1) Windows .ico
-  const icoSizes = [16, 24, 32, 48, 64, 128, 256];
+  const icoSizes = [16, 32, 48, 256];
   const icoEntries = [];
   for (const s of icoSizes) icoEntries.push({ size: s, png: await render(browser, iconSvg, s) });
   fs.writeFileSync(path.join(BRAND, 'icon.ico'), buildIco(icoEntries));

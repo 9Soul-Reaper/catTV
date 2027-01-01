@@ -8,7 +8,7 @@
 # Requirements: Go 1.23+, python3, tar (no dpkg-deb needed).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.0.1}"
 ARCH="${ARCH:-amd64}"
 BIN="$ROOT/dist/catTV-${VERSION}-linux-x64"
 TAROUT="$ROOT/dist/catTV-${VERSION}-linux-x64.tar.gz"
@@ -19,9 +19,10 @@ PKGNAME="catTV-${VERSION}-linux-x64"
 mkdir -p "$ROOT/dist" "$WORK"
 
 echo "==> 1/4 build Linux binary (GOOS=linux GOARCH=amd64, static)"
+(cd "$ROOT/desktop/webui" && go run pack_embed.go)
 if [ ! -x "$BIN" ] || [ "${REBUILD:-0}" = "1" ]; then
   (cd "$ROOT/desktop" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    go build -trimpath -ldflags "-s -w" -o "$BIN" .)
+    go build -trimpath -ldflags "-s -w -buildid=" -o "$BIN" .)
 fi
 chmod +x "$BIN"
 

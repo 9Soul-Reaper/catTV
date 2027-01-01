@@ -2,6 +2,20 @@
 
 All notable changes to catTV are documented here. The format loosely follows Keep a Changelog and the project uses semantic versioning.
 
+## [1.0.1] - 2027-01-01
+
+### Fixed
+- **Keyboard shortcuts going dead**: focus left on hidden inputs/buttons or a stuck IME composition (keyCode 229 / isComposing) swallowed Space/F/arrows/L. Clicking anywhere non-editable now releases field focus, the player grabs focus on open, shortcuts trust `code`/`key` outside inputs, and buttons blur after click so Space no longer re-triggers them.
+- Dark theme ambient mesh was overridden by an older higher-specificity rule, leaving the frosted glass without colour to refract.
+
+### Added
+- **Real frosted glass (Theme v7)**: vivid amber / teal / rose / violet ambient mesh behind the UI, lighter glass fills with 34px chrome blur and 26px panel blur at 175–185% saturation, glass Hero caption card, frosted filter bar / detail / settings panels / controls / toasts; light "warm paper" theme included, plus a graceful fallback when `backdrop-filter` is unavailable.
+
+### Changed
+- **Smaller download & footprint**: embedded web assets are pre-compressed at build time (`pack_embed.go`; 812 KB → 228 KB, 72% smaller), Windows EXE 9.08 MB → 8.39 MB, Linux binary 8.37 MB → 7.70 MB, Linux tar.gz 3.50 MB / DEB 3.51 MB, APK 0.49 MB. Go heap limits lowered to 48 MiB with GC at 40 (idle heap ≈ 1.7 MB); WebView2 launched with a single renderer process, background networking/components/sync/extensions/translate/breakpad disabled, disk cache capped at 32 MB and media cache at 16 MB; image disk cache trimmed from 420→180 files (120 kept); fewer idle HTTP connections.
+- Simplified Windows ico to 16/32/48/256 px (icon resource 103 KB → 73 KB).
+- Version bumped to 1.0.1 (Android `versionName` 1.0.1, `versionCode` 2).
+
 ## [1.0.0] - 2027-01-01
 
 First public release with the catTV brand and icon (an amber cat whose face is a tiny TV showing a play button).

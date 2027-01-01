@@ -9,10 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"runtime"
 	"strings"
 	"sync"
@@ -82,31 +83,47 @@ func New(st *store.Store, mgr *source.Manager, px *proxy.Proxy, sub *subtitle.Se
 		}
 	}
 	if opt.Version == "" {
-		opt.Version = "1.0.0"
+		opt.Version = "1.0.1"
 	}
 	s := &Server{st: st, mgr: mgr, px: px, sub: sub, dm: dm, opt: opt, token: token, start: time.Now()}
-	subFS, err := fs.Sub(webui.FS, ".")
-	if err == nil {
-		fileServer := http.FileServer(http.FS(subFS))
-		s.static = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			p := strings.TrimPrefix(r.URL.Path, "/")
-			if p == "" || p == "index.html" {
-				s.serveIndex(w, r)
-				return
-			}
-			switch {
-			case strings.HasPrefix(p, "assets/vendor/"):
-				w.Header().Set("Cache-Control", "public, max-age=604800")
-			case strings.HasPrefix(p, "assets/media-"):
-				w.Header().Set("Cache-Control", "public, max-age=86400")
-			default:
-				w.Header().Set("Cache-Control", "public, max-age=3600")
-			}
-			// Serve only embedded static files.
-			fileServer.ServeHTTP(w, r)
-		})
-	}
-	s.iconSVG, _ = webui.FS.ReadFile("assets/img/icon.svg")
+	s.static = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/")
+		if p == "" || p == "index.html" {
+			s.serveIndex(w, r)
+			return
+		}
+		data, gz, err := webui.ReadAsset(p)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		switch {
+		case strings.HasPrefix(p, "assets/vendor/"):
+			w.Header().Set("Cache-Control", "public, max-age=604800")
+		case strings.HasPrefix(p, "assets/media-"):
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+		default:
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+		}
+		ext := strings.ToLower(path.Ext(p))
+		if ct := mime.TypeByExtension(ext); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		if ext == ".js" || ext == ".mjs" {
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		} else if ext == ".css" {
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		} else if ext == ".svg" {
+			w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+		}
+		if gz {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Add("Vary", "Accept-Encoding")
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write(data)
+	})
+	s.iconSVG, _, _ = webui.ReadAsset("assets/img/icon.svg")
 	return s
 }
 
@@ -245,7 +262,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
-	raw, err := webui.FS.ReadFile("index.html")
+	raw, gz, err := webui.ReadAsset("index.html")
 	if err != nil {
 		http.Error(w, "UI assets missing", http.StatusInternalServerError)
 		return
@@ -253,6 +270,10 @@ func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if gz {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+	}
 	_, _ = w.Write(raw)
 }
 

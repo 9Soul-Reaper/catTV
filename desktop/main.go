@@ -31,7 +31,7 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.0"
+const appVersion = "1.0.1"
 
 var (
 	user32               = windows.NewLazySystemDLL("user32.dll")
@@ -381,8 +381,8 @@ func main() {
 	// Keep the resident footprint low and predictable: soft 64 MiB Go heap
 	// ceiling and a slightly more eager GC. The heavy lifting (decoding,
 	// rendering) happens in WebView2, so the Go side stays tiny.
-	debug.SetMemoryLimit(64 << 20)
-	debug.SetGCPercent(45)
+	debug.SetMemoryLimit(48 << 20)
+	debug.SetGCPercent(40)
 	var (
 		serve   = flag.Bool("serve", false, "run headless local server without a window")
 		addr    = flag.String("addr", "", "listen address, e.g. 127.0.0.1:8799 (default: random free port)")
@@ -423,8 +423,8 @@ func run(serve bool, addr, token string, debug bool) error {
 	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		MaxIdleConns:          96,
-		MaxIdleConnsPerHost:   16,
+		MaxIdleConns:          48,
+		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
@@ -466,7 +466,29 @@ func run(serve bool, addr, token string, debug bool) error {
 
 	// Allow autoplay after explicit user action and avoid throttling audio when
 	// the window is in the background. Must be set before WebView2 starts.
-	args := []string{"--autoplay-policy=no-user-gesture-required", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"}
+	// Autoplay + no background throttling, plus footprint trimming: a single
+	// renderer process, no background networking/sync/updater, small disk and
+	// media caches and a tighter V8 old-space cap keep msedgewebview2.exe
+	// children and the %LOCALAPPDATA% cache comfortably small.
+	args := []string{
+		"--autoplay-policy=no-user-gesture-required",
+		"--disable-background-timer-throttling",
+		"--disable-renderer-backgrounding",
+		"--disable-backgrounding-occluded-windows",
+		"--renderer-process-limit=1",
+		"--disable-background-networking",
+		"--disable-component-update",
+		"--disable-sync",
+		"--disable-extensions",
+		"--disable-default-apps",
+		"--disable-translate",
+		"--no-pings",
+		"--disable-domain-reliability",
+		"--disable-breakpad",
+		"--disk-cache-size=33554432",
+		"--media-cache-size=16777216",
+		"--js-flags=--max-old-space-size=96",
+	}
 	if prev := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"); prev != "" {
 		args = append(args, prev)
 	}
