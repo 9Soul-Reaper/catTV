@@ -32,7 +32,7 @@ const S = {
   preset: null,
   presetPollTimer: 0,
   dmPending: null,
-  home: { sections: [], loading: true, loadedBuiltin: false, loadedFull: false, heroIndex: 0, error: '', refreshing: false, kicked: false, reStaleTimer: 0, reStaleDone: false },
+  home: { sections: [], loading: true, loadedBuiltin: false, loadedFull: false, heroIndex: 0, error: '', refreshing: false, kicked: false, reStaleTimer: 0, reStaleDone: false, pending: false, retryCount: 0, retryTimer: 0 },
   route: { name: 'home', params: {} },
   routeSeq: 0,
   search: null,
@@ -336,18 +336,39 @@ async function loadHomeFull(refresh = false) {
   const hasRemote = S.sources.some(s => s.enabled !== false && s.kind === 'cms');
   if (!hasRemote && !refresh) {
     S.home.loading = false;
+    S.home.pending = false;
     S.home.loadedFull = true;
     if (S.route.name === 'home') renderHomeView(true);
     return;
   }
   if (S.home.refreshing) return;
   S.home.refreshing = true;
+  if (refresh) { S.home.retryCount = 0; S.home.noMoreRetry = false; }
   try {
     const res = await api.home({ refresh });
-    if (Array.isArray(res.sections)) S.home.sections = res.sections;
+    const secs = Array.isArray(res.sections) ? res.sections : [];
+    // Never wipe shelves that already rendered just because a poll came back empty.
+    if (secs.length) {
+      S.home.sections = secs;
+      S.home.retryCount = 0;
+    } else if (!S.home.sections.length) {
+      S.home.sections = [];
+    }
     S.home.error = '';
     S.home.loadedFull = true;
     applySources(res.sources);
+    // Sources are enabled but none answered yet (cold start, slow upstream):
+    // keep the skeleton up and retry shortly instead of flashing the
+    // "片单还是空的 · 去添加片源" empty state, which looked like the app was broken.
+    const stillEmpty = !S.home.sections.length;
+    if (stillEmpty && S.sources.some(s => s.enabled !== false && s.kind === 'cms') && !S.home.noMoreRetry) {
+      S.home.pending = true;
+      S.home.retryCount = (S.home.retryCount || 0) + 1;
+      if (S.home.retryCount <= 6) scheduleHomeRetry();
+      else { S.home.pending = false; S.home.noMoreRetry = true; }
+    } else if (!stillEmpty) {
+      S.home.pending = false;
+    }
     // Cached shelves arrive instantly; when the server says they are stale it
     // is already revalidating upstream — pull the fresh copy a moment later
     // (once per session, so a permanently dead source cannot cause polling).
@@ -366,6 +387,18 @@ async function loadHomeFull(refresh = false) {
     S.home.loading = false;
     if (S.route.name === 'home') renderHomeView(true);
   }
+}
+
+// Retries a home fetch that came back empty while sources were still warming
+// up (1.2s, 1.8s, 2.4s … up to 6 tries). Runs even if the user navigated
+// away, so coming back to the home page shows the shelves immediately.
+function scheduleHomeRetry() {
+  if (S.home.retryTimer) return;
+  const delay = 1200 + Math.max(0, (S.home.retryCount || 1) - 1) * 600;
+  S.home.retryTimer = setTimeout(() => {
+    S.home.retryTimer = 0;
+    loadHomeFull(false);
+  }, delay);
 }
 
 // ---------- Built-in source pack sync ----------
@@ -664,7 +697,7 @@ function renderHomeView(preserveScroll = false) {
   const hist = historyList();
 
   let html = `<div class="view">`;
-  if (S.home.loading && !sections.length) {
+  if ((S.home.loading || S.home.pending) && !sections.length) {
     html += `<div class="hero" style="background:var(--surface-sunken)"></div>`;
         html += `<div class="section"><div class="section-head"><div><div class="section-title">正在整理片单…</div></div></div><div class="poster-grid">${skeletonCards(6)}</div></div>`;
   } else if (S.home.error && !sections.length) {
@@ -696,7 +729,13 @@ function renderHomeView(preserveScroll = false) {
       }
       html += renderSourceStrip();
     } else {
-      html += `<div class="empty-state"><div class="empty-icon">${icon('film', 24)}</div><h3>片单还是空的</h3><p>导入一个 Apple CMS 片源或 TVBox 配置，catTV会把它们汇总到首页。</p><button class="btn btn-primary" data-action="nav" data-route="/sources">${icon('plus', 16)} 去添加片源</button></div>`;
+      const enabledCms = (S.sources || []).filter(s => s.enabled !== false && s.kind === 'cms').length;
+      if (enabledCms > 0) {
+        // Sources exist but none answered: never tell the user to "add a source".
+        html += `<div class="empty-state"><div class="empty-icon">${icon('film', 24)}</div><h3>片源这次没有返回内容</h3><p>已启用 ${enabledCms} 个点播源，但它们这次都没有响应（可能较慢或暂时不可用）。稍等片刻会自动重试，也可以手动刷新或去片源页检查。</p><div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center"><button class="btn btn-primary" data-action="home-refresh">${icon('refresh', 16)} 重新加载</button><button class="btn btn-ghost" data-action="nav" data-route="/sources">查看片源</button></div></div>`;
+      } else {
+        html += `<div class="empty-state"><div class="empty-icon">${icon('film', 24)}</div><h3>片单还是空的</h3><p>导入一个 Apple CMS 片源或 TVBox 配置，catTV会把它们汇总到首页。</p><button class="btn btn-primary" data-action="nav" data-route="/sources">${icon('plus', 16)} 去添加片源</button></div>`;
+      }
     }
   }
   html += `</div>`;
@@ -2440,7 +2479,7 @@ function bindEvents() {
   const titlebar = $('#titlebar');
   titlebar?.addEventListener('mousedown', e => {
     if (e.button !== 0) return;
-    if (e.target.closest('button, input, .brand, .search-slot, .source-pill, .window-controls')) return;
+    if (e.target.closest('button, input, .search-slot, .source-pill, .window-controls')) return;
     api.window('drag').catch(() => {});
   });
   titlebar?.addEventListener('dblclick', e => {

@@ -352,10 +352,14 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 		}
 		return composeHome(raw, all), m.Sources(), staleUsed
 	}
-	// Arriving sources are shown immediately; we only wait a short window so
-	// the first paint stays snappy even if one catalogue is having a bad day.
-	timer := time.NewTimer(2200 * time.Millisecond)
-	defer timer.Stop()
+	// Arriving sources are shown immediately; 2.2s is enough to collect the
+	// fast ones. If NOTHING has arrived by then (cold start against slow
+	// upstreams), keep waiting up to 6s instead of returning an empty home
+	// page — an empty page made the app look broken until the user refreshed.
+	first := time.NewTimer(2200 * time.Millisecond)
+	hard := time.NewTimer(6000 * time.Millisecond)
+	defer first.Stop()
+	defer hard.Stop()
 	remaining := waitN
 	for remaining > 0 {
 		select {
@@ -364,7 +368,11 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 			if len(secs) > 0 {
 				appendSecs(secs)
 			}
-		case <-timer.C:
+		case <-first.C:
+			if len(all) > 0 {
+				remaining = 0
+			}
+		case <-hard.C:
 			remaining = 0
 		case <-ctx.Done():
 			remaining = 0

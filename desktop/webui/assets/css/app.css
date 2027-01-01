@@ -2136,3 +2136,14 @@ html:not(.platform-windows) .player-bar .p-pin-div { display: none !important; }
   .p-pop { bottom: 92px; }
   .player:not(.is-idle) video { --cue-lift: -84px; }
 }
+
+/* ==========================================================================
+   Theme v9 — 标题栏拖动：完全交给 JS
+   Chromium 的 -webkit-app-region: drag 会直接吞掉鼠标事件，而 WebView2 宿主
+   并不会因此移动窗口，导致标题栏按下去毫无反应（整个窗口拖不动）。
+   这里把原生拖动区域关掉，统一由 mousedown → POST /api/window/drag 驱动。
+   ========================================================================== */
+.titlebar, .titlebar .drag-zone, .titlebar-spacer { -webkit-app-region: no-drag !important; }
+html.platform-windows .titlebar { cursor: default; }
+html.platform-windows .titlebar .brand,
+html.platform-windows .titlebar-spacer { cursor: move; }

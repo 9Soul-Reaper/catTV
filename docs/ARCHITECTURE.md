@@ -256,3 +256,9 @@ Android 端没有任何第三方依赖（无 OkHttp、无 Kotlin 协程、无 An
 - `index.html` 移除同步的 `hls.min.js`，`player.js` 用 `ensureHls()` 在首次进入 HLS 播放时动态加载；`vendor/hls.min.js` 换为官方 `hls.light.min.js` 1.5.20（296 KB / gzip 90 KB，原 415 KB / gzip 125 KB）。
 - 构建脚本：`build-windows.sh/.ps1`、`build-linux.sh` 自动探测 UPX（`UPX_BIN` / PATH / `.tools/upx/upx-5.3.1-win64/upx.exe`）并以 `--best --lzma` 压缩产物；CI workflow 增加可选 UPX 步骤（Windows choco / Linux `upx-ucl`）。
 - 结果：Windows EXE 8.39 → 2.84 MB、Linux 核心 7.70 → 2.62 MB、tar.gz 3.50 → 2.69 MB、DEB 3.51 → 2.70 MB、APK 0.49 → 0.46 MB；重启后 `/api/home` 冷首屏 3.4s → ~7ms。
+### 11.5 首页空态与窗口拖动修复
+
+- `app.js`：`loadHomeFull` 不再用空结果覆盖已渲染的货架；有启用点播源但结果为空时保持 `S.home.pending`、显示骨架并 `scheduleHomeRetry()`（最多 6 次：1.2s 起每次 +0.6s，每会话仅一轮，失败后 `noMoreRetry`）；`renderHomeView` 的骨架条件改为 `(S.home.loading || S.home.pending) && !sections.length`，并区分「有源但本次无响应」（「片源这次没有返回内容」+ 重新加载 / 查看片源）与「没有任何启用的点播源」（「片单还是空的」+ 去添加片源）。
+- `manager.go`：`Home()` 首段等待 2.2s（期间已有内容就立即返回）；若仍没有任何内容则继续等待到 6s 硬上限，避免冷启动源慢时返回空首页（前端后续重试会命中已写入的源缓存）。
+- `app.css` Theme v9：`.titlebar / .titlebar .drag-zone / .titlebar-spacer` 的 `-webkit-app-region` 改为 `no-drag !important` —— 原 `drag` 会让 Chromium 吞掉标题栏的 mousedown 事件，而 WebView2 宿主并不会因此移动窗口；`app.js` 的标题栏 mousedown 监听不再排除 `.brand`，整个标题栏（除按钮/输入/搜索框/片源胶囊/窗口按钮）均可拖动。
+- `main.go`：`StartDrag()` 通过 `wv.Dispatch` 在 UI 线程执行 `ReleaseCapture()` + `SendMessage(WM_NCLBUTTONDOWN, HTCAPTION)`（鼠标捕获属于 UI 线程，HTTP goroutine 里调用 `ReleaseCapture` 无效，DefWindowProc 移动循环会立刻退出）；`dataPath` 用 `filepath.Abs` 绝对化（WebView2 对相对用户数据目录会白屏）；新增环境变量 `CATTV_MULTI=1` 跳过单实例互斥（多实例测试用）。

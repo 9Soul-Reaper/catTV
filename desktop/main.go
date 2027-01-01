@@ -371,10 +371,22 @@ func (c *winCtrl) ToggleFullscreen() bool {
 }
 
 func (c *winCtrl) StartDrag() {
-	// SDK docs: ReleaseCapture + WM_NCLBUTTONDOWN(HTCAPTION) hands the drag to
-	// the window manager; this blocks until the user releases the mouse.
-	_, _, _ = procReleaseCapture.Call()
-	_, _, _ = procSendMessageW.Call(c.hwnd, wmNCLButtonDown, htCaption, 0)
+	// ReleaseCapture only affects the calling thread's mouse capture, and the
+	// mouse is captured by the UI thread (the WebView2 child window lives
+	// there). Running from the HTTP goroutine released nothing, so the
+	// DefWindowProc move loop started with a stale capture and exited at
+	// once — the window simply refused to be dragged. Dispatch to the UI
+	// thread and send the caption click from there.
+	done := make(chan struct{})
+	c.wv.Dispatch(func() {
+		_, _, _ = procReleaseCapture.Call()
+		_, _, _ = procSendMessageW.Call(c.hwnd, wmNCLButtonDown, htCaption, 0)
+		close(done)
+	})
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+	}
 }
 
 func (c *winCtrl) Close() {
@@ -487,7 +499,7 @@ func run(serve bool, addr, token string, debug bool) error {
 		return nil
 	}
 
-	if !acquireSingleInstance() {
+	if os.Getenv("CATTV_MULTI") == "" && !acquireSingleInstance() {
 		messageBox("catTV", "catTV已经在运行。\n请在任务栏中切换到已打开的窗口。")
 		return nil
 	}
@@ -525,6 +537,11 @@ func run(serve bool, addr, token string, debug bool) error {
 	dataPath := filepath.Join(dir, "webview2")
 	if base, err := os.UserCacheDir(); err == nil && base != "" && os.Getenv("MUJIAN_DATA_DIR") == "" && os.Getenv("CATTV_DATA_DIR") == "" {
 		dataPath = filepath.Join(base, "catTV", "WebView2")
+	}
+	// WebView2 rejects a relative user-data folder (the page silently stays
+	// blank), so resolve the folder to an absolute path first.
+	if abs, err := filepath.Abs(dataPath); err == nil {
+		dataPath = abs
 	}
 	_ = os.MkdirAll(dataPath, 0o755)
 
