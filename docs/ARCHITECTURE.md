@@ -329,3 +329,21 @@ WebView2 的鼠标捕获在浏览器进程，宿主线程 `ReleaseCapture()` 无
 - Go：`internal/selfupdate/selfupdate_test.go`（下载+校验+ready、校验失败、HTTP 404、取消、非法输入、digest 规范化）、`internal/server`（window/update 路由）全部通过；`go vet ./...` 干净。
 - 浏览器端到端（Edge 159 + CDP）：遮罩关闭、清空记录成功/失败分支、Esc/取消、× 请求、`Ctrl+K`、无页面错误，14/14 通过。
 - 三端构建：Windows EXE 2.78 MiB（UPX）、Android APK 0.45 MiB（versionName 1.0.4 / versionCode 5，v2+v3 验签 + zipalign 通过）、Linux tar.gz / DEB 2.63 MiB。
+
+
+## 14. v1.0.5：APK 安装失败根因、Edge 免回退、CSP 与测试补位
+
+### 14.1 Android「无效安装包」根因
+`build-apk.sh` 用 Python 重写 APK 注入 `classes.dex` 时，把所有条目统一写成 `ZIP_DEFLATED`，`resources.arsc` 也被压缩。Android 11+ 安装器对 `targetSdk >= 30` 的包强制要求 `resources.arsc` 未压缩且 4 字节对齐（否则报「无效安装包」）。修复：重写保留每个条目的原始 `compress_type` 与 `external_attr`，`classes.dex` 用固定时间戳写入，签名前自检 `resources.arsc.compress_type == ZIP_STORED`，不满足直接构建失败。
+
+### 14.2 Windows Edge `--app` 回退
+`run()` 在创建 WebView 前用 `webviewloader.GetInstalledVersion()` 预检运行时：为空或 `newWebView` 两次失败（调参 + 默认参数）后进入 `runEdgeApp()`——按 `App Paths\msedge.exe` 注册表与三个常见安装路径定位 Edge，`--app=<url> --user-data-dir=<data>/edge-app --window-size=1380,880 --no-first-run --no-default-browser-check` 启动独立窗口并 `cmd.Wait()` 等待退出；此模式不调用 `srv.SetWindow`（窗口控制接口 501，前端降级为提示）。不再出现「白窗 + 15 秒 watchdog」的路径。
+
+### 14.3 CSP 与内联处理器
+`index.html` 增加 `Content-Security-Policy: default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'`（`frame-ancestors` 在 meta 中无效，改由 `serveIndex` 输出 `X-Frame-Options: DENY`）。主题预绘脚本移到 `assets/js/prepaint.js`（同步加载避免白闪）；`app.js` 的 6 处内联 `onerror=` 删除，由一个 capture 阶段委托错误监听统一处理（live-logo 回退文案 / 移除断图）。Android `LocalServer` 的 assets 与桌面同源，CSP 同样生效。
+
+### 14.4 其余
+- `selfupdate.Start` 强制 https（`CATTV_ALLOW_INSECURE_UPDATE=1` 供本地测试）；Android `allowBackup=false`、`MIXED_CONTENT_NEVER_ALLOW`；hero 卡原始评分 < 6 不展示；
+- 兼容旧 WebView：`.hero:has(...)` 改为 JS 渲染的 `has-poster` class，`color-mix()` 增加 fallback 声明；
+- CI：Windows/Linux 任务新增 `go test ./...`，发布 job 用 `workflow_dispatch` 的 version 输入生成 tag/名称，artifact 名走 workflow 级 `VERSION` env；产物路径全部改为通配；
+- 新增 `internal/source` 测试（`IsAdultContent` / `IsJunkType` / `IsSpamItem` / `CleanText` / `GroupItemsForQuery` 相关性排序），CI 与本地 `go test ./...` 全绿。

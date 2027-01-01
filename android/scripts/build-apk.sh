@@ -10,7 +10,7 @@
 #   ANDROID_SDK_ROOT  Android SDK root (also accepts ANDROID_HOME)
 #   ANDROID_JAR       full path to android.jar (default: $ANDROID_SDK_ROOT/platforms/android-35/android.jar)
 #   BUILD_TOOLS       full path to a build-tools directory (default: newest under $ANDROID_SDK_ROOT/build-tools)
-#   VERSION_NAME      versionName written into the APK (default 1.0.4)
+#   VERSION_NAME      versionName written into the APK (default 1.0.5)
 #   VERSION_CODE      versionCode (default 4)
 #   KEYSTORE          signing keystore (default android/cattv.keystore, tracked in git)
 set -euo pipefail
@@ -21,7 +21,7 @@ ROOT="$(cd "$ANDROID_DIR/.." && pwd)"
 APP="$ANDROID_DIR/app/src/main"
 BUILD="$ANDROID_DIR/build"
 
-VERSION_NAME="${VERSION_NAME:-1.0.4}"
+VERSION_NAME="${VERSION_NAME:-1.0.5}"
 VERSION_CODE="${VERSION_CODE:-5}"
 KEYSTORE="${KEYSTORE:-$ANDROID_DIR/cattv.keystore}"
 KEYSTORE_PASS="${KEYSTORE_PASS:-android}"
@@ -90,10 +90,20 @@ with zipfile.ZipFile(apk, "r") as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEF
         if item.filename == "classes.dex":
             continue
         zi = zipfile.ZipInfo(item.filename, date_time=item.date_time)
-        zi.compress_type = zipfile.ZIP_DEFLATED
+        # Keep each entry's original storage method. Android 11+ (targetSdk >= 30)
+        # refuses to install when resources.arsc is DEFLATED ("无效安装包"), so it
+        # must stay STORED exactly as aapt2 wrote it.
+        zi.compress_type = item.compress_type
+        zi.external_attr = item.external_attr
         zout.writestr(zi, zin.read(item.filename))
-    zout.write(dex, "classes.dex")
+    zi = zipfile.ZipInfo("classes.dex", date_time=(2026, 1, 1, 0, 0, 0))
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zout.writestr(zi, open(dex, "rb").read())
 shutil.move(tmp, apk)
+with zipfile.ZipFile(apk) as z:
+    arsc = z.getinfo("resources.arsc")
+    if arsc.compress_type != zipfile.ZIP_STORED:
+        raise SystemExit("resources.arsc must be uncompressed before signing (Android 11+ requirement)")
 PY
 
 echo "==> 5/5 zipalign & sign"

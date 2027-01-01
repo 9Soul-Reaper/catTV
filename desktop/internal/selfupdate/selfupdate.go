@@ -99,8 +99,14 @@ func (m *Manager) Start(a Asset) error {
 		return errors.New("缺少更新包地址")
 	}
 	u, err := url.Parse(strings.TrimSpace(a.URL))
-	if err != nil || u == nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+	if err != nil || u == nil || u.Host == "" {
 		return errors.New("更新包地址无效")
+	}
+	// Update payloads are executable code; plain http would let any on-path
+	// attacker swap the binary before the same-channel digest check runs.
+	// CATTV_ALLOW_INSECURE_UPDATE=1 exists only for local end-to-end testing.
+	if u.Scheme != "https" && os.Getenv("CATTV_ALLOW_INSECURE_UPDATE") != "1" {
+		return errors.New("更新包地址必须为 https，已拒绝下载")
 	}
 	ver := cleanSegment(a.Version, "new")
 	name := cleanSegment(a.Name, "catTV-update-"+ver)

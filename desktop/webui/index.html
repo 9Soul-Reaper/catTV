@@ -4,24 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
+  <!-- Everything is same-origin (UI assets, /api/proxy media, /api/image
+       posters); blob: covers MSE and local VTT/danmaku payloads. -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'">
   <meta name="description" content="catTV — 一只住在你电脑里的看片猫，轻量、快速、克制的影视聚合播放器">
   <title>catTV · 喵一下，开播</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <script>
-    // Pre-paint theme avoids a white flash before the app boots.
-    (function () {
-      try {
-        var t = localStorage.getItem('mj-theme') || 'dark';
-        var dark = t !== 'light';
-        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-        if (!localStorage.getItem('mj-theme')) document.documentElement.dataset.theme = 'dark';
-        var a = localStorage.getItem('mj-accent');
-        if (a) document.documentElement.dataset.accent = a;
-        var g = localStorage.getItem('mj-glass');
-        if (g) document.documentElement.style.setProperty('--glass-scale', g);
-      } catch (e) {}
-    })();
-  </script>
+  <script src="/assets/js/prepaint.js"></script>
   <link rel="stylesheet" href="/assets/css/app.css">
 </head>
 <body>

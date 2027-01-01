@@ -108,7 +108,7 @@ func IsSpamItem(title string) bool {
 	if t == "" {
 		return true
 	}
-	for _, kw := range []string{"请勿相信", "最新地址", "永久地址", "发布页", "测试频道", "本站", "广告合作", "招聘", "声明：", "免费看片", "看片神器", "下载APP", "下载app", "漫剧", "动态漫画"} {
+	for _, kw := range []string{"请勿相信", "最新地址", "永久地址", "发布页", "测试频道", "本站", "广告合作", "招聘", "声明：", "免费看片", "看片神器", "下载APP", "下载app", "漫剧", "动态漫画", "进群", "加群"} {
 		if strings.Contains(t, kw) {
 			return true
 		}

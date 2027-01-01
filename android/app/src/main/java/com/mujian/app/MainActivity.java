@@ -169,7 +169,10 @@ public class MainActivity extends Activity {
         ws.setSupportMultipleWindows(false);
         ws.setLoadWithOverviewMode(false);
         ws.setUseWideViewPort(true);
-        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        // The page is served from http://127.0.0.1 (not a secure context), so
+        // this only matters if the page ever navigates to an https origin;
+        // never allow it to pull cleartext subresources then.
+        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         ws.setCacheMode(WebSettings.LOAD_DEFAULT);
         ws.setTextZoom(100);
         ws.setUserAgentString(ws.getUserAgentString() + " Mujian/" + ApiRouter.VERSION + " Android");

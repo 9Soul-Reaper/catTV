@@ -1,8 +1,8 @@
-# catTV v1.0.4 · 喵一下，开播
+# catTV v1.0.5 · 喵一下，开播
 
 > 一只住在你电脑里的看片猫。轻量、快、干净、本地优先。
 
-![catTV](https://img.shields.io/badge/version-1.0.4-F3A651?style=flat-square)
+![catTV](https://img.shields.io/badge/version-1.0.5-F3A651?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20Linux-2b2b2b?style=flat-square)
 ![Size](https://img.shields.io/badge/Windows%20EXE-2.8%20MB-2b2b2b?style=flat-square)
 ![Android](https://img.shields.io/badge/Android%20APK-0.47%20MB-2b2b2b?style=flat-square)
@@ -30,10 +30,10 @@
 
 | 系统 | 安装包 | 大小（约） | 说明 |
 | --- | --- | --- | --- |
-| Windows 10/11 x64 | `catTV-1.0.4-windows-x64.exe` | 2.8 MB | 单文件绿色版，双击即用；依赖系统 WebView2 运行时（Win11 自带，Win10 可能需要安装） |
-| Android 7.0+ | `catTV-1.0.4-android.apk` | 0.47 MB | 纯 API 实现、零第三方库；支持原生画中画 |
-| Linux x64（通用） | `catTV-1.0.4-linux-x64.tar.gz` | 2.6 MB | 便携包：解压后 `./catTV`，可 `bash install.sh` 装入应用菜单 |
-| Linux x64（Debian/Ubuntu） | `catTV-1.0.4-linux-amd64.deb` | 2.6 MB | `sudo apt install ./catTV-1.0.4-linux-amd64.deb` |
+| Windows 10/11 x64 | `catTV-1.0.5-windows-x64.exe` | 2.8 MB | 单文件绿色版，双击即用；依赖系统 WebView2 运行时（Win11 自带，Win10 可能需要安装） |
+| Android 7.0+ | `catTV-1.0.5-android.apk` | 0.46 MB | 纯 API 实现、零第三方库；支持原生画中画 |
+| Linux x64（通用） | `catTV-1.0.5-linux-x64.tar.gz` | 2.6 MB | 便携包：解压后 `./catTV`，可 `bash install.sh` 装入应用菜单 |
+| Linux x64（Debian/Ubuntu） | `catTV-1.0.5-linux-amd64.deb` | 2.6 MB | `sudo apt install ./catTV-1.0.5-linux-amd64.deb` |
 | 校验文件 | `SHA256SUMS.txt` | < 1 KB | 所有发布资产的 SHA-256 |
 
 > 所有安装包均从本仓库源码构建（本地与 GitHub Actions 使用同一套脚本，CI 每次推送都会在三端重新构建并跑健康检查），并附带 SHA-256 校验；你也可以按下方「从源码构建」自行编译。
@@ -42,11 +42,11 @@
 
 ```powershell
 # 双击即可；常用命令行参数：
-catTV-1.0.4-windows-x64.exe                     # 正常启动（WebView2 窗口）
-catTV-1.0.4-windows-x64.exe --version           # 打印版本
-catTV-1.0.4-windows-x64.exe --debug             # 打开开发者工具与右键菜单
-catTV-1.0.4-windows-x64.exe --data-dir D:\catTV # 指定数据目录
-catTV-1.0.4-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无窗口本地服务
+catTV-1.0.5-windows-x64.exe                     # 正常启动（WebView2 窗口）
+catTV-1.0.5-windows-x64.exe --version           # 打印版本
+catTV-1.0.5-windows-x64.exe --debug             # 打开开发者工具与右键菜单
+catTV-1.0.5-windows-x64.exe --data-dir D:\catTV # 指定数据目录
+catTV-1.0.5-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无窗口本地服务
 ```
 
 默认数据目录为 `%APPDATA%\catTV`（若检测到旧版目录会自动沿用，收藏与观看历史不丢）。首次启动会在后台实测并同步内置精选源仓，界面不会卡在启动页。
@@ -54,7 +54,8 @@ catTV-1.0.4-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无
 ### Android
 
 - 下载 APK 后直接安装（设置里允许「安装未知来源应用」）。
-- 自 v1.0.3 起 APK 固定使用仓库内的签名证书，并同时带 v1 + v2 + v3 三种签名；从 v1.0.2 / v1.0.3 覆盖安装可直接保留数据（v1.0.4 的 `versionName 1.0.4 / versionCode 5`）。
+- 自 v1.0.3 起 APK 固定使用仓库内的签名证书，并同时带 v2 + v3 签名；从 v1.0.2 / v1.0.3 / v1.0.4 覆盖安装可直接保留数据（v1.0.5 的 `versionName 1.0.5 / versionCode 6`）。
+- **v1.0.5 修复了此前在 Android 11+ 上「无效安装包」的打包缺陷**：`resources.arsc` 曾在打包时被压缩（Android 11+ 拒绝该形态）。如果你的手机装 1.0.3 / 1.0.4 时报「无效安装包」，直接安装 1.0.5 即可。
 - 若此前装过更早的构建且提示「签名不一致 / 应用未安装」，请先卸载旧版 catTV 再安装（旧数据会清除）。
 - 播放时按播放器里的**小窗**按钮，或按 Home 键，会把视频切到系统画中画小窗继续播放。
 
@@ -62,13 +63,13 @@ catTV-1.0.4-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无
 
 ```bash
 # 便携包
-tar xzf catTV-1.0.4-linux-x64.tar.gz
-cd catTV-1.0.4-linux-x64
+tar xzf catTV-1.0.5-linux-x64.tar.gz
+cd catTV-1.0.5-linux-x64
 ./catTV                 # 启动本地服务并用默认浏览器打开界面
 bash install.sh         # 可选：安装到 ~/.local/bin 并注册应用菜单
 
 # DEB
-sudo apt install ./catTV-1.0.4-linux-amd64.deb
+sudo apt install ./catTV-1.0.5-linux-amd64.deb
 catTV
 ```
 
@@ -136,7 +137,16 @@ Linux 版是一个零依赖的静态 Go 核心，启动后在回环地址提供�
 
 ---
 
-## v1.0.4 更新说明
+## v1.0.5 更新说明
+
+- 📱 **安卓「无效安装包」根因修复**：打包步骤把 `resources.arsc` 压缩了，而 Android 11+ 安装器对这类包直接拒绝；现已保留原始存储方式并在签名前自检。此前任何在 Android 11 及以上系统安装 1.0.3 / 1.0.4 APK 报「无效安装包」的设备，装本版即可正常安装（同签名可直接覆盖）。
+- 🪟 **没装 WebView2 也能用**：启动前先探测运行时，缺失或初始化失败时自动改用系统自带的 Edge `--app` 独立窗口（无地址栏），关窗即退出，全程无需下载任何东西；置顶 / 迷你小窗在此模式不可用（会以提示说明）。
+- 🛡 **安全收紧**：更新包只接受 https；页面启用严格 CSP（无内联脚本、无内联事件处理器）+ `X-Frame-Options: DENY`；Android 关闭 `allowBackup`、禁止混合内容。
+- 🧓 **旧设备兼容**：CSS 的 `:has()` 与 `color-mix()` 改为兼容写法，老版本系统 WebView 也能正常渲染。
+- ⭐ 首页精选不再展示采集站的占位低分（低于 6 分的原始分不显示）。
+- 🤖 CI 增加 `go test ./...`，发布任务改为按输入版本打 Release，不再写死版本号。
+
+### v1.0.4 更新说明
 
 - ⬆️ **真正的应用内更新**：发现新版本后在弹窗里直接下载（进度条 + 实时网速 + 文件大小），完成后点「重启并安装」，软件自己替换并重新打开，不再跳浏览器；下载带 SHA-256 校验，失败或取消都有明确状态与重试入口。
 - 🔍 **搜索更快、结果更准**：两阶段下发——先返回各源第一页结果（约 1 秒出首屏），再补 2–4 页深层结果；按「片名精确 > 前缀 > 包含」相关性排序，近名条目不再压过正片；命中精确片名后不再继续深层翻页。
@@ -182,16 +192,16 @@ docs/             架构、源协议、字幕弹幕、更新日志与横幅
 
 # Windows（Go 1.23+，Git Bash / Linux 交叉编译）
 # 脚本会自动检测 upx（PATH 或 ../.tools/upx/upx-5.3.1-win64/upx.exe，也可用 UPX_BIN 指定）并压缩 EXE
-bash scripts/build-windows.sh          # → dist/catTV-1.0.4-windows-x64.exe（约 2.8 MB）
+bash scripts/build-windows.sh          # → dist/catTV-1.0.5-windows-x64.exe（约 2.8 MB）
 # 若需自定义 EXE 图标资源：go install github.com/akavel/rsrc@v0.10.2
 #   cd desktop && rsrc -ico ../branding/icon.ico -arch amd64 -o rsrc_windows_amd64.syso
 
 # Linux（在 Linux / WSL 或交叉编译；同样自动 UPX 压缩核心）
-bash scripts/build-linux.sh            # → dist/catTV-1.0.4-linux-x64.tar.gz + .deb
+bash scripts/build-linux.sh            # → dist/catTV-1.0.5-linux-x64.tar.gz + .deb
 
 # Android（JDK 17 + Android SDK platforms;android-35 + build-tools 35，无需 Gradle）
 export ANDROID_SDK_ROOT=/path/to/android-sdk
-bash android/scripts/build-apk.sh      # → android/build/catTV-1.0.4-android.apk
+bash android/scripts/build-apk.sh      # → android/build/catTV-1.0.5-android.apk
 
 # 图标重建（需要 playwright-core 与 Chromium/Edge）
 node scripts/gen-icons.js

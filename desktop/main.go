@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -22,6 +23,7 @@ import (
 	"unsafe"
 
 	"github.com/jchv/go-webview2"
+	"github.com/jchv/go-webview2/webviewloader"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
@@ -33,7 +35,7 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.4"
+const appVersion = "1.0.5"
 
 var (
 	user32               = windows.NewLazySystemDLL("user32.dll")
@@ -504,6 +506,65 @@ func webView2Version() string {
 	return ""
 }
 
+// findEdgeExe locates the system Microsoft Edge browser. Edge ships with
+// Windows 10/11, so it is the natural zero-install fallback host when the
+// WebView2 runtime is missing (LTSC, stripped images, old builds).
+func findEdgeExe() string {
+	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe`, registry.QUERY_VALUE); err == nil {
+		v, _, verr := k.GetStringValue("")
+		_ = k.Close()
+		if verr == nil && v != "" {
+			if _, statErr := os.Stat(v); statErr == nil {
+				return v
+			}
+		}
+	}
+	prog := func(env string) string { p := os.Getenv(env); if p == "" { return "" }; return p }
+	for _, p := range []string{
+		filepath.Join(prog("ProgramFiles(x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
+		filepath.Join(prog("ProgramFiles"), "Microsoft", "Edge", "Application", "msedge.exe"),
+		filepath.Join(prog("LOCALAPPDATA"), "Microsoft", "Edge", "Application", "msedge.exe"),
+	} {
+		if p == "" {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// runEdgeApp opens the UI in a dedicated Edge `--app` window (no address
+// bar, taskbar icon, its own profile dir). It returns when that window is
+// closed; the deferred server shutdown then ends the process. Window
+// controls (pin / mini / native fullscreen) are unavailable in this mode —
+// the page already degrades them to informational toasts.
+func runEdgeApp(srv *server.Server, dir string) error {
+	edge := findEdgeExe()
+	if edge == "" {
+		return fmt.Errorf("未检测到 WebView2 运行时，也没有找到 Microsoft Edge。请安装 WebView2 Runtime 后重试，或运行 catTV --serve 用浏览器访问")
+	}
+	profile := filepath.Join(dir, "edge-app")
+	if err := os.MkdirAll(profile, 0o755); err != nil {
+		profile = dir
+	}
+	cmd := exec.Command(edge,
+		"--app="+srv.URL(true),
+		"--user-data-dir="+profile,
+		"--window-size=1380,880",
+		"--no-first-run",
+		"--no-default-browser-check",
+	)
+	log.Printf("webview2 runtime unavailable: opening Edge app window (%s)", edge)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("无法启动 Edge： %v", err)
+	}
+	messageBox("catTV", "未检测到 WebView2 运行时，已改用 Edge 窗口运行。\n窗口置顶 / 迷你小窗在此模式不可用；安装 Microsoft Edge WebView2 Runtime 后可获得完整体验。")
+	_ = cmd.Wait()
+	return nil
+}
+
 func newWebView(dataPath string, debug bool) (wv webview2.WebView) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -646,17 +707,25 @@ func run(serve bool, addr, token string, debug bool) error {
 	_ = os.MkdirAll(dataPath, 0o755)
 
 	log.Printf("webview2: creating (data=%s)", dataPath)
-	wv := newWebView(dataPath, debug)
-	if wv == nil {
-		// Some WebView2 runtimes reject one of the optional browser switches.
-		// Retry once with the stock environment so the app still opens.
-		log.Printf("webview2: tuned init failed, retrying with default arguments")
-		_ = os.Unsetenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
-		time.Sleep(250 * time.Millisecond)
+	var wv webview2.WebView
+	// Pre-check the runtime so a missing install fails fast into the Edge
+	// fallback instead of surfacing as a blank window plus a 15s watchdog.
+	if ver, verr := webviewloader.GetInstalledVersion(); verr == nil && strings.TrimSpace(ver) == "" {
+		log.Printf("webview2: runtime not installed")
+	} else {
 		wv = newWebView(dataPath, debug)
+		if wv == nil {
+			// Some WebView2 runtimes reject one of the optional browser switches.
+			// Retry once with the stock environment so the app still opens.
+			log.Printf("webview2: tuned init failed, retrying with default arguments")
+			_ = os.Unsetenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+			time.Sleep(250 * time.Millisecond)
+			wv = newWebView(dataPath, debug)
+		}
 	}
 	if wv == nil {
-		return fmt.Errorf("WebView2 初始化失败。请安装 Microsoft Edge WebView2 Runtime 后重试")
+		// Zero-install fallback: open the UI in an Edge --app window.
+		return runEdgeApp(srv, dir)
 	}
 	log.Printf("webview2: ready")
 	ctrl := newWinCtrl(wv)

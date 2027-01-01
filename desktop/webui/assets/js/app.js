@@ -8,7 +8,7 @@ import {
 import { api, imageURL, posterURL, backdropURL, playableURL } from './api.js';
 import { Player } from './player.js';
 
-const APP_VERSION = '1.0.4';
+const APP_VERSION = '1.0.5';
 const ACCENTS = ['cinnabar', 'pine', 'indigo', 'ochre'];
 const LANGS = [
   { id: 'zh-cn', label: '简体中文' },
@@ -547,7 +547,7 @@ function posterCard(item, opts = {}) {
   return `<div class="poster-card" data-action="open-detail" data-source="${esc(item.source || 'mujian')}" data-id="${esc(item.vodId || '')}" role="button" tabindex="0">
     <div class="poster">
       <div class="poster-fallback"><span>${esc(title)}</span><small>${esc(item.sourceName || 'catTV')}</small></div>
-      ${poster ? `<img loading="lazy" decoding="async" src="${esc(poster)}" alt="${esc(title)}" onerror="this.remove()">` : ''}
+      ${poster ? `<img loading="lazy" decoding="async" src="${esc(poster)}" alt="${esc(title)}">` : ''}
       ${item.remarks ? `<span class="poster-badge">${esc(item.remarks)}</span>` : ''}
       ${opts.count > 1 ? `<span class="poster-count">${opts.count} 个片源</span>` : ''}
       <div class="poster-play"><span>${icon('play', 18)}</span></div>
@@ -598,7 +598,7 @@ function heroMarkup(items, sectionTitle = '') {
   const it = items[idx]; registerItem(it);
   const eyebrow = sectionTitle || '今日精选';
   const wide = !!(it.backdrop && backdropURL(it) !== posterURL(it));
-  return `<section class="hero ${wide ? '' : 'is-portrait'}" id="home-hero" aria-label="${esc(eyebrow)}">
+  return `<section class="hero ${wide ? '' : 'is-portrait'} ${posterURL(it) ? 'has-poster' : ''}" id="home-hero" aria-label="${esc(eyebrow)}">
     <div class="hero-bg" ${bgStyle(backdropURL(it))}></div>
     <div class="hero-shade"></div>
     <span class="hero-badge pill pill-glass">${icon('flame', 13)} 正在热播</span>
@@ -612,7 +612,7 @@ function heroMarkup(items, sectionTitle = '') {
         ${it.year ? `<span>${esc(it.year)}</span><span class="sep">/</span>` : ''}
         ${it.type ? `<span>${esc(it.type)}</span>` : ''}
         ${it.duration ? `<span class="sep">/</span><span>${esc(it.duration)}</span>` : ''}
-        ${Number(it.score) > 0 ? `<span class="pill">评分 ${esc(it.score)}</span>` : ''}
+        ${Number(it.score) >= 6 ? `<span class="pill">评分 ${esc(it.score)}</span>` : ''}
         ${it.remarks ? `<span class="pill">${esc(it.remarks)}</span>` : ''}
       </div>
       <div class="hero-actions">
@@ -637,6 +637,18 @@ function updateShelfArrows(wrap) {
   if (next) next.classList.toggle('is-hidden', max <= 4 || row.scrollLeft >= max - 4);
 }
 function refreshShelfArrows() { $$('.shelf-wrap').forEach(updateShelfArrows); }
+
+// Broken posters/logo images collapse gracefully without inline handlers
+// (the page ships a strict CSP, so on* attributes are unavailable).
+document.addEventListener('error', e => {
+  const el = e.target;
+  if (!el || el.tagName !== 'IMG') return;
+  const p = el.parentElement;
+  if (p && p.classList && p.classList.contains('live-logo') && p.dataset && p.dataset.fallback) {
+    p.textContent = p.dataset.fallback;
+  }
+  el.remove();
+}, true);
 
 (() => {
   // Scroll events do not bubble, so listen in the capture phase.
@@ -1132,7 +1144,7 @@ function rankRow(item, idx) {
   const score = Number(item.score) > 0 ? `<span class="rank-score">${esc(item.score)}<small>分</small></span>` : '';
   return `<button class="rank-row ${idx < 3 ? `is-top is-p${idx + 1}` : ''}" data-action="open-detail" data-source="${esc(item.source || '')}" data-id="${esc(item.vodId || '')}">
     <span class="rank-no">${idx + 1}</span>
-    <span class="rank-thumb"><span class="poster-fallback"><span>${esc(item.title || '')}</span></span>${poster ? `<img loading="lazy" decoding="async" src="${esc(poster)}" alt="" onerror="this.remove()">` : ''}</span>
+    <span class="rank-thumb"><span class="poster-fallback"><span>${esc(item.title || '')}</span></span>${poster ? `<img loading="lazy" decoding="async" src="${esc(poster)}" alt="">` : ''}</span>
     <span class="rank-info">
       <span class="rank-title">${esc(item.title || '未命名')}</span>
       <span class="rank-meta">${esc(meta || '—')}</span>
@@ -1269,7 +1281,7 @@ function renderDetail(preserveScroll = false) {
       <div class="detail-hero-bg" ${bgStyle(bg)}></div>
       <div class="detail-hero-inner">
         <div class="detail-poster">
-          ${poster ? `<img src="${esc(poster)}" alt="${esc(d.title)}" onerror="this.style.display='none'">` : ''}
+          ${poster ? `<img src="${esc(poster)}" alt="${esc(d.title)}">` : ''}
         </div>
         <div class="detail-info">
           <div class="detail-eyebrow">
@@ -1453,7 +1465,7 @@ function renderLibraryView() {
         const it = h.item; registerItem(it);
         const pct = h.duration > 0 ? clamp(h.position / h.duration, 0, 1) : 0;
         return `<div class="lib-card" data-action="resume" data-id="${esc(it.id)}" role="button" tabindex="0">
-          <div class="lib-thumb">${posterURL(it) ? `<img loading="lazy" src="${esc(posterURL(it))}" alt="" onerror="this.remove()">` : ''}</div>
+          <div class="lib-thumb">${posterURL(it) ? `<img loading="lazy" src="${esc(posterURL(it))}" alt="">` : ''}</div>
           <div class="lib-info">
             <div class="lib-name">${esc(it.title || '未命名')}</div>
             <div class="lib-sub">${esc([h.episodeName, it.sourceName].filter(Boolean).join(' · '))}</div>
@@ -1538,7 +1550,7 @@ function paintLive(preserveScroll = false) {
     const channelsHtml = visible.length ? visible.map((c, i) => {
       const initial = (c.name || '?').trim().slice(0, 1);
       return `<button class="live-card" data-action="live-play" data-idx="${i}" title="${esc(c.name)}">
-        <span class="live-logo" data-fallback="${esc(initial)}">${c.logo ? `<img loading="lazy" src="${esc(imageURL(c.logo))}" alt="" onerror="var p=this.parentElement; if(p){p.textContent=p.dataset.fallback;} this.remove();">` : esc(initial)}</span>
+        <span class="live-logo" data-fallback="${esc(initial)}">${c.logo ? `<img loading="lazy" src="${esc(imageURL(c.logo))}" alt="">` : esc(initial)}</span>
         <span style="min-width:0"><span class="live-name" style="display:block">${esc(c.name || '未命名频道')}</span><span class="live-group-name" style="display:block">${esc(c.group || '其他')}</span></span>
       </button>`;
     }).join('') : `<div class="empty-state" style="grid-column:1/-1"><div class="empty-icon">${icon('search', 22)}</div><h3>没有匹配的频道</h3><p>换一个分组，或者清空筛选关键词。</p></div>`;

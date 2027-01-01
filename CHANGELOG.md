@@ -2,6 +2,23 @@
 
 All notable changes to catTV are documented here. The format loosely follows Keep a Changelog and the project uses semantic versioning.
 
+## [1.0.5] - 2027-01-01
+
+### Fixed
+- **Android install failure "无效安装包"**: the packaging step rewrote the APK with Python and compressed `resources.arsc` in the process. Android 11+ refuses any `targetSdk >= 30` package whose `resources.arsc` is DEFLATED, which is exactly the failure users saw in the system installer. The rewrite now keeps every entry's original storage method, writes `classes.dex` with a fixed timestamp, and fails the build if `resources.arsc` ends up compressed before signing.
+- **Windows without WebView2 Runtime no longer stalls**: startup pre-checks the runtime (`GetAvailableCoreWebView2BrowserVersionString`) instead of surfacing a blank window plus the 15 s watchdog. If it is missing or `newWebView` fails, catTV falls back to an Edge `--app` window (`--app=<url> --user-data-dir=<data>/edge-app --window-size=1380,880`), which Windows 10/11 ship by default, so nothing needs to be downloaded. Closing that window exits the app. Only if Edge is absent too does the user get an actionable message; native pin / mini-window controls degrade to informational toasts in this mode.
+- Hero card no longer shows raw catalogue scores below 6 (sites ship `2.0`-style placeholder values that read like a bug).
+
+### Security
+- Update payloads must be `https` (`CATTV_ALLOW_INSECURE_UPDATE=1` is only honored for local testing), so the digest check can no longer be defeated by a plain-http swap.
+- The bundled page now ships a strict CSP (`script-src 'self'`, no inline scripts — the theme pre-paint moved to `assets/js/prepaint.js`; every inline `onerror=` handler was replaced by one delegated capture-phase error listener), plus `X-Frame-Options: DENY` on the index response.
+- Android hardening: `allowBackup=false`, `MIXED_CONTENT_NEVER_ALLOW`.
+
+### Changed
+- Old-WebView compatibility: replaced the two `.hero:has(...)` rules with a `has-poster` class rendered by JS and added a `color-mix()` fallback, so Chrome < 105 / < 111 WebViews render correctly.
+- CI now runs `go test ./...` on the Windows and Linux jobs, and the publish job takes the release tag from the `workflow_dispatch` version input instead of a hard-coded `v1.0.4` (artifact names use the workflow-level `VERSION` env).
+- New unit tests for the source package: adult/junk/spam filters and the search relevance ranking (`GroupItemsForQuery`).
+
 ## [1.0.4] - 2027-01-01
 
 ### Added

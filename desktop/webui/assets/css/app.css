@@ -210,7 +210,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .pill-accent { background: var(--accent-soft); color: var(--accent); }
 .pill-glass { background: rgba(24, 19, 14, .46); color: #F6EEE3; border: 1px solid rgba(255, 255, 255, .16); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none; }
-.dot.ok { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent); }
+.dot.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(64, 190, 120, .18); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent); }
 .dot.slow { background: var(--warn); }
 .dot.err { background: var(--err); }
 .dot.wait { background: var(--accent); animation: pulse 1.2s infinite; }
@@ -1067,8 +1067,8 @@ h1, h2, h3, h4, p { margin: 0; }
   transition: transform .5s var(--ease);
 }
 .hero:hover .hero-poster { transform: translateY(-50%) translateY(-4px); }
-.hero:has(.hero-poster) .hero-content { max-width: min(620px, calc(100% - 340px)); }
-@media (max-width: 1120px) { .hero-poster { display: none; } .hero:has(.hero-poster) .hero-content { max-width: min(660px, 72%); } }
+.hero.has-poster .hero-content { max-width: min(620px, calc(100% - 340px)); }
+@media (max-width: 1120px) { .hero-poster { display: none; } .hero.has-poster .hero-content { max-width: min(660px, 72%); } }
 .hero {
   border-radius: 26px;
   box-shadow: 0 34px 78px rgba(0, 0, 0, .55), 0 8px 20px rgba(0, 0, 0, .34), inset 0 0 0 1px rgba(255, 255, 255, .07);

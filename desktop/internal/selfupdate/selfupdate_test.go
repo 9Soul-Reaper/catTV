@@ -34,6 +34,7 @@ func sha256Hex(b []byte) string {
 }
 
 func TestDownloadVerifyReady(t *testing.T) {
+	t.Setenv("CATTV_ALLOW_INSECURE_UPDATE", "1")
 	payload := make([]byte, 512*1024)
 	for i := range payload {
 		payload[i] = byte(i * 7)
@@ -87,6 +88,7 @@ func TestDownloadVerifyReady(t *testing.T) {
 }
 
 func TestDigestMismatchRejected(t *testing.T) {
+	t.Setenv("CATTV_ALLOW_INSECURE_UPDATE", "1")
 	payload := []byte("this is not the release you are looking for")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write(payload)
@@ -113,6 +115,7 @@ func TestDigestMismatchRejected(t *testing.T) {
 }
 
 func TestHTTPFailure(t *testing.T) {
+	t.Setenv("CATTV_ALLOW_INSECURE_UPDATE", "1")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gone", http.StatusNotFound)
 	}))
@@ -129,6 +132,7 @@ func TestHTTPFailure(t *testing.T) {
 }
 
 func TestCancelStopsDownload(t *testing.T) {
+	t.Setenv("CATTV_ALLOW_INSECURE_UPDATE", "1")
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "1048576")
