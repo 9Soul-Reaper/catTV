@@ -1,0 +1,216 @@
+# 架构说明
+
+暗箱（Obscura）在两个平台上共用同一套思路：**一个只监听 127.0.0.1 的本地服务 + 一份原生 JS/CSS 界面**。
+
+- Windows：Go 进程内嵌 WebView2 窗口，界面由 `go:embed` 打进 EXE。
+- Android：Java 进程起一个基于 `ServerSocket` 的回环 HTTP 服务，界面资源打进 APK 的 `assets/web`，由系统 WebView 加载。
+
+两端对外暴露的 `/api/*` 路径、请求体与响应 JSON 字段保持一致，因此 `desktop/webui` 与 `android/app/src/main/assets/web` 是同一份代码（Android 构建脚本在打包前会同步一次）。
+
+```text
+┌──────────────────────────── Windows ────────────────────────────┐
+│  Obscura.exe (Go)                                               │
+│  ┌──────────────┐   HTTP 127.0.0.1:<随机端口>  ┌──────────────┐  │
+│  │ WebView2 窗口 │ ◄──────────────────────────► │ 本地服务     │  │
+│  │ (共享前端)    │   Cookie/Token 鉴权          │ + 源引擎     │  │
+│  └──────────────┘                              └──────┬───────┘  │
+└───────────────────────────────────────────────────────┼─────────┘
+                                                        │ 并发 HTTP
+                                                  片源 / 直播 / 字幕 / 弹幕
+┌──────────────────────────── Android ────────────────────────────┐
+│  MainActivity (Java)                                            │
+│  WebView ──► http://127.0.0.1:<随机端口> ──► LocalServer         │
+│                                              ├ ApiRouter         │
+│                                              ├ SourceEngine      │
+│                                              ├ DanmakuService    │
+│                                              ├ SubtitleService   │
+│                                              └ Proxy             │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+## 1. 进程与线程模型
+
+### Windows
+
+| 组件 | 说明 |
+| --- | --- |
+| `main.go` | 解析参数、决定数据目录、启动本地服务、创建无边框 WebView2 窗口 |
+| WebView2 窗口 | 通过 `go-webview2` + Win32 子类化实现自定义标题栏、拖动、最小化/最大化/全屏；窗口按钮通过 `/api/window/<action>` 调用原生操作 |
+| 本地服务 | `net/http`，监听 `127.0.0.1` 随机空闲端口；`/` 页面需要 `?token=` 换取 `HttpOnly; SameSite=Strict` 的 `mj_session` Cookie，API 同时接受 Cookie 与 `X-Mujian-Token` 头 |
+| 后台任务 | 首次启动时 `AutoSyncPresets()` 在独立 goroutine 同步源仓并健康检查；界面轮询 `/api/presets/status` 展示进度 |
+
+内存策略：
+
+- 应用自身 Go 进程常驻堆约 **6–10 MB**（`/api/health` 返回 `goHeapMB` / `goSysMB` 可自查），静态资源嵌入二进制，不落盘解压。
+- 界面由系统 WebView2 渲染，WebView2 的进程内存由 Edge 运行时管理，不计入 Go 进程；这是 Windows 端选择 WebView2 而非 Electron 的核心原因（Electron 需要随应用分发 ~150 MB 的 Chromium）。
+- 毛玻璃只作用于顶栏、侧栏、弹层与播放器控件，列表与海报不做 `backdrop-filter`，避免整屏合成层导致滚动掉帧。
+- 图片经本地 `/api/image` 代理与磁盘缓存（`cache/images`），列表使用 `loading="lazy"`，首页不预载详情大图。
+
+### Android
+
+| 组件 | 说明 |
+| --- | --- |
+| `MainActivity` | 创建 `WebView`，启动 `LocalServer`，处理全屏自定义视图、文件选择、返回键、前后台暂停 |
+| `LocalServer` | 每个连接一个线程（`Executors.newCachedThreadPool`），HTTP/1.1 keep-alive 关闭（`Connection: close`），响应体直接写 socket；流式响应不写 `Content-Length`，靠关闭连接结束 |
+| `Store` | `SharedPreferences` 存 `settings / library / sources / preset` 四段 JSON |
+| `PresetSync` | 首次启动后台同步源仓并做健康检查 |
+| 网络 | `HttpURLConnection`；`Net` 手动跟随重定向、处理 `gzip/deflate`（B 站弹幕 XML 是裸 deflate 或 gzip） |
+
+Android 端没有任何第三方依赖（无 OkHttp、无 Kotlin 协程、无 AndroidX），APK 约 403 KB（dex 约 150 KB，其余为共享前端与图标）；内置演示视频与海报素材已移除。
+
+## 2. 启动时序（关键：首屏不等远程）
+
+```text
+窗口/WebView 加载 → /?token=… → 服务端 Set-Cookie 并返回 index.html
+   → api.bootstrap()（设置、片单、片源状态、源仓状态）
+   → api.ping()               ← 页面心跳，供桌面端看门狗确认 WebView2 真的渲染了
+   → api.home({builtin:1})   ← 现在恒返回空列表（内置片库已移除），保留接口兼容
+   → api.home({builtin:0})   ← 各片源区块并发加载，2.2 秒窗口内先到先显示，骨架屏保持到首批到达
+   → 首屏渲染完成，移除启动遮罩
+   → 若源仓处于 idle 且从未同步：触发 /api/presets/sync
+```
+
+源码位置：`desktop/webui/assets/js/app.js` 的 `boot()` 与 `loadHomeBuiltin()/loadHomeFull()`。
+
+## 3. 并发搜索（流式）
+
+1. 前端调用 `/api/search/stream?q=…`，服务端以 `application/x-ndjson` 流式返回。
+2. 对每个已启用并且 `searchable != false` 的 CMS 源提交一个任务，用信号量限制同时进行的请求数（`settings.concurrency`，默认 40，范围 4–96）；单源超时 `searchTimeoutMs`（默认 7000 ms）。
+4. 每个源返回即写一行 `{"type":"result", …}`，前端 `onEvent` 立刻追加卡片并更新状态条。
+5. 全部结束或总超时后写 `{"type":"done"}`；前端对超时未返回的源标记为「超时未返回」。
+6. 前端对同一影片标题做分组（`groupKeyOf`），把多个源的结果合并成一张卡片，点开详情后可切换线路。
+
+实测（Windows，精选源同步后 8 个 CMS 源）：搜索「庆余年」8 个源均返回，合计 32 条（按片名聚合前），全程约 2–3 秒。
+
+## 4. HLS / 视频中转
+
+所有远程媒体都经过本地 `/api/proxy?url=…&ref=…&ua=…`：
+
+- 携带片源要求的 `Referer` / `User-Agent` 请求上游，透传 `Range`，支持拖动进度。
+- 识别 `m3u8`（按 URL 后缀、`Content-Type`，或读前几 KB 嗅探 `#EXTM3U`），把其中的分片、子清单、`EXT-X-KEY` 的 `URI=` 改写成继续走本地代理的相对地址。这样相对路径、加密分片、嵌套子清单都不需要前端处理。
+- 图片走 `/api/image`，按 URL 的 SHA-1 落盘缓存（`cache/images`），单张限制大小。
+
+## 5. 存储
+
+| 数据 | Windows | Android |
+| --- | --- | --- |
+| 设置 / 片单 / 观看记录 / 片源配置 / 源仓状态 | `%APPDATA%\Obscura\state.json`（原子写入：临时文件 + 重命名） | `SharedPreferences`（`mujian_state`） |
+| 图片缓存 | `%APPDATA%\Obscura\cache\images` | `cacheDir/mujian/images` |
+| 字幕缓存 | `%APPDATA%\Obscura\cache\subtitles` | `cacheDir/mujian/subtitles` |
+| 弹幕缓存 / 本地弹幕池 | `cache\danmaku`、`danmaku-local.json` | `cacheDir/mujian/danmaku`、`filesDir/mujian/danmaku-local.json` |
+
+观看记录保存 `position / duration / episodeName / line`，进度小于 1 秒按 0 处理（避免误触产生垃圾记录），列表上限 120 条，超出淘汰最旧。
+
+## 6. 本地 API 一览
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/api/bootstrap` | 启动数据：设置（脱敏）、片单、片源状态、源仓状态、版本 |
+| GET | `/api/health` | 运行状态与内存指标 |
+| GET | `/api/home?builtin=1|0&refresh=1` | 首页区块（跨片源聚合：今日精选 Hero + 分类板块 + 最新上架） |
+| GET | `/api/browse?source=&cat=&page=` | 分类浏览；`source=all`（或留空）走统一分类聚合，单源也识别统一分类 id |
+| GET | `/api/ranks` | 5 个影视排行榜（热播 / 新片 / 高分 / 剧集 / 动漫），基于聚合池实时计算 |
+| GET | `/api/search/stream?q=` | NDJSON 流式并发搜索 |
+| GET | `/api/detail?source=&id=` | 影片详情（含线路与集数） |
+| GET | `/api/live?refresh=1` | 直播分组与频道（同名频道规范化合并 ≤6 条线路；`refresh=1` 跳过 5 分钟缓存） |
+| GET/POST/DELETE | `/api/sources`、`/api/sources/import`、`/api/sources/test`、`/api/sources/toggle` | 片源管理 |
+| GET/PUT | `/api/settings` | 读写设置（返回时抹去 API Key） |
+| GET/POST/DELETE | `/api/library`、`/api/history`、`/api/history/clear`、`/api/favorites`、`/api/search-history/clear` | 片单与历史 |
+| POST | `/api/subtitles/search`、`/api/subtitles/download`、`/api/subtitles/convert` | 字幕 |
+| GET | `/api/subtitles/file/<id>.vtt` | 字幕文件 |
+| POST | `/api/danmaku/fetch`、`/api/danmaku/send`、`/api/danmaku/import`；GET/DELETE `/api/danmaku/local` | 弹幕（含本地 XML/JSON 弹幕文件导入） |
+| GET/POST | `/api/presets/status`、`/api/presets/sync` | 内置源仓 |
+| GET | `/api/proxy`、`/api/image` | 媒体与图片中转 |
+| GET | `/api/ping` | 页面心跳（桌面端看门狗据此判断 WebView2 是否真正渲染） |
+| POST | `/api/window/<action>` | 仅 Windows：最小化 / 最大化 / 关闭 / 拖动 / 全屏 / 状态（Android 返回 501） |
+
+错误统一为 `{"ok": false, "error": "中文说明"}`，前端 `request()` 抛出带 `status` 的 Error 并显示 toast。
+
+## 7. 安全边界
+
+- 本地服务只绑定 `127.0.0.1`；页面与 API 全部要求会话令牌（启动时随机生成，Android 每次启动重新生成；Windows 支持 `--token` 便于自动化）。
+- `bootstrap`、`settings` 等返回给界面的 JSON 中不含 OpenSubtitles API Key、弹弹play AppSecret；`PUT /api/settings` 传空字符串表示「保留原值」，需显式传 `clearSubtitleKey` / `clearDanmakuKey` 才清除。
+- `proxy` 只接受 `http/https` 且拒绝云元数据地址（`169.254.169.254`、`metadata.google.internal`），并对图片大小设上限。
+- 前端所有动态文本经 `esc()` 转义后插入 DOM；字幕文件名经过白名单正则后才能作为缓存文件名。
+
+
+## 6. 窗口与自愈（Windows 专属）
+
+- **无边框**：窗口创建后改为 `WS_POPUP | WS_THICKFRAME | …`，再通过 `SetWindowLongPtrW(GWLP_WNDPROC)` 子类化窗口过程：`WM_NCCALCSIZE`（`wParam != 0`）直接返回 0，让客户区覆盖整个窗口；`WM_ERASEBKGND` 返回 1 避免系统擦背景。结果：窗口矩形 == 客户区（1380×880 实测一致），不会再有系统标题栏或顶部白边。
+- **圆角与描边**：`DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE=2, DWMWA_BORDER_COLOR=DWMWA_COLOR_NONE)`，Win11 生效，Win10 忽略。
+- **单实例**：`CreateMutexW("Local\\catTVSingleInstance")`，重复启动弹出提示后退出，避免两个实例争抢同一个 WebView2 用户数据目录。
+- **看门狗**：页面启动时调用 `/api/ping`。若 15 秒内没有心跳（WebView2 运行时缺失/损坏），用 `MessageBoxW` 给出可操作提示并退出，而不是停在空白窗口。
+- **数据目录**：Windows 默认 `%APPDATA%\catTV`；若旧版 `%APPDATA%\Obscura` 已存在则继续沿用（收藏/历史不丢）；WebView2 缓存放在 `%LOCALAPPDATA%\catTV\WebView2`（设置 `CATTV_DATA_DIR` / `MUJIAN_DATA_DIR` 时改用数据目录下的 `webview2`）。
+- **源仓同步**：每次成功同步写入 `preset.version`；过期或首次启动时后台重新实测筛选，不阻塞首屏。
+
+
+## 7. 响应速度与界面主题（v1.2）
+
+| 环节 | 做法 |
+| --- | --- |
+| 首页 | 每源超时 4.2 s，聚合窗口 2.2 s；单源章节缓存 4 分钟；优先展示有海报的 12 部 |
+| 搜索 | 流式 NDJSON，单源超时默认 4.5 s（可调），信号量并发；命中即显示 |
+| 详情 | 结果缓存 2 分钟；打开详情时后台预热首个直链 HLS 主清单与子清单（写入代理清单缓存） |
+| 起播 | 自动优先直链线路；识别视频网站落地页（iqiyi/youku/… 或 .html）立即换线；hls.js 设置 `testBandwidth:false`、`startLevel:0`；清单嗅探 `#EXTM3U` 失败即时换线；`manifestLoadingTimeOut` 8 s |
+| HLS 代理 | 主清单缓存 8 秒、点播（含 `#EXT-X-ENDLIST`）缓存 25 秒；**直播清单（滑动窗口）永不缓存**；分片流式透传并逐块 flush（v1.0.0 修正直播播十几秒后卡死） |
+| 主题 | 默认影院暗色（近黑 + 琥珀暖光 + 细描边毛玻璃），`:root[data-theme="light"]` 提供瓷白浅色；旧 `system` 设置一次性迁移为 dark |
+
+
+## 8. v1.0.0：源健康、聚合与播放器修复
+
+### 8.1 源熔断与自动接管（`internal/source/manager.go`、`aggregate.go`）
+
+- `entry` 维护 `failures / downUntil`：预设点播源连续失败 2 次即进入 `down` 状态并冷却 4 分钟，期间首页与搜索直接跳过（不占并发槽），冷却到期自动试探一次。
+- `maybeHeal` 单飞限频（同一 key 3 分钟一次）：后台先找预设备用源（同步时实测通过但 `enabled=false` 的源），没有则从白名单里找未安装的候选，用同样的「搜索 + 详情直链」探针验证；成功后把故障源置为停用、启用/新增备用源，并写一行「自动切换片源：A 失效，已由 B 接管」到源仓日志。
+- `SyncPresets` 在 0 个源通过时不覆盖现有配置；合并窗口期间新增的用户源时不再把旧 preset 源合并回来（防止超过上限的幽灵源）。
+
+### 8.2 聚合首页与统一分类（`aggregate.go`）
+
+- `Home()` 汇总各源原始区块条目（按标题去重、保留评分/海报/简介更全的一条），生成 `home-hero`（今日精选）→ `home-latest`（最新上架 18 部）→ `热门电影 / 热播剧集 / 人气动漫 / 综艺纪录`（每块 ≥3 条才出现），每块带 `cat` 供「查看全部」跳转发现页。
+- `browseAll(cat,page)` 并发（≤6 路，总预算 6 秒）对每个健康 CMS 源：先用 `ac=list` 分类表（10 分钟缓存）把统一分类映射到该源的 `tid`，映射不到则抓最新页按类型文本本地过滤；结果跨源去重、按质量与评分排序、最多 60 条，并回填聚合池喂养榜单。
+- `Ranks()` 在聚合池冷启动时触发一次 `Home()`；五个榜单由 `(多源收录数, 评分, 年份, 质量)` 加权或排序得到，最多 20 条。榜单与首页共用同一份聚合池（上限 1200 条）。
+- 聚合池：`source|vodId` 为键，`rememberAgg` 在首页与发现浏览后增量合并。
+
+### 8.3 代理清单缓存策略（`internal/proxy/proxy.go`）
+
+`playlistKind` 把清单分为 `master`（8 s）/`vod`（含 `#EXT-X-ENDLIST`，25 s）/`live`（不缓存）。响应头带 `X-Playlist-Kind`，播放器据此开启直播模式（无选集/进度、`liveSyncDurationCount=2`、追帧、看门狗）。上游 4xx/5xx 时清除该 URL 的清单缓存。媒体流每写一块即 `Flush`，直播分片不再等待写缓冲。
+
+### 8.4 播放器稳定性与快捷键（`webui/assets/js/player.js`）
+
+- **键盘**：同时判断 `e.key` 与 `e.code`，忽略 `isComposing`/`keyCode===229`（中文输入法不再吞掉单键）；`INPUT/TEXTAREA/SELECT/contentEditable` 聚焦时不拦截（`Esc` 先失焦）；点击播放器按钮后 `blur()`，空格不会“双触发”。
+- **全屏**：`ToggleFullscreen` 进入时 `WS_POPUP` 铺满显示器并 `HWND_TOPMOST + SetForegroundWindow + SetFocus`（按键不会“失灵”）；退出时先取消置顶再还原样式与窗口矩形；`fullscreenchange` 同步按钮图标；关闭播放器前用 `/api/window/state` 确认是否仍处于原生全屏，避免误切换。
+- **直播模式**：`sniffHls` 返回 `{ok, live}`（读取 `X-Playlist-Kind`）；直播流使用独立 hls.js 配置；6 秒看门狗：播放头停滞先跳到 `liveSyncPosition` 或 `startLoad()`，连续停滞则重载该线路并轮换到下一 URL；`handleError` 对直播最多自动重试 2 轮再展示错误卡片并给出「切换线路 / 换个片源」。
+- **本地弹幕导入**：`POST /api/danmaku/import`（`{key, fileName, contentBase64}`）解析 B 站 XML / 弹弹play JSON / 通用 `{items:[...]}` 数组，写入本地弹幕池并立即合并到当前画面；单文件 ≤16 MB、单次 ≤8000 条。
+
+### 8.5 内存与资源占用
+
+- `debug.SetMemoryLimit(64 MiB)`、`debug.SetGCPercent(45)`，Go 侧常驻堆约 2–3 MB。
+- 海报网格 `content-visibility: auto` + `contain-intrinsic-size`，离屏卡片不参与布局/绘制；图片代理仍按 LRU 清理磁盘缓存（420 张以上裁剪到 300 张）。
+- 书架横向滚动条隐藏（`scrollbar-width: none`），滚动仍平滑且不出现 WebView2 原生灰条。
+
+
+## 9. v1.0.0：catTV 交付（锁定 / 小窗 / 画中画 / 检查更新 / Linux）
+
+### 9.1 播放器锁定
+- `player.js` 新增 `locked` 状态、`setLocked(v)`、控制栏 `data-p="lock"` 按钮与 `.p-lock-pill` 浮层解锁按钮；快捷键 `L` 切换，锁定期间阻塞除 `L` 外的所有按键与点击，`Esc` 只提示不退出。
+- CSS（Theme v6）：`.player.is-locked` 隐藏顶栏、控制栏、中心按钮、广告提示与面板，仅显示锁形解锁浮层。
+
+### 9.2 迷你窗口与画中画
+- Windows：`WindowController` 新增 `ToggleMini() bool` 与 `Mini() bool`。`winCtrl.ToggleMini` 记录原窗口矩形，切换到 460×272、工作区右下角、`HWND_TOPMOST` 置顶；再次调用还原并取消置顶。接口 `POST /api/window/mini` 返回 `{ok, mini}`，`/api/window/state` 同时返回 `mini`。
+- 前端 `toggleMini()` 三级降级：Android `CatTVNative.enterPip()` → 桌面壳 `/api/window/mini`（成功则 `html.is-mini` 紧凑布局，只留进度、播放、退出小窗）→ 浏览器/无原生窗口 `toggleFloatingMini()`（`.player.is-floating` 380×214 悬浮小窗，再点还原）。
+- Android：`MainActivity.NativeBridge`（`addJavascriptInterface(..., "CatTVNative")`）提供 `isPipSupported / setPlaying / enterPip / exitPip`；`pictureInPictureParams` 16:9；`onUserLeaveHint` 在播放中自动进入 PiP；`onPictureInPictureModeChanged` 调用 `window.__catPip(bool)`，页面加 `html.is-pip` 只保留视频与弹幕；PiP 期间 `onPause` 不暂停视频。Manifest 开启 `supportsPictureInPicture`。
+
+### 9.3 检查更新
+- Go `internal/update`：`Check(ctx, client, current, feed)` 请求 GitHub latest release（`DefaultFeed = https://api.github.com/repos/9Soul-Reaper/catTV/releases/latest`，可用 `CATTV_UPDATE_FEED` 覆盖），解析 `tag_name/name/body/html_url/published_at/assets[]`（兼容简化 `version/notes/url/files[]` 形状），按平台分类 Windows/Android/Linux 资产并比较语义化版本。
+- `GET /api/update/check[?force=1]` 返回 `{ok,current,version,name,notes,url,publishedAt,assets,hasUpdate,error}`，成功结果内存缓存 10 分钟。
+- Android `UpdateChecker.check(current, force)` 实现同一份 JSON 形状；`ApiRouter` 路由 `update/check`。
+- 前端 `maybeCheckUpdate(auto)`：启动 1.8s 后静默检查、设置页「检查更新」手动检查；`showUpdateModal` 渲染版本号对比、Markdown 更新说明、按当前平台排序的资产按钮、前往发布页/跳过此版本/立即下载。跳过版本存 `localStorage mj-update-skip`。
+- 外链打开：`POST /api/open {url}` 仅接受 http/https，Windows 使用 ShellExecuteW、其他平台 xdg-open/open；Android 通过 WebViewClient 拦截非回环地址跳系统浏览器。
+
+### 9.4 Linux 端
+- `desktop/main_windows.go`（原 `main.go`，`//go:build windows`）与 `desktop/main_linux.go`（`//go:build linux`）共享 `internal/*` 与内嵌 `webui`。
+- Linux 无原生窗口：启动回环服务→打印界面地址→`xdg-open` 打开默认浏览器；`--serve` 仅打印 `CATTV_URL/CATTV_TOKEN`（兼容 `MUJIAN_*`）；`--no-open` 禁止自动打开。`runtime.GOOS` 作为 bootstrap/health 的 `platform`，前端加 `platform-linux` 并隐藏窗口按钮。
+- 打包：`scripts/build-linux.sh` 生成 `catTV-<ver>-linux-x64.tar.gz`（含二进制、desktop 文件、256px 图标、`install.sh`、README）与 `catTV-<ver>-linux-amd64.deb`（`scripts/make_deb.py` 纯 Python 写 ar 容器：debian-binary + control.tar.gz + data.tar.gz）。`rsrc.syso` 改名为 `rsrc_windows_amd64.syso`，避免 Linux 构建链接 Windows 资源。
+
+### 9.5 CI 与发布
+- `.github/workflows/build.yml`：`windows`（rsrc 由 `branding/icon.ico.b64` 解码生成、构建、`--serve` 健康检查）、`linux`（`icon-256.png.b64` 解码、GOOS=linux vet、打包、二进制健康检查）、`android`（`android-icons.tar.gz.b64` 解码启动图标、无 Gradle 构建、apksigner 验签）三个构建 job；`release` job 汇总产物、生成 `SHA256SUMS.txt` 并用 `softprops/action-gh-release` 创建/更新 `v1.0.0` 发布，正文取自 `docs/RELEASE_NOTES.md`。

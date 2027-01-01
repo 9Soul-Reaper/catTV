@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" width="1200" height="380">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1D1712"/>
+      <stop offset="0.55" stop-color="#0E0B09"/>
+      <stop offset="1" stop-color="#070606"/>
+    </linearGradient>
+    <radialGradient id="warm" cx="0.22" cy="0.35" r="0.6">
+      <stop offset="0" stop-color="#F3A651" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#F3A651" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cool" cx="0.9" cy="1.1" r="0.65">
+      <stop offset="0" stop-color="#3A5E6B" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#3A5E6B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fur" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFD69A"/>
+      <stop offset="0.55" stop-color="#F3A651"/>
+      <stop offset="1" stop-color="#D67A2E"/>
+    </linearGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFF6E8"/>
+      <stop offset="1" stop-color="#F3B065"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="380" rx="34" fill="url(#bg)"/>
+  <rect width="1200" height="380" rx="34" fill="url(#warm)"/>
+  <rect width="1200" height="380" rx="34" fill="url(#cool)"/>
+  <g opacity="0.35" stroke="#FFF3DE" stroke-width="1">
+    <path d="M40 84H1160M40 300H1160" stroke-opacity="0.08"/>
+    <path d="M420 0V380M980 0V380" stroke-opacity="0.05"/>
+  </g>
+
+  <!-- cat mascot -->
+  <g transform="translate(72 74) scale(0.92)">
+    <rect x="0" y="0" width="252" height="252" rx="58" fill="#120E0B" stroke="#FFF3DE" stroke-opacity="0.12" stroke-width="2"/>
+    <g fill="none" stroke="#F3A651" stroke-width="7" stroke-linecap="round" opacity="0.9">
+      <path d="M42 138 L14 128"/><path d="M40 154 L10 154"/><path d="M42 170 L14 182"/>
+      <path d="M210 138 L238 128"/><path d="M212 154 L242 154"/><path d="M210 170 L238 182"/>
+    </g>
+    <g fill="url(#fur)" stroke="url(#fur)" stroke-width="10" stroke-linejoin="round">
+      <path d="M70 108 64 52 110 86Z"/><path d="M182 108 188 52 142 86Z"/>
+    </g>
+    <g fill="#B85E22">
+      <path d="M77 98 74 68 96 87Z"/><path d="M175 98 178 68 156 87Z"/>
+    </g>
+    <rect x="48" y="84" width="156" height="130" rx="54" fill="url(#fur)"/>
+    <rect x="79" y="110" width="94" height="76" rx="22" fill="#17100B"/>
+    <rect x="79" y="110" width="94" height="76" rx="22" fill="none" stroke="#FFE4BC" stroke-width="3" opacity="0.28"/>
+    <path d="M114 129 149 148 114 167Z" fill="#FFC37A" stroke="#FFC37A" stroke-width="9" stroke-linejoin="round"/>
+    <path d="M86 108 C96 96 109 90 122 88" fill="none" stroke="#FFF3DE" stroke-width="6" stroke-linecap="round" opacity="0.55"/>
+  </g>
+
+  <!-- wordmark -->
+  <g font-family="Georgia, 'Noto Serif SC', 'Songti SC', serif">
+    <text x="392" y="196" font-size="118" font-weight="700" fill="url(#title)" letter-spacing="2">catTV</text>
+    <text x="396" y="112" font-size="17" fill="#F3A651" letter-spacing="7" font-weight="600">MEOW CINEMA · 喵一下，开播</text>
+  </g>
+  <g font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', sans-serif" font-size="22" fill="#D8CFC1">
+    <text x="398" y="244">一只住在你电脑里的看片猫 · 轻量 / 快 / 干净 / 本地优先</text>
+  </g>
+  <g font-family="'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="16" font-weight="600">
+    <g transform="translate(398 274)">
+      <rect x="0" y="0" width="138" height="38" rx="19" fill="#F3A651" fill-opacity="0.16" stroke="#F3A651" stroke-opacity="0.55"/>
+      <text x="69" y="25" text-anchor="middle" fill="#FFC98B">Windows · 单 EXE</text>
+      <rect x="150" y="0" width="110" height="38" rx="19" fill="#FFF3DE" fill-opacity="0.07" stroke="#FFF3DE" stroke-opacity="0.18"/>
+      <text x="205" y="25" text-anchor="middle" fill="#E9DFD0">Android APK</text>
+      <rect x="272" y="0" width="124" height="38" rx="19" fill="#FFF3DE" fill-opacity="0.07" stroke="#FFF3DE" stroke-opacity="0.18"/>
+      <text x="334" y="25" text-anchor="middle" fill="#E9DFD0">Linux tar · deb</text>
+      <rect x="408" y="0" width="122" height="38" rx="19" fill="#FFF3DE" fill-opacity="0.07" stroke="#FFF3DE" stroke-opacity="0.18"/>
+      <text x="469" y="25" text-anchor="middle" fill="#E9DFD0">v1.0.0 · 2027</text>
+    </g>
+  </g>
+</svg>

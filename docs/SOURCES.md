@@ -1,0 +1,175 @@
+# 片源协议与精选源仓
+
+暗箱的源引擎只做一件事：把各种公开的视频接口**统一成同一种 `MediaItem`**，然后并发地问它们「有没有这部片」。
+
+## 1. 支持的源类型
+
+| 类型 | 说明 | 导入方式 |
+| --- | --- | --- |
+| `cms` | Apple CMS 风格接口，返回 JSON 或 XML | 添加片源时填接口地址（如 `https://example.com/api.php/provide/vod/`）；或导入 TVBox 配置的 `sites[].type` 为 `0`/`1` 的站点 |
+| `m3u` | M3U / M3U8 / TXT 直播列表 | 填播放列表地址；或由源仓、TVBox 配置的 `lives[]` 导入 |
+| `builtin` | 历史遗留的内置片库类型，现已移除（不再出现在源列表） | — |
+
+### 1.1 CMS 接口约定
+
+请求参数（与主流 CMS 采集接口一致）：
+
+| 动作 | 参数 | 用途 |
+| --- | --- | --- |
+| 分类 | `ac=list`（部分站点 `ac=videolist` 也能带分类） | 取 `class` / 分类列表与最新更新 |
+| 列表 | `ac=videolist&pg=<页>`，可选 `t=<分类 id>` | 首页区块、分类浏览 |
+| 搜索 | `ac=videolist&wd=<关键词>&pg=1` | 片源搜索 |
+| 详情 | `ac=detail&ids=<vod_id>`，失败回退 `ac=videolist&ids=<vod_id>` | 线路与剧集 |
+
+> 片源的 `api` 地址不允许随意改动：引擎会先探测哪种格式（JSON / XML）可用，结果记录在该源上，避免每次请求都试错。
+
+### 1.2 JSON 字段映射
+
+`desktop/internal/source/cms.go` 的 `decodeItem`（Android 端 `SourceEngine.java` 同名字段）：
+
+| 目标字段 | 优先读取的 JSON 键（按顺序取第一个非空） |
+| --- | --- |
+| `vodId` | `vod_id`, `id`, `video_id` |
+| `title` | `vod_name`, `name`, `title` |
+| `originalTitle` | `vod_en`, `vod_sub`, `en_name` |
+| `year` | `vod_year`, `year` |
+| `type` | `type_name`, `vod_class`, `type` |
+| `area` / `lang` | `vod_area`/`area`、`vod_lang`/`lang` |
+| `remarks` | `vod_remarks`, `note`, `remarks`, `vod_state` |
+| `poster` | `vod_pic`, `pic`, `cover`, `poster`（相对地址按接口地址补全） |
+| `backdrop` | `vod_pic_slide`, `vod_pic_thumb`, `vod_pic_big`, `pic_big`（缺省回退 `poster`） |
+| `description` | `vod_content`, `vod_blurb`, `des`, `description`（去 HTML 标签与实体） |
+| `score` | `vod_score`, `vod_douban_score`, `score` |
+| `actors` / `director` | `vod_actor`/`actor`、`vod_director`/`director` |
+| `duration` | `vod_duration`, `duration`, `vod_total` |
+| `updatedAt` | `vod_time`, `last`, `vod_pubdate`, `addtime` |
+
+线路解析：`vod_play_from` 与 `vod_play_url` 都按 `$$$` 切成多组；每一组里按 `#` 切分集数，单集形态为 `名称$地址` 或纯地址。重复的线路名自动加 `(2)`、`(3)` 后缀便于切换。部分接口把剧集放在 `vod_url` / `url`，亦作兜底。
+
+### 1.3 XML 格式
+
+当接口返回 `<rss>` / `<list>` 根节点时，按 XML 路径读取 `video` 或 `video/item`：
+
+- `id` / `vod_id`、`name` / `vod_name`、`pic` / `vod_pic`、`type` / `type_name`、`year`、`area`、`lang`、`des` / `vod_content`、`actor`、`director`、`note` / `vod_remarks`、`last` / `vod_time`、`score` / `vod_score`。
+- `dl/dd` 节点里「`线路名$地址`」或 `#` 分隔的剧集串与 JSON 的同构。
+- 列表接口若只返回 `id`（没有标题与图片），引擎会自动对前 12 条调用 `ac=detail` 补全，避免首页出现空白卡片。
+
+## 2. TVBox 配置导入
+
+「片源 → 批量导入」或订阅地址导入支持三种形态，按以下顺序判定：
+
+1. **单源描述**：`{"name","api","kind","format","headers"}` 或 `{"api": …}`。
+2. **TVBox 配置**：
+   - `sites[]`：`type` 为 `0` → XML，`1` 或缺失 → JSON；`type` 为 `3/4`（JavaScript / DEX 爬虫）或其它需要运行时的类型会被跳过并计入 `skipped`，详情里写明跳过原因；`api` 不是 http/https 的同样跳过。
+   - `searchable: "0"`（或 `false`）的站点导入后标记为不可搜索（只进入首页与分类，不参与搜索并发）。
+   - 按规范化后的 API 地址去重。
+   - `lives[]` 的 `url` 会作为直播源一并导入。
+3. **JSON 数组**：每个元素按单源描述处理。
+
+TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库型配置请直接贴单仓 JSON 地址。
+
+导入结果返回：
+
+```json
+{
+  "ok": true,
+  "report": { "source": "tvbox", "imported": 88, "updated": 0, "skipped": 1723, "details": ["跳过 XXX：type 3 爬虫需 JS/DEX 运行时", "…"] },
+  "sources": [ /* 最新片源健康状态 */ ]
+}
+```
+
+## 3. 精选源仓（白名单 + 实测筛选 + 自动同步）
+
+`desktop/internal/source/presets.go` 与 `Android PresetSync.java` 维护同一份清单。目标不是「多」，而是**少、快、干净**：只从人工白名单里挑实测能搜、能给直链、响应快的少量源，不再抓任意 TVBox 聚合站。
+
+**点播候选（8 个，均于 2027-01 实测通过「庆余年」搜索与详情直链校验）**
+
+| 名称 | 地址 |
+| --- | --- |
+| 非凡影视 | `https://api.ffzyapi.com/api.php/provide/vod/` |
+| 红牛资源 | `https://www.hongniuzy2.com/api.php/provide/vod/` |
+| 虎牙资源 | `https://www.huyaapi.com/api.php/provide/vod/from/hym3u8` |
+| 360影视 | `https://360zy.com/api.php/provide/vod/` |
+| 金鹰资源 | `https://jyzyapi.com/api.php/provide/vod/` |
+| 百度资源 | `https://api.apibdzy.com/api.php/provide/vod/` |
+| 光速资源 | `https://api.guangsuapi.com/api.php/provide/vod/` |
+| 魔都资源 | `https://mdzyapi.com/api.php/provide/vod/` |
+
+> 早期版本里的 13 个候选中 9 个已失效（Cloudflare 拦截 / 超时 / 不支持搜索），v1.0.0 已全部替换为实测可用集合。早期版本还会拉公开 TVBox 聚合目录并把前 N 个站点全部导入（会混入擦边内容站），已弃用并会清理残留。
+
+**直播列表（实测可用则导入，最多 4 份）**
+
+| 名称 | 地址 |
+| --- | --- |
+| iptv-org 中国 | `https://iptv-org.github.io/iptv/countries/cn.m3u` |
+| 自动测速 IPv4 | `https://live.zbds.top/tv/iptv4.m3u` |
+| 光年 GNTV | `https://raw.githubusercontent.com/YueChan/Live/refs/heads/main/GNTV.m3u` |
+| Kimentanm IPTV | `https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u` |
+
+筛选流程（Windows / Android 一致，`PresetVersion = 5`，`maxPresetVOD = 6`，`maxBackupVOD = 3`）：
+
+```text
+候选 = 白名单 8 个 CMS（按 API 去重）
+  → 并发 8 路实测每个候选（6 秒超时）：
+       GET api?ac=videolist&wd=庆余年&pg=1
+       ① 解析出的影片条目（已过内容过滤）必须 ≥ 3
+       ② 取第一条命中 → 调详情接口 → 播放地址里必须至少有一条
+          .m3u8 / .mp4 / .flv / .mkv 直链（纯网页落地页判不合格）
+  → 通过的按延迟升序排序（同一主机只留一个）：
+       前 6 个 → 启用（enabled=true）
+       其余（最多 3 个）→ 备源（enabled=false，带「备用」标签）
+  → 直播列表并行拉取（20 秒超时），解析出 ≥20 个频道才算成功，最多 4 份
+  → 若本轮 0 个点播源通过：保留现有配置，只记录 error 状态
+  → 写入前清理：全部旧 preset 源 + 旧版 TVBox 聚合残留（key 以 preset-cat- 开头、名称含「刺桐」等）
+  → 写 preset 状态（state / syncedAt / totalPresetVod / backupVod / totalPresetLive / details）
+```
+
+实测结果（2027-01，Windows，干净数据目录 + 已同步目录）：
+
+- 8 个候选中 6–7 个健康 → 启用 6 个点播源 + 1 个备用源；直播 2–3 份（iptv-org 中国 167、自动测速 IPv4 296、Kimentanm 122；GitHub 列表在部分网络下超时属正常，会在下次同步重试）。
+- 首页聚合冷启动约 1.0 秒（2.2 秒窗口内先到先显示），命中缓存后约 10ms。
+- 发现页「全部片源 · 电影」跨源聚合 22 部（冷 6 秒，热后 1–2 秒）；动漫 20 部约 0.7 秒。
+- 自动熔断测试：某源连续 2 次请求失败后状态变为 `down` 并进入 4 分钟冷却；后台探针验证备用源可用后将其启用、故障源置为停用。
+
+### 3.1 内容过滤（`content_filter.go` / `ContentFilter.java`）
+
+- **丢弃**：标题/类型/备注/演员/导演命中成人词库，或类型属于伦理/福利/写真/自拍等；标题含 `漫剧 / 动态漫画 / 免费看片 / 看片神器 / 下载APP` 等营销词；类型/备注为「漫剧 / 动态漫画 / 短剧推广」；标题是站点公告/测试条目。
+- **清洗**：去掉 `请勿相信…广告`、`最新地址…`、`永久域名…`、加群/公众号、网址与域名尾巴、`[地址]` 标记；压缩多余空格；去掉尾部 `AI / HD / 枪版` 等生产标记；去掉全小写 8 位以上或无空格的拼音假英文名（`originalTitle`）。
+- **线路与集数**：线路名命中 `请收藏 / 最新地址 / 广告 / 加群 / 公众号 / 看片 / APP / 网址` 或长度 >24 字 → 整条线路丢弃；集数名走同一套清洗，空名补「第 N 集」。
+- **分类**：CMS 返回的分类表中成人/福利/写真/美女/主播/资讯/攻略/演员等条目直接剔除，不进入统一分类映射。
+- **描述**：截断 `请勿相信 / 本站 / 最新地址 …` 之后的推广段，超过 420 字截断。
+- **首页**：优先展示带海报的条目（≥6 条带图时过滤无图项），每源最多 12 部。
+
+## 4. 直播列表解析
+
+- **M3U / M3U8**：识别 `#EXTINF:...,属性 name="…" group-title="…" tvg-logo="…"`，下一行非 `#` 行为地址（可为相对地址，按列表 URL 补全）；`group-title` 为空归入「其他」。
+- **TXT**：`分组名,#genre#` 行切换当前分组，其后 `频道名,地址` 逐行读取（按最后一个逗号切分，地址需以 http/https/rtmp/rtsp 开头）。
+- **同名频道合并**：频道名先经 `canonicalChannelName` 规范化——去掉括号内容（`(720p)`、`（高清）`）、清晰度后缀（HD/FHD/超清/4K/1080P…）、连接符与空格，`CCTV-1综合` 归一为 `cctv1`。规范化后相同的频道合并成一条，`urls` 最多保留 6 条线路（首条为 `url`）。
+- 合并去重键为「规范化频道名」，URL 级去重键为「小写频道名|URL」；分组取首次出现的分组。分组排序为：央视 → 卫视 → 4K/8K → 地方 → 电影 → 纪录 → 综合 → 新闻 → 体育 → 少儿/动漫 → 音乐，其余分组按名称排序。
+- 含「测试」「备用」「福利」「关注公众号」「更新时间」等明显非频道名称的分组与条目会被过滤；`zonghe`/`general`/`undefined` 分别归一为「综合」「综合」「其他」。
+- 直播聚合结果缓存 5 分钟；`GET /api/live?refresh=1` 强制重取。`/api/live` 的等待窗口 6 秒，慢列表不阻塞其它列表展示。
+- **线路健康记忆（前端）**：播放器把每条 IPTV URL 的成功/失败写入 `localStorage('mj-live-health')`（最多 80 条）；下次点开频道时，近 24 小时内失败且未恢复的线路排到最后、成功过的排最前。
+
+## 5. 健康状态与失败语义
+
+| 状态 | 触发 | 界面表现 |
+| --- | --- | --- |
+| `ready` | 探测成功且耗时 ≤ 2800 ms | 绿点 + 毫秒数 |
+| `slow` | 探测成功但耗时 > 2800 ms | 黄点 + 「较慢」 |
+| `error` | 网络错误、HTTP 非 2xx、响应不是可解析的 CMS 内容 | 红点 + 失败原因，搜索时也会显示 |
+| `down` | 预设点播源连续失败 2 次（熔断） | 「已熔断 · 自动切换」，首页与搜索跳过直到冷却结束 |
+| `idle` | 尚未探测 | 灰点 |
+
+所有远程请求都带独立的 context 超时（分类/首页 6–7 秒、详情与搜索 7–8 秒、直播列表 20 秒），单源失败不影响其它源；错误信息会裁剪到 140 字符后传给界面，避免把整段 HTML 错误页塞进状态条。`SourceStatus` 额外输出 `failures` 与 `lastOkAt`。
+
+### 5.1 自动接管（`healDownSource`）
+
+1. 某个 preset 点播源进入 `down` → `maybeHeal` 单飞触发（同 key 3 分钟内不重复）。
+2. 候选顺序：先是配置里 `preset && cms && !enabled` 的备用源，其次是白名单中尚未安装的源。
+3. 对每个候选执行同样的探针（搜索 ≥3 条 + 详情直链）；第一个通过的即接管：故障源 `enabled=false`，备用源启用（已存在则启用，否则新增 preset 条目），写入「自动切换片源：A 失效，已由 B 接管」到 `preset.details` 并 `Reload`。
+4. 全部候选都不通过 → 故障源冷却时间再延长 10 分钟，等待下次重试。
+5. 同步流程运行期间不执行接管，避免互相覆盖。
+
+## 6. 并发上限
+
+`settings.concurrency` 控制同时进行的搜索请求数（默认 40，允许 4–96；Android 端相同）。单源超时由 `searchTimeoutMs` 决定（默认 7000 ms）。流式搜索只要某个源返回就立刻写出，不会等最慢的源；界面的状态条把尚未返回的源实时标为「搜索中 / 超时未返回」。

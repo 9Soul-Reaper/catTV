@@ -1,0 +1,359 @@
+package com.mujian.app;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Curated built-in source pack (mirrors the desktop policy):
+ *   1. probe every whitelisted Apple-CMS candidate with a real search + direct
+ *      m3u8/mp4 detail check;
+ *   2. enable the fastest healthy few (at most MAX_VOD, one per host) and keep
+ *      the next few healthy ones disabled as an automatic standby pool;
+ *   3. verify and keep the public IPTV playlists;
+ *   4. replace previous preset entries + prune legacy aggregate leftovers,
+ *      leaving user-added sources untouched. If nothing passes, the previous
+ *      list is kept instead of being wiped.
+ */
+public final class PresetSync {
+    private PresetSync() {}
+
+    public static final int VERSION = 5;
+    private static final int MAX_VOD = 6;
+    private static final int MAX_BACKUP = 3;
+    private static final String PROBE_QUERY = "庆余年";
+
+    private static volatile boolean running = false;
+
+    // Verified live at build time (search hits + direct streams). Re-probed on
+    // every sync; dead ones drop out automatically.
+    private static final String[][] VOD_CONFIGS = {
+            {"非凡影视", "https://api.ffzyapi.com/api.php/provide/vod/"},
+            {"红牛资源", "https://www.hongniuzy2.com/api.php/provide/vod/"},
+            {"虎牙资源", "https://www.huyaapi.com/api.php/provide/vod/from/hym3u8"},
+            {"360影视", "https://360zy.com/api.php/provide/vod/"},
+            {"金鹰资源", "https://jyzyapi.com/api.php/provide/vod/"},
+            {"百度资源", "https://api.apibdzy.com/api.php/provide/vod/"},
+            {"光速资源", "https://api.guangsuapi.com/api.php/provide/vod/"},
+            {"魔都资源", "https://mdzyapi.com/api.php/provide/vod/"}
+    };
+
+    private static final String[][] LIVE_LISTS = {
+            {"iptv-org 中国", "https://iptv-org.github.io/iptv/countries/cn.m3u"},
+            {"自动测速 IPv4", "https://live.zbds.top/tv/iptv4.m3u"},
+            {"光年 GNTV", "https://raw.githubusercontent.com/YueChan/Live/refs/heads/main/GNTV.m3u"},
+            {"Kimentanm IPTV", "https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u"}
+    };
+
+    private static final String[] JUNK_NAMES = {"伦理", "成人", "情色", "18禁", "福利", "国产自拍", "午夜"};
+    private static final String[] LEGACY_AGG_PREFIX = {"建安", "豪华", "虎牙", "百度", "U酷", "量子", "暴风", "非凡", "红牛", "金鹰", "光速", "魔都",
+            "360", "天涯", "无尽", "黑木耳", "索尼", "快看", "卧龙", "新浪", "极速", "天空", "闪电", "优质", "茅台", "樱花", "哔嘀", "影库", "大米", "泡菜", "骑士"};
+
+    public static boolean isRunning() { return running; }
+
+    public static void start(final Store store, final SourceEngine engine, final boolean force) {
+        synchronized (PresetSync.class) {
+            if (running) return;
+            running = true;
+        }
+        new Thread(() -> {
+            try { runSync(store, engine); }
+            catch (Exception e) { safeError(store, e.getMessage()); }
+            finally { running = false; }
+        }, "mujian-preset-sync").start();
+    }
+
+    private static void safeError(Store store, String msg) {
+        try {
+            JSONObject st = store.preset();
+            st.put("version", VERSION); st.put("state", "error");
+            st.put("lastError", msg == null ? "同步失败" : msg);
+            store.savePreset(st);
+        } catch (Exception ignored) {}
+    }
+
+    private static String cleanName(String s) {
+        if (s == null) return "";
+        s = s.replace('┃', ' ');
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i); i += Character.charCount(cp);
+            if (Character.isLetterOrDigit(cp) || cp == ' ') b.appendCodePoint(cp);
+            else if ("-_.·&+/()".indexOf(cp) >= 0) b.appendCodePoint(cp);
+        }
+        String out = JsonUtil.collapse(b.toString());
+        while (out.length() > 0 && "-_.·&+/() ".indexOf(out.charAt(0)) >= 0) out = out.substring(1);
+        while (out.length() > 0 && "-_.·&+/() ".indexOf(out.charAt(out.length() - 1)) >= 0) out = out.substring(0, out.length() - 1);
+        if (out.codePointCount(0, out.length()) > 22) out = out.substring(0, out.offsetByCodePoints(0, 22));
+        return out.isEmpty() ? "内置片源" : out;
+    }
+
+    private static boolean nameLooksClean(String s) {
+        for (String j : JUNK_NAMES) if (s.contains(j)) return false;
+        return true;
+    }
+
+    /** Old TVBox aggregate leftovers imported by pre-1.2 builds. */
+    private static boolean isLegacyAggregate(JSONObject c) {
+        String key = JsonUtil.str(c, "key");
+        if (key.startsWith("preset-cat-") || key.endsWith("-cat")) return true;
+        if (!"cms".equals(JsonUtil.str(c, "kind"))) return false;
+        String n = JsonUtil.str(c, "name").trim();
+        if (n.contains("刺桐")) return true;
+        for (String p : LEGACY_AGG_PREFIX) {
+            if (n.startsWith(p + "资源") && n.contains(" ")) return true;
+        }
+        return false;
+    }
+
+    private static class Candidate {
+        String name, api, format;
+        boolean searchable = true;
+        boolean ok = false;
+        int items = 0;
+        long latency = 0;
+    }
+
+    private static class LivePick {
+        String name, url; int chans;
+    }
+
+    private static void runSync(Store store, SourceEngine engine) {
+        JSONArray details = new JSONArray();
+        JSONObject state = new JSONObject();
+        try {
+            state.put("version", VERSION); state.put("state", "running"); state.put("details", details);
+        } catch (Exception ignored) {}
+        store.savePreset(state);
+
+        // ---------- 1) curated candidate list ----------
+        List<Candidate> candidates = new ArrayList<>();
+        Set<String> seenApi = new HashSet<>();
+        for (String[] cfgEntry : VOD_CONFIGS) {
+            String api = Net.normalizeApi(cfgEntry[1]);
+            String lower = api.toLowerCase();
+            if (api.isEmpty() || seenApi.contains(lower) || !nameLooksClean(cfgEntry[0])) continue;
+            seenApi.add(lower);
+            Candidate c = new Candidate();
+            c.name = cfgEntry[0]; c.api = api; c.format = "json"; c.searchable = true;
+            candidates.add(c);
+        }
+        if (candidates.isEmpty()) {
+            try {
+                state.put("state", "error");
+                state.put("lastError", "没有可用的候选点播源");
+                details.put("没有可用的候选点播源");
+            } catch (Exception ignored) {}
+            store.savePreset(state);
+            return;
+        }
+        try { details.put("从 " + candidates.size() + " 个精选候选中实测筛选（探针片名：" + PROBE_QUERY + "）"); } catch (Exception ignored) {}
+
+        // ---------- 2) probe candidates in parallel ----------
+        int threads = Math.min(8, candidates.size());
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        for (final Candidate c : candidates) {
+            pool.submit(() -> {
+                try {
+                    JSONObject cfg = new JSONObject();
+                    cfg.put("key", "probe"); cfg.put("name", c.name); cfg.put("kind", "cms");
+                    cfg.put("api", c.api); cfg.put("format", c.format); cfg.put("enabled", true);
+                    JSONObject res = engine.searchProbe(cfg, PROBE_QUERY);
+                    int items = res.optInt("items", 0);
+                    boolean direct = res.optBoolean("direct", false);
+                    c.ok = res.optBoolean("ok", false) && items >= 3 && direct;
+                    c.items = items;
+                    c.latency = res.optLong("latencyMs", 0);
+                } catch (Exception ignored) {}
+            });
+        }
+        pool.shutdown();
+        try { pool.awaitTermination(48, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+
+        Collections.sort(candidates, new Comparator<Candidate>() {
+            @Override public int compare(Candidate a, Candidate b) {
+                if (a.ok != b.ok) return a.ok ? -1 : 1;
+                if ((a.items > 0) != (b.items > 0)) return a.items > 0 ? -1 : 1;
+                return Long.compare(a.latency, b.latency);
+            }
+        });
+        List<Candidate> picked = new ArrayList<>();
+        List<Candidate> backup = new ArrayList<>();
+        Set<String> usedHost = new HashSet<>();
+        int reachable = 0;
+        for (Candidate c : candidates) {
+            if (c.ok) reachable++;
+            if (!c.ok) continue;
+            String host = "";
+            try { host = new URL(c.api).getHost().toLowerCase(); } catch (Exception ignored) {}
+            if (host.isEmpty() || !usedHost.add(host)) continue;
+            if (picked.size() < MAX_VOD) picked.add(c);
+            else if (backup.size() < MAX_BACKUP) backup.add(c);
+        }
+
+        // Never wipe a working list just because this round found nothing.
+        if (picked.isEmpty()) {
+            try {
+                state.put("state", "error");
+                state.put("lastError", "本轮没有实测通过的点播源，已保留现有片源，请稍后重试");
+                details.put("本轮没有实测通过的点播源，已保留现有片源，请稍后重试");
+            } catch (Exception ignored) {}
+            store.savePreset(state);
+            return;
+        }
+
+        // ---------- 3) live lists in parallel ----------
+        ExecutorService lpool = Executors.newFixedThreadPool(Math.max(1, LIVE_LISTS.length));
+        ExecutorCompletionService<LivePick> lecs = new ExecutorCompletionService<>(lpool);
+        for (final String[] lv : LIVE_LISTS) {
+            lecs.submit((Callable<LivePick>) () -> {
+                try {
+                    Map<String, String> h = Net.defaultHeaders(null);
+                    Net.Resp r = Net.open("GET", lv[1], h, null, 8000, 18000, 4);
+                    byte[] body = Net.readAll(r, 8 << 20);
+                    if (r.code < 200 || r.code >= 300) throw new IOException("HTTP " + r.code);
+                    int n = SourceEngine.parseM3U(new String(body, StandardCharsets.UTF_8), "").length();
+                    if (n < 20) {
+                        synchronized (details) { try { details.put("直播列表 " + lv[0] + " 频道过少（" + n + "），已跳过"); } catch (Exception ignored) {} }
+                        return null;
+                    }
+                    LivePick lp = new LivePick();
+                    lp.name = lv[0]; lp.url = Net.normalizeApi(lv[1]); lp.chans = n;
+                    return lp;
+                } catch (Exception e) {
+                    synchronized (details) { try { details.put("直播列表 " + lv[0] + " 拉取失败：" + e.getMessage()); } catch (Exception ignored) {} }
+                    return null;
+                }
+            });
+        }
+        lpool.shutdown();
+        List<LivePick> pickedLive = new ArrayList<>();
+        long ldeadline = System.currentTimeMillis() + 22000;
+        for (int i = 0; i < LIVE_LISTS.length; i++) {
+            long left = ldeadline - System.currentTimeMillis();
+            if (left <= 0) break;
+            try {
+                Future<LivePick> f = lecs.poll(left, TimeUnit.MILLISECONDS);
+                if (f == null) break;
+                LivePick lp = f.get();
+                if (lp != null) pickedLive.add(lp);
+            } catch (Exception e) { break; }
+        }
+
+        // ---------- 4) assemble the new source list ----------
+        JSONArray old = store.sources();
+        JSONArray next = new JSONArray();
+        Set<String> userApis = new HashSet<>();
+        int prunedLegacy = 0;
+        for (int i = 0; i < old.length(); i++) {
+            JSONObject c = old.optJSONObject(i);
+            if (c == null) continue;
+            if (c.optBoolean("preset", false)) continue;
+            if (isLegacyAggregate(c)) { prunedLegacy++; continue; }
+            next.put(c);
+            userApis.add(Net.normalizeApi(JsonUtil.str(c, "api")).toLowerCase());
+        }
+        int importedVod = 0, importedLive = 0, skipped = 0;
+        for (LivePick lv : pickedLive) {
+            String low = lv.url.toLowerCase();
+            if (userApis.contains(low)) continue;
+            try {
+                JSONObject cfg = new JSONObject();
+                cfg.put("key", "preset-live-" + Net.sha1Hex(lv.url).substring(0, 8));
+                cfg.put("name", "直播 · " + lv.name);
+                cfg.put("kind", "m3u"); cfg.put("api", lv.url); cfg.put("format", "auto");
+                cfg.put("enabled", true); cfg.put("searchable", false); cfg.put("preset", true);
+                cfg.put("addedAt", System.currentTimeMillis() / 1000);
+                next.put(cfg);
+                importedLive++;
+                details.put("直播列表「" + lv.name + "」" + lv.chans + " 个频道");
+            } catch (Exception ignored) {}
+        }
+        for (Candidate c : picked) {
+            String low = c.api.toLowerCase();
+            if (userApis.contains(low)) continue;
+            try {
+                JSONObject cfg = new JSONObject();
+                cfg.put("key", "preset-cms-" + Net.sha1Hex(c.api).substring(0, 8));
+                cfg.put("name", c.name); cfg.put("kind", "cms"); cfg.put("api", c.api); cfg.put("format", c.format);
+                cfg.put("enabled", true); cfg.put("searchable", c.searchable); cfg.put("preset", true);
+                cfg.put("addedAt", System.currentTimeMillis() / 1000);
+                next.put(cfg);
+                importedVod++;
+            } catch (Exception ignored) {}
+        }
+        for (Candidate c : backup) {
+            String low = c.api.toLowerCase();
+            if (userApis.contains(low)) continue;
+            try {
+                JSONObject cfg = new JSONObject();
+                cfg.put("key", "preset-cms-" + Net.sha1Hex(c.api).substring(0, 8));
+                cfg.put("name", c.name); cfg.put("kind", "cms"); cfg.put("api", c.api); cfg.put("format", c.format);
+                cfg.put("enabled", false); cfg.put("searchable", c.searchable); cfg.put("preset", true);
+                cfg.put("addedAt", System.currentTimeMillis() / 1000);
+                next.put(cfg);
+                details.put("备用源 " + c.name + "（自动接管故障线路）");
+            } catch (Exception ignored) {}
+        }
+        if (prunedLegacy > 0) { try { details.put("已清理 " + prunedLegacy + " 个旧版聚合残留源"); } catch (Exception ignored) {} }
+        // Keep any source the user added while we were probing. Old preset
+        // entries are deliberately skipped so a failed source cannot survive
+        // as a ghost and exceed the cap.
+        for (int i = 0; i < old.length(); i++) {
+            JSONObject c = old.optJSONObject(i);
+            if (c == null || c.optBoolean("preset", false) || isLegacyAggregate(c)) continue;
+            String low = Net.normalizeApi(JsonUtil.str(c, "api")).toLowerCase();
+            if (userApis.add(low)) next.put(c);
+        }
+        skipped = Math.max(0, candidates.size() - picked.size() - backup.size());
+        store.setSources(next);
+        engine.reload();
+
+        // Seed health status for the freshly probed sources.
+        for (Candidate c : picked) {
+            engine.seedStatus("preset-cms-" + Net.sha1Hex(c.api).substring(0, 8), c.latency > 2800 ? "slow" : "ready", c.latency);
+        }
+        for (LivePick lv : pickedLive) {
+            engine.seedStatus("preset-live-" + Net.sha1Hex(lv.url).substring(0, 8), "ready", 200);
+        }
+
+        int totalVod = 0, totalLive = 0, backupCount = 0;
+        for (int i = 0; i < next.length(); i++) {
+            JSONObject c = next.optJSONObject(i);
+            if (c == null || !c.optBoolean("preset", false)) continue;
+            if ("m3u".equals(JsonUtil.str(c, "kind"))) totalLive++;
+            else if (c.optBoolean("enabled", true)) totalVod++;
+            else backupCount++;
+        }
+        try {
+            JSONArray newDetails = new JSONArray();
+            newDetails.put("实测 " + candidates.size() + " 个候选：" + reachable + " 个健康，启用 " + totalVod + " 个点播源 + " + backupCount + " 个备用 + " + totalLive + " 个直播列表");
+            for (int i = 0; i < details.length() && newDetails.length() < 24; i++) newDetails.put(details.opt(i));
+            state.put("version", VERSION);
+            state.put("state", totalVod > 0 ? "done" : "error");
+            state.put("syncedAt", System.currentTimeMillis() / 1000);
+            state.put("importedVod", importedVod); state.put("importedLive", importedLive);
+            state.put("existing", 0); state.put("skipped", skipped);
+            state.put("totalPresetVod", totalVod); state.put("totalPresetLive", totalLive); state.put("backupVod", backupCount);
+            state.put("details", newDetails);
+            state.put("lastError", totalVod > 0 ? "" : "本轮没有实测通过的点播源，请稍后重试");
+        } catch (Exception ignored) {}
+        store.savePreset(state);
+    }
+}

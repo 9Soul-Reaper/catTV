@@ -1,0 +1,1306 @@
+package source
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"mujian/internal/model"
+	"mujian/internal/store"
+)
+
+// Adapter is implemented by every VOD source.
+type Adapter interface {
+	Key() string
+	Name() string
+	Kind() string
+	Home(ctx context.Context) ([]model.Section, error)
+	Browse(ctx context.Context, category, page string) (model.BrowseResult, error)
+	Search(ctx context.Context, q string) ([]model.MediaItem, error)
+	Detail(ctx context.Context, id string) (*model.Detail, error)
+}
+
+// LiveAdapter is an optional capability for IPTV sources.
+type LiveAdapter interface {
+	Live(ctx context.Context) ([]model.LiveChannel, error)
+}
+
+type entry struct {
+	cfg     model.SourceConfig
+	adapter Adapter
+	live    LiveAdapter
+
+	mu       sync.RWMutex
+	status   model.SourceStatus
+	hasCache bool
+	cachedAt time.Time
+	sections []model.Section
+
+	// circuit breaker: after two consecutive failures a curated source is
+	// parked for a cooling-down window and skipped by search/home until it
+	// either expires or a standby source takes its place.
+	failures  int
+	downUntil time.Time
+}
+
+func (e *entry) getStatus() model.SourceStatus {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.status
+}
+
+// isDown reports whether the source is inside its open-circuit window.
+func (e *entry) isDown() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.failures >= 2 && !e.downUntil.IsZero() && time.Now().Before(e.downUntil)
+}
+
+func (e *entry) setStatus(err error, latency int64) {
+	e.mu.Lock()
+	e.status.LatencyMs = latency
+	if err != nil {
+		e.failures++
+		e.status.Failures = e.failures
+		e.status.Error = truncateRunes(err.Error(), 140)
+		if e.cfg.Preset && e.cfg.Kind == "cms" && e.failures >= 2 {
+			e.status.State = "down"
+			e.downUntil = time.Now().Add(4 * time.Minute)
+		} else {
+			e.status.State = "error"
+		}
+		e.mu.Unlock()
+		return
+	}
+	e.failures = 0
+	e.downUntil = time.Time{}
+	e.status.Failures = 0
+	e.status.Error = ""
+	e.status.LastOkAt = time.Now().Unix()
+	if latency > 2800 {
+		e.status.State = "slow"
+	} else {
+		e.status.State = "ready"
+	}
+	e.mu.Unlock()
+}
+
+// limiter is a context-aware concurrency gate whose ceiling can change at runtime.
+type limiter struct {
+	mu      sync.Mutex
+	active  int
+	waiters []chan struct{}
+}
+
+func (l *limiter) acquire(ctx context.Context, max int) bool {
+	for {
+		l.mu.Lock()
+		if l.active < max {
+			l.active++
+			l.mu.Unlock()
+			return true
+		}
+		ch := make(chan struct{})
+		l.waiters = append(l.waiters, ch)
+		l.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+func (l *limiter) release() {
+	l.mu.Lock()
+	if l.active > 0 {
+		l.active--
+	}
+	l.wakeLocked()
+	l.mu.Unlock()
+}
+
+func (l *limiter) wakeAll() {
+	l.mu.Lock()
+	l.wakeLocked()
+	l.mu.Unlock()
+}
+
+func (l *limiter) wakeLocked() {
+	for len(l.waiters) > 0 {
+		w := l.waiters[0]
+		l.waiters = l.waiters[1:]
+		close(w)
+	}
+}
+
+// Manager owns all adapters, caches and parallel scheduling.
+type Manager struct {
+	st     *store.Store
+	client *http.Client
+
+	mu      sync.RWMutex
+	entries []*entry
+
+	lim limiter
+
+	presetMu      sync.Mutex
+	presetRunning bool
+
+	liveMu    sync.Mutex
+	liveAt    time.Time
+	liveCache model.LiveResult
+
+	// aggregate cache feeds the home shelves and leaderboards.
+	aggMu    sync.RWMutex
+	aggItems []model.MediaItem
+	aggAt    time.Time
+	aggSeq   int
+
+	// automatic standby promotion is single-flight.
+	healMu      sync.Mutex
+	healRunning bool
+	healTried   map[string]time.Time
+	healLog     []string
+}
+
+// NewManager builds the adapter registry from persisted config.
+func NewManager(st *store.Store, client *http.Client) *Manager {
+	m := &Manager{st: st, client: client}
+	m.Reload()
+	return m
+}
+
+func (m *Manager) limit() int {
+	n := m.st.Settings().Concurrency
+	if n < 4 {
+		n = 4
+	}
+	if n > 96 {
+		n = 96
+	}
+	return n
+}
+
+func (m *Manager) acquire(ctx context.Context) bool {
+	return m.lim.acquire(ctx, m.limit())
+}
+
+func (m *Manager) release() { m.lim.release() }
+
+// ApplySettings wakes waiters after the concurrency ceiling changes.
+func (m *Manager) ApplySettings() { m.lim.wakeAll() }
+
+// Reload rebuilds adapters from the store.
+func (m *Manager) Reload() {
+	prev := map[string]model.SourceStatus{}
+	m.mu.RLock()
+	for _, e := range m.entries {
+		prev[e.cfg.Key] = e.getStatus()
+	}
+	m.mu.RUnlock()
+	entries := make([]*entry, 0, len(m.st.Sources()))
+	for _, cfg := range m.st.Sources() {
+		var ad Adapter
+		switch strings.ToLower(cfg.Kind) {
+		case "m3u", "live":
+			m3 := NewM3U(cfg, m.client)
+			ad = m3
+			entries = append(entries, &entry{
+				cfg: cfg, adapter: ad, live: m3,
+				status: model.SourceStatus{Key: cfg.Key, Name: cfg.Name, Kind: "m3u", State: "idle", Enabled: cfg.Enabled, Searchable: false},
+			})
+			continue
+		default:
+			ad = NewCMS(cfg, m.client)
+		}
+		entries = append(entries, &entry{
+			cfg: cfg, adapter: ad,
+			status: model.SourceStatus{Key: cfg.Key, Name: cfg.Name, Kind: "cms", State: "idle", Enabled: cfg.Enabled, Searchable: cfg.Searchable},
+		})
+	}
+	// Keep measured health across reloads so toggling a source or promoting a
+	// standby never wipes latencies / circuit-breaker state.
+	for _, e := range entries {
+		if old, ok := prev[e.cfg.Key]; ok {
+			old.Name = e.cfg.Name
+			old.Enabled = e.cfg.Enabled
+			old.Searchable = e.cfg.Searchable
+			e.status = old
+			e.failures = old.Failures
+		}
+	}
+	m.liveMu.Lock()
+	m.liveCache = model.LiveResult{}
+	m.liveAt = time.Time{}
+	m.liveMu.Unlock()
+	m.mu.Lock()
+	m.entries = entries
+	m.mu.Unlock()
+}
+
+// Sources returns a snapshot of source health.
+func (m *Manager) Sources() []model.SourceStatus {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]model.SourceStatus, 0, len(m.entries))
+	for _, e := range m.entries {
+		st := e.getStatus()
+		st.Enabled = e.cfg.Enabled
+		st.Searchable = e.cfg.Searchable
+		out = append(out, st)
+	}
+	return out
+}
+
+// SourceConfigs returns the persisted external source configs.
+func (m *Manager) SourceConfigs() []model.SourceConfig { return m.st.Sources() }
+
+func (m *Manager) find(key string) *entry {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, e := range m.entries {
+		if e.cfg.Key == key {
+			return e
+		}
+	}
+	return nil
+}
+
+// Home returns shelves. builtinOnly gives an instant first paint; the full
+// call waits at most ~2.2s for remote sources and serves
+// stale-while-revalidate caches on subsequent visits. Raw per-source lists are
+// merged into cross-source shelves (hero / movies / series / anime / variety /
+// latest) so the first screen reads like one catalogue instead of six
+// duplicated rows.
+func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.Section, []model.SourceStatus) {
+	if builtinOnly {
+		return []model.Section{}, m.Sources()
+	}
+
+	m.mu.RLock()
+	entries := make([]*entry, len(m.entries))
+	copy(entries, m.entries)
+	m.mu.RUnlock()
+
+	type homeres struct {
+		idx  int
+		secs []model.Section
+	}
+	ch := make(chan homeres, len(entries))
+	waitN := 0
+	launched := 0
+	var raw []model.Section
+	var all []model.MediaItem
+	appendSecs := func(secs []model.Section) {
+		for _, s := range secs {
+			raw = append(raw, s)
+			all = append(all, s.Items...)
+		}
+	}
+	for i, e := range entries {
+		if !e.cfg.Enabled || e.cfg.Kind == "m3u" {
+			continue
+		}
+		if launched >= 14 {
+			break
+		}
+		if e.isDown() {
+			continue // open circuit: do not waste a request slot
+		}
+		launched++
+		e.mu.RLock()
+		fresh := e.hasCache && time.Since(e.cachedAt) < 4*time.Minute
+		cached := e.sections
+		e.mu.RUnlock()
+		if fresh && !refresh {
+			appendSecs(cached)
+			continue
+		}
+		waitN++
+		go func(idx int, e *entry) {
+			if !m.acquire(ctx) {
+				return
+			}
+			defer m.release()
+			start := time.Now()
+			cctx, cancel := context.WithTimeout(context.Background(), 4200*time.Millisecond)
+			defer cancel()
+			secs, err := e.adapter.Home(cctx)
+			lat := time.Since(start).Milliseconds()
+			e.setStatus(err, lat)
+			if err != nil {
+				m.maybeHeal(e)
+			}
+			if err == nil && len(secs) > 0 {
+				for si := range secs {
+					secs[si].Items = limitItems(secs[si].Items, 12)
+				}
+				e.mu.Lock()
+				e.sections = secs
+				e.cachedAt = time.Now()
+				e.hasCache = true
+				e.mu.Unlock()
+				ch <- homeres{idx: idx, secs: secs}
+			} else {
+				ch <- homeres{idx: idx}
+			}
+		}(i, e)
+	}
+	if waitN == 0 {
+		if len(all) > 0 {
+			m.rememberAgg(all)
+		}
+		return composeHome(raw, all), m.Sources()
+	}
+	// Arriving sources are shown immediately; we only wait a short window so
+	// the first paint stays snappy even if one catalogue is having a bad day.
+	timer := time.NewTimer(2200 * time.Millisecond)
+	defer timer.Stop()
+	remaining := waitN
+	for remaining > 0 {
+		select {
+		case hr := <-ch:
+			remaining--
+			if len(hr.secs) > 0 {
+				appendSecs(hr.secs)
+			}
+		case <-timer.C:
+			remaining = 0
+		case <-ctx.Done():
+			remaining = 0
+		}
+	}
+	// If responses came out of order, order shelves by source order.
+	order := map[string]int{}
+	for i, e := range entries {
+		order[e.cfg.Key] = i
+	}
+	sort.SliceStable(raw, func(i, j int) bool {
+		oi, oj := order[raw[i].Source], order[raw[j].Source]
+		if oi == oj {
+			return false
+		}
+		return oi < oj
+	})
+	if len(all) > 0 {
+		m.rememberAgg(all)
+	}
+	return composeHome(raw, all), m.Sources()
+}
+
+// Browse forwards a category/page request to one source. key == "all" (or
+// empty) fans out to the unified category browser across every healthy source.
+// A single source also understands the unified category ids (movie, anime …):
+// they are mapped to the source's own tid when possible, otherwise filtered
+// locally by type label.
+func (m *Manager) Browse(ctx context.Context, key, category, page string) (model.BrowseResult, error) {
+	if key == "" || key == "all" || key == "unified" {
+		return m.browseAll(ctx, category, page)
+	}
+	e := m.find(key)
+	if e == nil {
+		return model.BrowseResult{}, errors.New("该片源已失效，请刷新后重试")
+	}
+	if page == "" {
+		page = "1"
+	}
+	cat := strings.TrimSpace(category)
+	if cat == "all" {
+		cat = ""
+	}
+	start := time.Now()
+	cctx, cancel := withTimeout(ctx, 9*time.Second)
+	defer cancel()
+	unified := false
+	if cat != "" {
+		_, unified = categoryAliases[cat]
+	}
+	if unified {
+		if cms, ok := e.adapter.(*CMS); ok {
+			tid := matchCategoryTID(cms.ensureCats(cctx), cat)
+			var res model.BrowseResult
+			var err error
+			if tid != "" {
+				res, err = e.adapter.Browse(cctx, tid, page)
+			} else {
+				res, err = e.adapter.Browse(cctx, "", page)
+				if err == nil {
+					kept := make([]model.MediaItem, 0, len(res.Items))
+					for _, it := range res.Items {
+						if categoryMatches(it, cat) {
+							kept = append(kept, it)
+						}
+					}
+					res.Items = kept
+					res.HasMore = false
+				}
+			}
+			e.setStatus(err, time.Since(start).Milliseconds())
+			if err != nil {
+				m.maybeHeal(e)
+				return res, err
+			}
+			res.Source = e.cfg.Key
+			res.SourceName = e.cfg.Name
+			res.Title = categoryName(cat)
+			res.Categories = GlobalCategories
+			res.Page = page
+			return res, nil
+		}
+	}
+	res, err := e.adapter.Browse(cctx, cat, page)
+	e.setStatus(err, time.Since(start).Milliseconds())
+	if err != nil {
+		m.maybeHeal(e)
+		return res, err
+	}
+	res.Categories = GlobalCategories
+	return res, nil
+}
+
+// Detail fetches one title.
+func (m *Manager) Detail(ctx context.Context, key, id string) (*model.Detail, error) {
+	e := m.find(key)
+	if e == nil {
+		return nil, errors.New("未找到该片源")
+	}
+	start := time.Now()
+	cctx, cancel := withTimeout(ctx, 10*time.Second)
+	defer cancel()
+	d, err := e.adapter.Detail(cctx, id)
+	e.setStatus(err, time.Since(start).Milliseconds())
+	if err != nil {
+		m.maybeHeal(e)
+	}
+	if d != nil && d.Source == "" {
+		d.Source, d.SourceName = key, e.cfg.Name
+		if d.ID == "" {
+			d.ID = key + ":" + id
+		}
+	}
+	// A source can hand back a valid item whose vod_play_url is empty (the
+	// upstream catalogue lists the title before it has a stream). Rather
+	// than showing a dead-end page, look the same title up on the other
+	// healthy sources and serve the first one that actually has episodes.
+	if err == nil && d != nil && len(d.Lines) == 0 && strings.TrimSpace(d.Title) != "" {
+		if alt := m.fallbackDetail(ctx, d); alt != nil {
+			return alt, nil
+		}
+	}
+	return d, err
+}
+
+// titleKey normalises a title for cross-source matching (case, spaces and
+// punctuation insensitive).
+func titleKey(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// fallbackDetail runs a short parallel lookup of the same title on up to six
+// other healthy sources and returns the first detail that carries playable
+// lines. The whole lookup is budgeted at ~6 seconds.
+func (m *Manager) fallbackDetail(ctx context.Context, cur *model.Detail) *model.Detail {
+	key := titleKey(cur.Title)
+	if key == "" {
+		return nil
+	}
+	m.mu.RLock()
+	var cands []*entry
+	for _, e := range m.entries {
+		if !e.cfg.Enabled || !e.cfg.Searchable || e.cfg.Key == cur.Source {
+			continue
+		}
+		if strings.EqualFold(e.cfg.Kind, "m3u") || strings.EqualFold(e.cfg.Kind, "live") {
+			continue
+		}
+		cands = append(cands, e)
+		if len(cands) >= 6 {
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if len(cands) == 0 {
+		return nil
+	}
+	fctx, cancel := context.WithTimeout(context.Background(), 6500*time.Millisecond)
+	defer cancel()
+	ch := make(chan *model.Detail, len(cands))
+	for _, e := range cands {
+		go func(e *entry) {
+			cctx, c := context.WithTimeout(fctx, 5000*time.Millisecond)
+			defer c()
+			items, serr := e.adapter.Search(cctx, strings.TrimSpace(cur.Title))
+			if serr != nil {
+				return
+			}
+			best := ""
+			for _, it := range items {
+				if titleKey(it.Title) == key {
+					best = it.VodID
+					break
+				}
+			}
+			if best == "" {
+				return
+			}
+			d, derr := e.adapter.Detail(cctx, best)
+			if derr != nil || d == nil || len(d.Lines) == 0 {
+				return
+			}
+			if d.Source == "" {
+				d.Source, d.SourceName = e.cfg.Key, e.cfg.Name
+			}
+			if d.ID == "" {
+				d.ID = e.cfg.Key + ":" + best
+			}
+			d.Notice = "该片源暂无播放线路，已自动匹配到「" + d.SourceName + "」"
+			ch <- d
+		}(e)
+	}
+	select {
+	case d := <-ch:
+		if d != nil {
+			return d
+		}
+	case <-fctx.Done():
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+// StreamSearch launches all searchable sources concurrently and emits one
+// result per source as soon as it answers. Closing ch signals completion.
+func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.SearchSourceResult {
+	q = strings.TrimSpace(q)
+	ch := make(chan model.SearchSourceResult, 64)
+	go func() {
+		defer close(ch)
+		if q == "" {
+			return
+		}
+		m.mu.RLock()
+		entries := make([]*entry, len(m.entries))
+		copy(entries, m.entries)
+		m.mu.RUnlock()
+
+		var wg sync.WaitGroup
+		timeout := time.Duration(m.st.Settings().SearchTimeoutMs) * time.Millisecond
+		if timeout < 1500*time.Millisecond {
+			timeout = 7 * time.Second
+		}
+		for _, e := range entries {
+			if !e.cfg.Enabled || !e.cfg.Searchable || e.isDown() {
+				continue
+			}
+			wg.Add(1)
+			go func(e *entry) {
+				defer wg.Done()
+				if !m.acquire(ctx) {
+					return
+				}
+				defer m.release()
+				start := time.Now()
+				cctx, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+				items, err := e.adapter.Search(cctx, q)
+				lat := time.Since(start).Milliseconds()
+				e.setStatus(err, lat)
+				if err != nil {
+					m.maybeHeal(e)
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				if len(items) > 0 || err != nil {
+					// Non-blocking if the consumer has gone away; buffer is generous.
+					select {
+					case ch <- model.SearchSourceResult{Type: "result", Source: e.cfg.Key, SourceNm: e.cfg.Name, Items: limitItems(items, 36), LatencyMs: lat, Error: errString(err)}:
+					case <-ctx.Done():
+					}
+				}
+			}(e)
+		}
+		wg.Wait()
+	}()
+	return ch
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return truncateRunes(err.Error(), 140)
+}
+
+// Search collects and merges results from every source.
+func (m *Manager) Search(ctx context.Context, q string) []model.Group {
+	var all []model.MediaItem
+	for res := range m.StreamSearch(ctx, q) {
+		all = append(all, res.Items...)
+	}
+	return GroupItems(all)
+}
+
+// GroupItems merges same-title hits so the UI can offer a source picker.
+func GroupItems(items []model.MediaItem) []model.Group {
+	groups := []*model.Group{}
+	index := map[string]*model.Group{}
+	for _, it := range items {
+		k := normTitle(it.Title)
+		if k == "" {
+			k = strings.ToLower(it.Title)
+		}
+		g, ok := index[k]
+		if !ok {
+			g = &model.Group{Key: k, Title: it.Title, Year: it.Year, Type: it.Type, Poster: it.Poster}
+			index[k] = g
+			groups = append(groups, g)
+		}
+		if g.Poster == "" && it.Poster != "" {
+			g.Poster = it.Poster
+		}
+		if g.Year == "" && it.Year != "" {
+			g.Year = it.Year
+		}
+		if g.Type == "" && it.Type != "" {
+			g.Type = it.Type
+		}
+		g.Items = append(g.Items, it)
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		if len(groups[i].Items) != len(groups[j].Items) {
+			return len(groups[i].Items) > len(groups[j].Items)
+		}
+		return groups[i].Title < groups[j].Title
+	})
+	out := make([]model.Group, len(groups))
+	for i, g := range groups {
+		out[i] = *g
+	}
+	return out
+}
+
+var (
+	channelParenRe = regexp.MustCompile(`[\(\[（【][^\)\]）】]*[\)\]）】]`)
+	channelQualRe  = regexp.MustCompile(`(?i)(?:hd|fhd|uhd|sd|超清|高清|标清|蓝光|流畅|4k|8k|1080p?|720p?|576p?|480p?)$`)
+	channelSepRe   = regexp.MustCompile(`[\s\-_·.．+＋]+`)
+	cctvPrefixRe   = regexp.MustCompile(`^(cctv\d{1,2})综合$`)
+)
+
+// canonicalChannelName folds naming noise from IPTV lists (resolution tags,
+// brackets, separators) so the same station from different playlists merges
+// into one channel with multiple fallback URLs.
+func canonicalChannelName(name string) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return ""
+	}
+	s = channelParenRe.ReplaceAllString(s, "")
+	for i := 0; i < 3; i++ {
+		t := strings.TrimSpace(channelQualRe.ReplaceAllString(strings.TrimSpace(s), ""))
+		if t == s || t == "" {
+			break
+		}
+		s = t
+	}
+	s = channelSepRe.ReplaceAllString(strings.ToLower(s), "")
+	if m := cctvPrefixRe.FindStringSubmatch(s); len(m) == 2 {
+		s = m[1]
+	}
+	return s
+}
+
+// Live aggregates IPTV channels from all enabled playlists. refresh skips the
+// short-lived aggregate cache (used by the manual refresh button).
+func (m *Manager) Live(ctx context.Context, refresh bool) (model.LiveResult, []model.SourceStatus) {
+	// Playlists barely change within a few minutes: serving the last aggregate
+	// keeps repeat visits and channel zapping instant.
+	m.liveMu.Lock()
+	if !refresh && len(m.liveCache.Channels) > 0 && time.Since(m.liveAt) < 5*time.Minute {
+		cached := m.liveCache
+		m.liveMu.Unlock()
+		return cached, m.Sources()
+	}
+	m.liveMu.Unlock()
+	m.mu.RLock()
+	entries := make([]*entry, len(m.entries))
+	copy(entries, m.entries)
+	m.mu.RUnlock()
+	type result struct {
+		chans []model.LiveChannel
+	}
+	ch := make(chan result, len(entries))
+	n := 0
+	for _, e := range entries {
+		if e.live == nil || !e.cfg.Enabled {
+			continue
+		}
+		n++
+		go func(e *entry) {
+			start := time.Now()
+			cctx, cancel := withTimeout(ctx, 11*time.Second)
+			defer cancel()
+			list, err := e.live.Live(cctx)
+			e.setStatus(err, time.Since(start).Milliseconds())
+			if err == nil {
+				ch <- result{chans: list}
+			} else {
+				ch <- result{}
+			}
+		}(e)
+	}
+	var all []model.LiveChannel
+	if n > 0 {
+		// Return what is ready quickly; slow/dead playlists keep warming their
+		// cache in the background and appear on the next refresh.
+		timer := time.NewTimer(6000 * time.Millisecond)
+		defer timer.Stop()
+		for i := 0; i < n; i++ {
+			select {
+			case r := <-ch:
+				all = append(all, r.chans...)
+			case <-timer.C:
+				i = n
+			case <-ctx.Done():
+				i = n
+			}
+		}
+	}
+	// Clean up low-quality IPTV group labels and put public-interest groups
+	// (CCTV / 卫视 / 4K / 地方 / 电影 …) first so the unfiltered page opens on
+	// recognizable channels instead of random promo lists.
+	junkGroupRe := regexp.MustCompile(`(?i)关注.*公众号|码点|干货|推广|广告|福利|加群|代理|招商|春晚|更新时间|测试频道`)
+	normGroup := func(g string) string {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			return "其他"
+		}
+		low := strings.ToLower(g)
+		if low == "zonghe" || low == "general" {
+			return "综合"
+		}
+		if low == "undefined" {
+			return "其他"
+		}
+		return g
+	}
+	filtered := make([]model.LiveChannel, 0, len(all))
+	groups := []string{}
+	seen := map[string]bool{}
+	// Same channel name from several playlists is merged into one entry with
+	// multiple stream URLs, so playback can fall back to the next URL.
+	byName := map[string]int{}
+	for _, c := range all {
+		g := normGroup(c.Group)
+		if junkGroupRe.MatchString(g) || junkGroupRe.MatchString(c.Name) {
+			continue
+		}
+		c.Group = g
+		uk := strings.ToLower(strings.TrimSpace(c.Name)) + "|" + strings.ToLower(strings.TrimSpace(c.URL))
+		if u, dup := seen["u:"+uk]; dup && u {
+			continue
+		}
+		seen["u:"+uk] = true
+		// Same station often appears with tiny naming differences across
+		// lists ("CCTV-1 (720p)" vs "CCTV-1 高清"); fold those so every
+		// channel carries several fallback stream URLs.
+		nk := canonicalChannelName(c.Name)
+		if nk == "" {
+			nk = "ch:" + uk
+		}
+		if idx, exists := byName[nk]; exists {
+			cur := &filtered[idx]
+			dup := false
+			for _, u := range cur.URLs {
+				if u == c.URL {
+					dup = true
+					break
+				}
+			}
+			if !dup && c.URL != "" && len(cur.URLs) < 6 {
+				cur.URLs = append(cur.URLs, c.URL)
+			}
+			continue
+		}
+		ch := c
+		if ch.URL != "" {
+			ch.URLs = []string{ch.URL}
+		}
+		byName[nk] = len(filtered)
+		filtered = append(filtered, ch)
+		if !seen[ch.Group] {
+			seen[ch.Group] = true
+			groups = append(groups, ch.Group)
+		}
+	}
+	all = filtered
+	groupRank := func(g string) int {
+		low := strings.ToLower(g)
+		switch {
+		case strings.Contains(g, "央视") || strings.Contains(low, "cctv"):
+			return 1
+		case strings.Contains(g, "卫视"):
+			return 2
+		case strings.Contains(low, "4k") || strings.Contains(low, "8k"):
+			return 3
+		case strings.Contains(g, "地方"):
+			return 4
+		case strings.Contains(g, "电影"):
+			return 5
+		case strings.Contains(g, "纪录"):
+			return 6
+		case strings.Contains(g, "综合"):
+			return 7
+		case strings.Contains(g, "新闻") || strings.Contains(low, "news"):
+			return 8
+		case strings.Contains(g, "体育"):
+			return 9
+		case strings.Contains(g, "少儿") || strings.Contains(g, "动漫") || strings.Contains(g, "动画"):
+			return 10
+		case strings.Contains(g, "音乐") || strings.Contains(g, "DJ"):
+			return 11
+		default:
+			return 30
+		}
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		ri, rj := groupRank(groups[i]), groupRank(groups[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return groups[i] < groups[j]
+	})
+	sort.SliceStable(all, func(i, j int) bool {
+		ri, rj := groupRank(all[i].Group), groupRank(all[j].Group)
+		if ri != rj {
+			return ri < rj
+		}
+		if all[i].Group != all[j].Group {
+			return all[i].Group < all[j].Group
+		}
+		return all[i].Name < all[j].Name
+	})
+	out := model.LiveResult{Groups: groups, Channels: all}
+	if len(all) > 0 {
+		m.liveMu.Lock()
+		m.liveCache = out
+		m.liveAt = time.Now()
+		m.liveMu.Unlock()
+	}
+	return out, m.Sources()
+}
+
+// ---------- Source management & import ----------
+
+func shortHash(s string) string {
+	h := sha1.Sum([]byte(strings.TrimSpace(s)))
+	return hex.EncodeToString(h[:])[:8]
+}
+
+func sourceKey(kind, api string) string {
+	if kind == "m3u" {
+		return "live-" + shortHash(api)
+	}
+	return "cms-" + shortHash(api)
+}
+
+func (m *Manager) upsertSource(cfg model.SourceConfig) (model.SourceConfig, bool) {
+	list := m.st.Sources()
+	cfg.API = strings.TrimSpace(cfg.API)
+	norm := normalizeAPI(cfg.API)
+	if norm != "" {
+		cfg.API = norm
+	}
+	if cfg.Kind == "" {
+		cfg.Kind = "cms"
+	}
+	if cfg.Kind == "m3u" || cfg.Kind == "live" {
+		cfg.Kind = "m3u"
+		cfg.Searchable = false
+	}
+	if cfg.Format == "" {
+		cfg.Format = "auto"
+	}
+	if cfg.Key == "" {
+		cfg.Key = sourceKey(cfg.Kind, cfg.API)
+	}
+	if cfg.Name == "" {
+		if u, err := url.Parse(cfg.API); err == nil && u.Host != "" {
+			cfg.Name = u.Host
+		} else {
+			cfg.Name = "未命名片源"
+		}
+	}
+	cfg.Name = strings.TrimSpace(cfg.Name)
+	if cfg.AddedAt == 0 {
+		cfg.AddedAt = time.Now().Unix()
+	}
+	for i := range list {
+		if list[i].Key == cfg.Key || strings.EqualFold(normalizeAPI(list[i].API), normalizeAPI(cfg.API)) {
+			cfg.Key = list[i].Key
+			cfg.AddedAt = list[i].AddedAt
+			cfg.Preset = list[i].Preset
+			list[i] = cfg
+			_ = m.st.SetSources(list)
+			return cfg, false
+		}
+	}
+	if len(list) >= 600 {
+		return cfg, false
+	}
+	list = append(list, cfg)
+	_ = m.st.SetSources(list)
+	return cfg, true
+}
+
+// AddSourceInput is the payload for POST /api/sources.
+type AddSourceInput struct {
+	Name       string            `json:"name"`
+	API        string            `json:"api"`
+	Kind       string            `json:"kind"`
+	Format     string            `json:"format"`
+	Headers    map[string]string `json:"headers"`
+	Searchable *bool             `json:"searchable"`
+}
+
+// AddSource validates and persists a single source.
+func (m *Manager) AddSource(in AddSourceInput) (model.SourceConfig, bool, error) {
+	api := strings.TrimSpace(in.API)
+	if api == "" {
+		return model.SourceConfig{}, false, errors.New("请填写片源地址")
+	}
+	if !strings.Contains(api, "://") {
+		api = "https://" + api
+	}
+	u, err := url.Parse(api)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return model.SourceConfig{}, false, errors.New("片源地址必须是有效的 http/https 链接")
+	}
+	kind := strings.ToLower(strings.TrimSpace(in.Kind))
+	if kind != "m3u" && kind != "live" && kind != "cms" {
+		low := strings.ToLower(u.Path)
+		if strings.HasSuffix(low, ".m3u") || strings.HasSuffix(low, ".m3u8") || strings.HasSuffix(low, ".txt") {
+			kind = "m3u"
+		} else {
+			kind = "cms"
+		}
+	}
+	if kind == "live" || kind == "m3u" {
+		kind = "m3u"
+	}
+	searchable := true
+	if in.Searchable != nil && kind == "cms" {
+		searchable = *in.Searchable
+	}
+	cfg := model.SourceConfig{
+		Name: strings.TrimSpace(in.Name), API: api, Kind: kind, Format: strings.ToLower(in.Format),
+		Headers: in.Headers, Enabled: true, Searchable: searchable,
+	}
+	cfg, added := m.upsertSource(cfg)
+	m.Reload()
+	return cfg, added, nil
+}
+
+// RemoveSource deletes an external source by key.
+func (m *Manager) RemoveSource(key string) bool {
+	list := m.st.Sources()
+	out := list[:0]
+	removed := false
+	for _, s := range list {
+		if s.Key == key {
+			removed = true
+			continue
+		}
+		out = append(out, s)
+	}
+	if removed {
+		_ = m.st.SetSources(out)
+		m.Reload()
+	}
+	return removed
+}
+
+// SetSourceEnabled toggles a source.
+func (m *Manager) SetSourceEnabled(key string, enabled bool) bool {
+	list := m.st.Sources()
+	found := false
+	for i := range list {
+		if list[i].Key == key {
+			list[i].Enabled = enabled
+			found = true
+		}
+	}
+	if found {
+		_ = m.st.SetSources(list)
+		m.Reload()
+	}
+	return found
+}
+
+// ImportReport summarizes a source pack import.
+type ImportReport struct {
+	Imported int      `json:"imported"`
+	Updated  int      `json:"updated"`
+	Skipped  int      `json:"skipped"`
+	Details  []string `json:"details"`
+	Source   string   `json:"source"`
+}
+
+// ImportContent auto-detects TVBox JSON, Mujian source packs, M3U playlists
+// and single source URLs from a string of text.
+func (m *Manager) ImportContent(ctx context.Context, content string) (ImportReport, error) {
+	content = strings.TrimSpace(strings.TrimPrefix(content, "\ufeff"))
+	if content == "" {
+		return ImportReport{}, errors.New("内容为空")
+	}
+	// A bare URL: fetch it and import whatever it serves.
+	if !strings.ContainsAny(content, "\n\r{}#") && (strings.HasPrefix(content, "http://") || strings.HasPrefix(content, "https://")) {
+		return m.ImportURL(ctx, content)
+	}
+	report := ImportReport{Details: []string{}}
+	// Inline M3U is rare but valid; a single-source JSON is more common.
+	if strings.HasPrefix(content, "#EXTM3U") || strings.Contains(content, "#genre#") {
+		return report, errors.New("请先把播放列表保存为 URL，再以订阅地址方式导入")
+	}
+	body := content
+	if !strings.HasPrefix(strings.TrimSpace(body), "{") && !strings.HasPrefix(strings.TrimSpace(body), "[") {
+		if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(body)); err == nil && strings.HasPrefix(strings.TrimSpace(string(dec)), "{") {
+			body = string(dec)
+		}
+	}
+	var root map[string]any
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return report, fmt.Errorf("无法识别的片源内容: %w", err)
+	}
+	// 1) Mujian pack {"sources":[...]}
+	if arr, ok := root["sources"].([]any); ok {
+		report.Source = "mujian"
+		for _, x := range arr {
+			sm, ok := x.(map[string]any)
+			if !ok {
+				report.Skipped++
+				continue
+			}
+			in := AddSourceInput{
+				Name:   mapStr(sm, "name"),
+				API:    mapStr(sm, "api", "url"),
+				Kind:   mapStr(sm, "kind", "type"),
+				Format: mapStr(sm, "format"),
+			}
+			if hm, ok := sm["headers"].(map[string]any); ok {
+				in.Headers = map[string]string{}
+				for k, v := range hm {
+					in.Headers[k] = anyString(v)
+				}
+			}
+			cfg, _, err := m.AddSource(in)
+			if err != nil {
+				report.Skipped++
+				report.Details = append(report.Details, fmt.Sprintf("跳过 %s：%v", in.Name, err))
+				continue
+			}
+			if cfg.AddedAt == time.Now().Unix() {
+				report.Imported++
+			} else {
+				report.Updated++
+			}
+			report.Details = append(report.Details, fmt.Sprintf("已添加 %s（%s）", cfg.Name, cfg.Kind))
+		}
+		if report.Imported+report.Updated == 0 {
+			return report, errors.New("片源包中没有可导入的有效片源")
+		}
+		return report, nil
+	}
+	// 2) TVBox config {"sites":[...]}
+	if arr, ok := root["sites"].([]any); ok {
+		report.Source = "tvbox"
+		seenAPI := map[string]bool{}
+		for _, x := range arr {
+			sm, ok := x.(map[string]any)
+			if !ok {
+				report.Skipped++
+				continue
+			}
+			typ := mapStr(sm, "type")
+			api := strings.TrimSpace(mapStr(sm, "api"))
+			name := strings.TrimSpace(mapStr(sm, "name", "key"))
+			if api == "" || (!strings.HasPrefix(api, "http://") && !strings.HasPrefix(api, "https://")) {
+				report.Skipped++
+				continue
+			}
+			// Only native CMS types 0 (xml) and 1 (json) are supported without a JS/DEX runtime.
+			format := "json"
+			switch typ {
+			case "0":
+				format = "xml"
+			case "1", "":
+				format = "json"
+			default:
+				report.Skipped++
+				report.Details = append(report.Details, fmt.Sprintf("跳过 %s：type %s 爬虫需 JS/DEX 运行时", name, typ))
+				continue
+			}
+			if seenAPI[normalizeAPI(api)] {
+				report.Skipped++
+				continue
+			}
+			seenAPI[normalizeAPI(api)] = true
+			searchable := true
+			if s := mapStr(sm, "searchable"); s == "0" || strings.EqualFold(s, "false") {
+				searchable = false
+			}
+			wasNew := true
+			before := len(m.st.Sources())
+			cfg, _, err := m.AddSource(AddSourceInput{Name: name, API: api, Kind: "cms", Format: format, Searchable: &searchable})
+			if err != nil {
+				report.Skipped++
+				continue
+			}
+			after := len(m.st.Sources())
+			if after > before {
+				wasNew = true
+			} else {
+				// Distinguish update vs re-import via key existence before AddSource is not tracked;
+				// count as updated when the same key already existed in the pre-check.
+				wasNew = false
+			}
+			_ = cfg
+			if wasNew {
+				report.Imported++
+			} else {
+				report.Updated++
+			}
+			report.Details = append(report.Details, fmt.Sprintf("已导入 %s（%s）", cfg.Name, format))
+		}
+		// Import live playlist if present.
+		if lives, ok := root["lives"].([]any); ok {
+			for _, x := range lives {
+				lm, ok := x.(map[string]any)
+				if !ok {
+					continue
+				}
+				u := mapStr(lm, "url")
+				if u == "" {
+					continue
+				}
+				_, _, err := m.AddSource(AddSourceInput{Name: mapStr(lm, "name", "group"), API: u, Kind: "m3u"})
+				if err == nil {
+					report.Imported++
+					report.Details = append(report.Details, "已导入直播源 "+mapStr(lm, "name"))
+				}
+			}
+		}
+		if report.Imported+report.Updated == 0 {
+			if report.Skipped > 0 {
+				return report, fmt.Errorf("没有可用的原生 CMS 片源（跳过 %d 条，多为 JS/DEX 爬虫）", report.Skipped)
+			}
+			return report, errors.New("未在配置中找到 sites 片源")
+		}
+		m.Reload()
+		return report, nil
+	}
+	// 3) Single source object {"name":...,"api":...}
+	if api := mapStr(root, "api", "url"); api != "" {
+		report.Source = "single"
+		cfg, added, err := m.AddSource(AddSourceInput{Name: mapStr(root, "name"), API: api, Kind: mapStr(root, "kind", "type"), Format: mapStr(root, "format")})
+		if err != nil {
+			return report, err
+		}
+		if added {
+			report.Imported = 1
+		} else {
+			report.Updated = 1
+		}
+		report.Details = append(report.Details, "已添加 "+cfg.Name)
+		return report, nil
+	}
+	return report, errors.New("未识别的源格式：支持 TVBox 配置、幕间源包、单源 JSON 或 M3U 订阅地址")
+}
+
+// ImportURL downloads a source pack / TVBox config / M3U URL and imports it.
+func (m *Manager) ImportURL(ctx context.Context, rawurl string) (ImportReport, error) {
+	rawurl = strings.TrimSpace(rawurl)
+	if !strings.HasPrefix(rawurl, "http://") && !strings.HasPrefix(rawurl, "https://") {
+		return ImportReport{}, errors.New("订阅地址必须是 http/https 链接")
+	}
+	ctx, cancel := withTimeout(ctx, 14*time.Second)
+	defer cancel()
+	raw, _, finalURL, err := fetchBytes(ctx, m.client, rawurl, defaultHeaders(nil), 6<<20)
+	if err != nil {
+		// Distinguish playlist URLs without fetching huge content.
+		low := strings.ToLower(rawurl)
+		if strings.HasSuffix(low, ".m3u") || strings.HasSuffix(low, ".m3u8") || strings.HasSuffix(low, ".txt") {
+			cfg, added, aerr := m.AddSource(AddSourceInput{Name: "", API: rawurl, Kind: "m3u"})
+			if aerr == nil {
+				r := ImportReport{Source: "m3u", Details: []string{"已添加直播源 " + cfg.Name}}
+				if added {
+					r.Imported = 1
+				} else {
+					r.Updated = 1
+				}
+				return r, nil
+			}
+		}
+		return ImportReport{}, fmt.Errorf("下载订阅失败: %w", err)
+	}
+	text := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
+	if strings.HasPrefix(text, "#EXTM3U") || strings.Contains(text, "#genre#") {
+		cfg, added, aerr := m.AddSource(AddSourceInput{Name: "", API: finalURL, Kind: "m3u"})
+		if aerr != nil {
+			return ImportReport{}, aerr
+		}
+		r := ImportReport{Source: "m3u", Details: []string{"已添加直播源 " + cfg.Name}}
+		if added {
+			r.Imported = 1
+		} else {
+			r.Updated = 1
+		}
+		return r, nil
+	}
+	// Otherwise import as JSON content. Avoid recursive URL detection.
+	if !strings.HasPrefix(text, "{") && !strings.HasPrefix(text, "[") {
+		// Maybe base64-encoded config.
+		if dec, derr := base64.StdEncoding.DecodeString(text); derr == nil && strings.HasPrefix(strings.TrimSpace(string(dec)), "{") {
+			text = string(dec)
+		}
+	}
+	report, err := m.ImportContent(ctx, text)
+	if err == nil {
+		// Remember the subscription URL for provenance only when it's a single external pack.
+		report.Details = append(report.Details, "订阅来源："+finalURL)
+	}
+	return report, err
+}
+
+// TestSource probes a source configuration without adding it.
+func (m *Manager) TestSource(ctx context.Context, in AddSourceInput) (int64, string, error) {
+	in.API = normalizeAPI(in.API)
+	return TestConnectivity(ctx, m.client, in.API, strings.ToLower(in.Format), in.Headers)
+}
+
+// ReadLimited is a helper for handlers that need raw bodies.
+func ReadLimited(r io.Reader, max int64) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(r, max))
+}

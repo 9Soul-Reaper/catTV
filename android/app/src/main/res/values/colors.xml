@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="boot_bg">#0A0B0C</color>
+    <color name="ink">#1D1A16</color>
+    <color name="accent">#F2A75E</color>
+    <color name="ic_launcher_background">#17110C</color>
+</resources>

@@ -1,0 +1,780 @@
+package source
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"mujian/internal/model"
+)
+
+// CMS adapts Apple CMS v10 JSON/XML endpoints (the format used by most
+// TVBox/CatVod "type 0/1" sites) into the unified Source interface.
+type CMS struct {
+	cfg    model.SourceConfig
+	client *http.Client
+	format string
+
+	mu     sync.RWMutex
+	cats   []model.Category
+	catsAt time.Time
+}
+
+// NewCMS builds a CMS adapter from a persisted config.
+func NewCMS(cfg model.SourceConfig, client *http.Client) *CMS {
+	format := strings.ToLower(strings.TrimSpace(cfg.Format))
+	if format == "" {
+		format = "auto"
+	}
+	return &CMS{cfg: cfg, client: client, format: format}
+}
+
+func (c *CMS) Key() string  { return c.cfg.Key }
+func (c *CMS) Name() string { return c.cfg.Name }
+func (c *CMS) Kind() string { return "cms" }
+
+func (c *CMS) get(ctx context.Context, params map[string]string) ([]byte, http.Header, string, error) {
+	headers := defaultHeaders(c.cfg.Headers)
+	// Many CMS endpoints check Referer; default to the API origin when absent.
+	if _, ok := c.cfg.Headers["Referer"]; !ok {
+		if o := originOf(c.cfg.API); o != "" {
+			headers["Referer"] = o + "/"
+		}
+	}
+	return fetchBytes(ctx, c.client, buildURL(c.cfg.API, params), headers, 8<<20)
+}
+
+func detectFormat(cfgFormat string, raw []byte) string {
+	if cfgFormat == "json" || cfgFormat == "xml" {
+		return cfgFormat
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "json"
+	}
+	if trimmed[0] == '<' {
+		return "xml"
+	}
+	return "json"
+}
+
+// ---------- JSON parsing ----------
+
+func decodeFlexMap(data []byte) (map[string]any, error) {
+	trimmed := bytes.TrimSpace(data)
+	// Tolerate JSONP wrappers.
+	if len(trimmed) > 0 && trimmed[0] != '{' && trimmed[0] != '[' {
+		if i := bytes.IndexByte(trimmed, '{'); i >= 0 {
+			if j := bytes.LastIndexByte(trimmed, '}'); j > i {
+				trimmed = trimmed[i : j+1]
+			}
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func sliceOfMaps(v any) []map[string]any {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(arr))
+	for _, x := range arr {
+		if m, ok := x.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func parseClassList(m map[string]any) []model.Category {
+	arr := sliceOfMaps(m["class"])
+	if len(arr) == 0 {
+		if data, ok := m["data"].(map[string]any); ok {
+			arr = sliceOfMaps(data["class"])
+		}
+	}
+	out := make([]model.Category, 0, len(arr))
+	for _, c := range arr {
+		id := mapStr(c, "tid", "type_id", "id")
+		name := CleanText(mapStr(c, "name", "type_name"))
+		if id == "" || name == "" || IsAdultCategoryName(name) {
+			continue
+		}
+		out = append(out, model.Category{ID: id, Name: name, Type: mapStr(c, "type_pid", "pid")})
+	}
+	return out
+}
+
+func parseListField(m map[string]any) []map[string]any {
+	if list := sliceOfMaps(m["list"]); len(list) > 0 {
+		return list
+	}
+	if data, ok := m["data"].(map[string]any); ok {
+		if list := sliceOfMaps(data["list"]); len(list) > 0 {
+			return list
+		}
+	}
+	// Some endpoints return the array directly under "data".
+	if list := sliceOfMaps(m["data"]); len(list) > 0 {
+		return list
+	}
+	return nil
+}
+
+func (c *CMS) itemFromMap(v map[string]any, base string) model.MediaItem {
+	vodID := mapStr(v, "vod_id", "id", "video_id")
+	if vodID == "" {
+		return model.MediaItem{}
+	}
+	title := CleanText(mapStr(v, "vod_name", "name", "title"))
+	if title == "" {
+		return model.MediaItem{}
+	}
+	orig := strings.TrimSpace(mapStr(v, "vod_en", "vod_sub", "en_name"))
+	if orig == title || looksLikePinyin(orig) {
+		orig = ""
+	}
+	typ := CleanText(mapStr(v, "type_name", "vod_class", "type"))
+	remarks := CleanText(mapStr(v, "vod_remarks", "note", "remarks", "vod_state"))
+	actors := CleanText(mapStr(v, "vod_actor", "actor"))
+	director := CleanText(mapStr(v, "vod_director", "director"))
+	// Drop adult listings, marketing reels and site notices before they can
+	// reach any screen.
+	if IsSpamItem(title) || IsJunkType(typ) || IsJunkType(remarks) || IsAdultContent(title, typ, remarks, actors, director) {
+		return model.MediaItem{}
+	}
+	pic := resolveRef(mapStr(v, "vod_pic", "pic", "cover", "poster"), base)
+	item := model.MediaItem{
+		ID:            c.cfg.Key + ":" + vodID,
+		Source:        c.cfg.Key,
+		SourceName:    c.cfg.Name,
+		VodID:         vodID,
+		Title:         title,
+		OriginalTitle: orig,
+		Year:          strings.TrimSpace(mapStr(v, "vod_year", "year")),
+		Type:          typ,
+		Area:          CleanText(mapStr(v, "vod_area", "area")),
+		Lang:          CleanText(mapStr(v, "vod_lang", "lang")),
+		Remarks:       remarks,
+		Poster:        pic,
+		Description:   CleanDescription(stripHTML(mapStr(v, "vod_content", "vod_blurb", "des", "description", "vod_intro"))),
+		Score:         mapStr(v, "vod_score", "vod_douban_score", "score"),
+		Actors:        actors,
+		Director:      director,
+		Duration:      cleanDuration(mapStr(v, "vod_duration", "duration", "vod_total")),
+		UpdatedAt:     mapStr(v, "vod_time", "last", "vod_pubdate", "addtime"),
+		Ref:           originOf(base),
+	}
+	return item
+}
+
+func (c *CMS) parseJSONItems(raw []byte, base string) ([]model.MediaItem, []model.Category, map[string]any, error) {
+	m, err := decodeFlexMap(raw)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("解析 JSON 失败: %w", err)
+	}
+	list := parseListField(m)
+	items := make([]model.MediaItem, 0, len(list))
+	for _, v := range list {
+		if !listPlayPayloadUsable(v, base) {
+			continue
+		}
+		if it := c.itemFromMap(v, base); it.VodID != "" {
+			items = append(items, it)
+		}
+	}
+	return items, parseClassList(m), m, nil
+}
+
+// displayLineName hides internal CMS flags such as "jinyingyun" or "ffm3u8":
+// anything without a Chinese character (or spaces) is shown as 线路 N instead.
+func displayLineName(name string, idx int) string {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return ""
+	}
+	for _, r := range n {
+		if unicode.Is(unicode.Han, r) {
+			return n
+		}
+	}
+	if len(n) >= 3 && !strings.ContainsAny(n, " ") {
+		return fmt.Sprintf("线路 %d", idx+1)
+	}
+	return n
+}
+
+func parsePlayURLs(rawFrom, rawURLs, base string) []model.PlayLine {
+	froms := splitMulti(rawFrom, "$$$")
+	groups := splitMulti(rawURLs, "$$$")
+	lines := make([]model.PlayLine, 0, len(groups))
+	seenNames := map[string]int{}
+	for gi, group := range groups {
+		from := "线路 " + fmt.Sprintf("%d", gi+1)
+		if gi < len(froms) {
+			from = froms[gi]
+		}
+		// Skip promo-labelled lines outright; they are pure ad bait.
+		if IsJunkLineName(from) {
+			continue
+		}
+		from = displayLineName(from, len(lines))
+		if from == "" {
+			from = "线路 " + fmt.Sprintf("%d", gi+1)
+		}
+		// Dedupe duplicate "from" labels for easier switching.
+		seenNames[from]++
+		if seenNames[from] > 1 {
+			from = fmt.Sprintf("%s (%d)", from, seenNames[from])
+		}
+		eps := make([]model.Episode, 0, 8)
+		parts := strings.Split(group, "#")
+		for _, part := range parts {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			name, link := "", part
+			if i := strings.Index(part, "$"); i >= 0 {
+				name, link = strings.TrimSpace(part[:i]), strings.TrimSpace(part[i+1:])
+			}
+			u := httpURL(link, base)
+			if u == "" {
+				continue
+			}
+			name = CleanEpisodeName(name, len(eps))
+			eps = append(eps, model.Episode{Name: name, URL: u, Index: len(eps)})
+		}
+		if len(eps) == 0 {
+			continue
+		}
+		lines = append(lines, model.PlayLine{From: from, Episodes: eps})
+	}
+	return lines
+}
+
+// listPlayPayloadUsable reports whether a list row is worth showing. Rows
+// that carry an explicit vod_play_url which parses to zero episodes (for
+// example from="jinyingyun$$$jinyingm3u8" with url="$$$") are dropped up
+// front; rows that omit the field entirely are kept because some CMS only
+// fill it in the detail response.
+func listPlayPayloadUsable(v map[string]any, base string) bool {
+	rawURL := ""
+	present := false
+	for _, k := range []string{"vod_play_url", "play_url"} {
+		if x, ok := v[k]; ok && x != nil {
+			present = true
+			if s, ok := x.(string); ok {
+				rawURL = s
+			}
+			break
+		}
+	}
+	if !present || strings.TrimSpace(rawURL) == "" {
+		return true
+	}
+	return len(parsePlayURLs(mapStr(v, "vod_play_from", "play_from"), rawURL, base)) > 0
+}
+
+func (c *CMS) detailFromMap(v map[string]any, base, id string) *model.Detail {
+	it := c.itemFromMap(v, base)
+	if it.VodID == "" {
+		it.ID = c.cfg.Key + ":" + id
+		it.VodID = id
+		it.Source = c.cfg.Key
+		it.SourceName = c.cfg.Name
+		it.Title = mapStr(v, "vod_name", "name", "title")
+	}
+	lines := parsePlayURLs(mapStr(v, "vod_play_from", "play_from"), mapStr(v, "vod_play_url", "play_url"), base)
+	// Some endpoints keep episodes inside a "vod_url" / "url" field.
+	if len(lines) == 0 {
+		if u := mapStr(v, "vod_url", "url"); u != "" {
+			lines = parsePlayURLs("默认线路", u, base)
+		}
+	}
+	d := &model.Detail{MediaItem: it, Lines: lines}
+	if len(d.Description) == 0 {
+		d.Description = stripHTML(mapStr(v, "vod_blurb", "vod_content", "des"))
+	}
+	return d
+}
+
+// ---------- XML parsing (MacCMS v10 XML) ----------
+
+type xmlCMS struct {
+	Class []struct {
+		ID   string `xml:"id,attr"`
+		Name string `xml:",chardata"`
+	} `xml:"class>ty"`
+	List []xmlVideo `xml:"list>video"`
+}
+
+type xmlVideo struct {
+	ID       string `xml:"id"`
+	Name     string `xml:"name"`
+	Pic      string `xml:"pic"`
+	Type     string `xml:"type"`
+	Year     string `xml:"year"`
+	Area     string `xml:"area"`
+	Lang     string `xml:"lang"`
+	Note     string `xml:"note"`
+	Actor    string `xml:"actor"`
+	Director string `xml:"director"`
+	Des      string `xml:"des"`
+	Last     string `xml:"last"`
+	Score    string `xml:"score"`
+	PlayFrom string `xml:"play_from"`
+	PlayURL  string `xml:"play_url"`
+	Dl       struct {
+		Dd []struct {
+			Flag  string `xml:"flag,attr"`
+			Value string `xml:",chardata"`
+		} `xml:"dd"`
+	} `xml:"dl"`
+}
+
+func (c *CMS) parseXMLItems(raw []byte, base string) ([]model.MediaItem, []model.Category, *xmlCMS, error) {
+	var doc xmlCMS
+	if err := xml.Unmarshal(raw, &doc); err != nil {
+		return nil, nil, nil, fmt.Errorf("解析 XML 失败: %w", err)
+	}
+	items := make([]model.MediaItem, 0, len(doc.List))
+	for _, v := range doc.List {
+		if strings.TrimSpace(v.ID) == "" || strings.TrimSpace(v.Name) == "" {
+			continue
+		}
+		// XML list rows sometimes carry an empty play_url ("$$$"); drop them
+		// here so they never surface as a dead-end card.
+		if strings.TrimSpace(v.PlayURL) != "" && len(parsePlayURLs(v.PlayFrom, v.PlayURL, base)) == 0 {
+			continue
+		}
+		items = append(items, model.MediaItem{
+			ID:          c.cfg.Key + ":" + strings.TrimSpace(v.ID),
+			Source:      c.cfg.Key,
+			SourceName:  c.cfg.Name,
+			VodID:       strings.TrimSpace(v.ID),
+			Title:       strings.TrimSpace(v.Name),
+			Year:        strings.TrimSpace(v.Year),
+			Type:        strings.TrimSpace(v.Type),
+			Area:        strings.TrimSpace(v.Area),
+			Lang:        strings.TrimSpace(v.Lang),
+			Remarks:     strings.TrimSpace(v.Note),
+			Poster:      resolveRef(strings.TrimSpace(v.Pic), base),
+			Description: stripHTML(v.Des),
+			Score:       strings.TrimSpace(v.Score),
+			Actors:      strings.TrimSpace(v.Actor),
+			Director:    strings.TrimSpace(v.Director),
+			UpdatedAt:   strings.TrimSpace(v.Last),
+			Ref:         originOf(base),
+		})
+	}
+	cats := make([]model.Category, 0, len(doc.Class))
+	for _, cl := range doc.Class {
+		if strings.TrimSpace(cl.ID) != "" && strings.TrimSpace(cl.Name) != "" {
+			cats = append(cats, model.Category{ID: strings.TrimSpace(cl.ID), Name: strings.TrimSpace(cl.Name)})
+		}
+	}
+	return items, cats, &doc, nil
+}
+
+func (c *CMS) detailFromXML(doc *xmlCMS, base, id string) *model.Detail {
+	for _, v := range doc.List {
+		if strings.TrimSpace(v.ID) != id && len(doc.List) > 1 {
+			continue
+		}
+		froms := splitMulti(v.PlayFrom, "$$$")
+		lines := make([]model.PlayLine, 0, len(v.Dl.Dd))
+		if len(v.Dl.Dd) > 0 {
+			for i, dd := range v.Dl.Dd {
+				from := strings.TrimSpace(dd.Flag)
+				if from == "" && i < len(froms) {
+					from = froms[i]
+				}
+				if from == "" {
+					from = fmt.Sprintf("线路 %d", i+1)
+				}
+				parsed := parsePlayURLs(from, dd.Value, base)
+				lines = append(lines, parsed...)
+			}
+		} else if v.PlayURL != "" {
+			lines = parsePlayURLs(v.PlayFrom, v.PlayURL, base)
+		}
+		it := model.MediaItem{
+			ID: c.cfg.Key + ":" + id, Source: c.cfg.Key, SourceName: c.cfg.Name, VodID: id,
+			Title: strings.TrimSpace(v.Name), Year: strings.TrimSpace(v.Year), Type: strings.TrimSpace(v.Type),
+			Area: strings.TrimSpace(v.Area), Lang: strings.TrimSpace(v.Lang), Remarks: strings.TrimSpace(v.Note),
+			Poster: resolveRef(strings.TrimSpace(v.Pic), base), Description: stripHTML(v.Des),
+			Score: strings.TrimSpace(v.Score), Actors: strings.TrimSpace(v.Actor), Director: strings.TrimSpace(v.Director),
+			UpdatedAt: strings.TrimSpace(v.Last), Ref: originOf(base),
+		}
+		return &model.Detail{MediaItem: it, Lines: lines}
+	}
+	return nil
+}
+
+// ---------- Adapter methods ----------
+
+func (c *CMS) rememberCats(cats []model.Category) {
+	if len(cats) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.cats = cats
+	c.catsAt = time.Now()
+	c.mu.Unlock()
+}
+
+func (c *CMS) knownCats() []model.Category {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if time.Since(c.catsAt) > 10*time.Minute || len(c.cats) == 0 {
+		return nil
+	}
+	out := make([]model.Category, len(c.cats))
+	copy(out, c.cats)
+	return out
+}
+
+func (c *CMS) ensureCats(ctx context.Context) []model.Category {
+	if cats := c.knownCats(); len(cats) > 0 {
+		return cats
+	}
+	ctx2, cancel := withTimeout(ctx, 6*time.Second)
+	defer cancel()
+	raw, _, base, err := c.get(ctx2, map[string]string{"ac": "list"})
+	if err != nil {
+		return nil
+	}
+	if detectFormat(c.format, raw) == "xml" {
+		_, cats, _, err := c.parseXMLItems(raw, base)
+		if err == nil && len(cats) > 0 {
+			c.rememberCats(cats)
+			return cats
+		}
+	} else {
+		_, cats, _, err := c.parseJSONItems(raw, base)
+		if err == nil && len(cats) > 0 {
+			c.rememberCats(cats)
+			return cats
+		}
+	}
+	return nil
+}
+
+func (c *CMS) Home(ctx context.Context) ([]model.Section, error) {
+	ctx, cancel := withTimeout(ctx, 7*time.Second)
+	defer cancel()
+	raw, _, base, err := c.get(ctx, map[string]string{"ac": "videolist", "pg": "1"})
+	if err != nil {
+		return nil, err
+	}
+	var items []model.MediaItem
+	var cats []model.Category
+	switch detectFormat(c.format, raw) {
+	case "xml":
+		var doc *xmlCMS
+		items, cats, doc, err = c.parseXMLItems(raw, base)
+		_ = doc
+	default:
+		items, cats, _, err = c.parseJSONItems(raw, base)
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.rememberCats(cats)
+	items = dedupeItems(items)
+	if len(items) == 0 {
+		return nil, errors.New("源未返回任何内容")
+	}
+	// Cards without artwork look broken; prefer the ones with a poster when
+	// there are enough of them.
+	withPic := make([]model.MediaItem, 0, len(items))
+	for _, it := range items {
+		if it.Poster != "" {
+			withPic = append(withPic, it)
+		}
+	}
+	if len(withPic) >= 6 {
+		items = withPic
+	}
+	title := "最新上架"
+	if c.cfg.Name != "" {
+		title = c.cfg.Name + " · 最新上架"
+	}
+	return []model.Section{{
+		ID: c.cfg.Key + ":latest", Title: title, Subtitle: "最近上新的 " + itoaSimple(min(len(items), 12)) + " 部", Source: c.cfg.Key,
+		SourceName: c.cfg.Name, Items: limitItems(items, 12),
+	}}, nil
+}
+
+func (c *CMS) Browse(ctx context.Context, category, page string) (model.BrowseResult, error) {
+	ctx, cancel := withTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if page == "" {
+		page = "1"
+	}
+	cats := c.ensureCats(ctx)
+	params := map[string]string{"ac": "videolist", "pg": page}
+	if category != "" && category != "latest" {
+		params["t"] = category
+	}
+	raw, _, base, err := c.get(ctx, params)
+	if err != nil {
+		return model.BrowseResult{}, err
+	}
+	var items []model.MediaItem
+	var gotCats []model.Category
+	if detectFormat(c.format, raw) == "xml" {
+		var doc *xmlCMS
+		items, gotCats, doc, err = c.parseXMLItems(raw, base)
+		// XML list may only contain IDs; fetch details if fields are empty.
+		if err == nil && doc != nil && len(doc.List) > 0 && strings.TrimSpace(doc.List[0].Name) == "" {
+			items = nil
+		}
+	} else {
+		items, gotCats, _, err = c.parseJSONItems(raw, base)
+	}
+	if err != nil {
+		return model.BrowseResult{}, err
+	}
+	if len(gotCats) > 0 {
+		c.rememberCats(gotCats)
+		cats = gotCats
+	}
+	if len(items) == 0 {
+		// XML list endpoints sometimes return only ids: resolve the first 12 via detail.
+		if detectFormat(c.format, raw) == "xml" {
+			var doc xmlCMS
+			if xml.Unmarshal(raw, &doc) == nil {
+				for i, v := range doc.List {
+					if i >= 12 {
+						break
+					}
+					d, derr := c.Detail(ctx, strings.TrimSpace(v.ID))
+					if derr == nil && d != nil {
+						items = append(items, d.MediaItem)
+					}
+				}
+			}
+		}
+	}
+	items = dedupeItems(items)
+	title := "全部内容"
+	for _, ct := range cats {
+		if ct.ID == category {
+			title = ct.Name
+			break
+		}
+	}
+	if category == "" || category == "latest" {
+		title = "最新更新"
+	}
+	p, _ := parseIntSafe(page)
+	return model.BrowseResult{
+		Source: c.cfg.Key, SourceName: c.cfg.Name, Categories: cats, Title: title, Page: page,
+		Items: items, HasMore: len(items) >= 12 && p < 200,
+	}, nil
+}
+
+func parseIntSafe(s string) (int, error) {
+	n := 0
+	for _, r := range strings.TrimSpace(s) {
+		if r < '0' || r > '9' {
+			return 0, errors.New("not a number")
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n, nil
+}
+
+func (c *CMS) Search(ctx context.Context, q string) ([]model.MediaItem, error) {
+	ctx, cancel := withTimeout(ctx, 7*time.Second)
+	defer cancel()
+	raw, _, base, err := c.get(ctx, map[string]string{"ac": "videolist", "wd": q, "pg": "1"})
+	if err != nil {
+		return nil, err
+	}
+	var items []model.MediaItem
+	var cats []model.Category
+	if detectFormat(c.format, raw) == "xml" {
+		items, cats, _, err = c.parseXMLItems(raw, base)
+	} else {
+		items, cats, _, err = c.parseJSONItems(raw, base)
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.rememberCats(cats)
+	return limitItems(dedupeItems(items), 36), nil
+}
+
+func (c *CMS) Detail(ctx context.Context, id string) (*model.Detail, error) {
+	ctx, cancel := withTimeout(ctx, 8*time.Second)
+	defer cancel()
+	id = strings.TrimPrefix(id, c.cfg.Key+":")
+
+	// Standard CMS endpoints support ac=detail; fall back to ac=videolist.
+	endpoints := []map[string]string{
+		{"ac": "detail", "ids": id},
+		{"ac": "videolist", "ids": id},
+	}
+	var lastErr error
+	for _, params := range endpoints {
+		raw, _, base, err := c.get(ctx, params)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		items, cats, m, err := c.parseJSONItems(raw, base)
+		if err != nil || (len(items) == 0 && m == nil) {
+			// Try XML.
+			if doc, xerr := func() (*xmlCMS, error) {
+				var d xmlCMS
+				xe := xml.Unmarshal(raw, &d)
+				return &d, xe
+			}(); xerr == nil && len(doc.List) > 0 {
+				c.rememberCats(cats)
+				if d := c.detailFromXML(doc, base, id); d != nil {
+					return d, nil
+				}
+			}
+			lastErr = err
+			if lastErr == nil {
+				lastErr = errors.New("详情接口未返回数据")
+			}
+			continue
+		}
+		// JSON detail.
+		if list := parseListField(m); len(list) > 0 {
+			// Prefer the matching id when multiple results come back.
+			chosen := list[0]
+			for _, lv := range list {
+				if mapStr(lv, "vod_id", "id") == id {
+					chosen = lv
+					break
+				}
+			}
+			d := c.detailFromMap(chosen, base, id)
+			// Some CMS detail payloads omit episodes and only expose them via list.
+			if len(d.Lines) == 0 {
+				for _, it := range items {
+					if it.VodID == id {
+						break
+					}
+				}
+			}
+			return d, nil
+		}
+		// XML detail (some sites answer ac=detail with XML even when format=auto).
+		var xdoc xmlCMS
+		if xerr := xml.Unmarshal(raw, &xdoc); xerr == nil && len(xdoc.List) > 0 {
+			if d := c.detailFromXML(&xdoc, base, id); d != nil {
+				return d, nil
+			}
+		}
+		lastErr = errors.New("详情数据为空")
+	}
+	if lastErr == nil {
+		lastErr = errors.New("无法获取详情")
+	}
+	return nil, lastErr
+}
+
+// TestConnectivity runs a cheap list request and returns measured latency.
+func TestConnectivity(ctx context.Context, client *http.Client, api, format string, headers map[string]string) (int64, string, error) {
+	cfg := model.SourceConfig{Key: "test", Name: "test", Kind: "cms", API: api, Format: format, Headers: headers, Enabled: true, Searchable: true}
+	c := NewCMS(cfg, client)
+	start := time.Now()
+	ctx, cancel := withTimeout(ctx, 8*time.Second)
+	defer cancel()
+	raw, _, base, err := c.get(ctx, map[string]string{"ac": "videolist", "pg": "1"})
+	if err != nil {
+		return time.Since(start).Milliseconds(), "连接失败", err
+	}
+	n := 0
+	if detectFormat(format, raw) == "xml" {
+		items, _, _, perr := c.parseXMLItems(raw, base)
+		if perr != nil {
+			return time.Since(start).Milliseconds(), "XML 解析失败", perr
+		}
+		n = len(items)
+	} else {
+		items, _, _, perr := c.parseJSONItems(raw, base)
+		if perr != nil {
+			return time.Since(start).Milliseconds(), "JSON 解析失败", perr
+		}
+		n = len(items)
+	}
+	if n == 0 {
+		return time.Since(start).Milliseconds(), "未返回内容", errors.New("源可访问但没有返回影片，可能不是 Apple CMS 接口")
+	}
+	lat := time.Since(start).Milliseconds()
+	if lat > 2500 {
+		return lat, fmt.Sprintf("可用 · 较慢 · %d 条", n), nil
+	}
+	return lat, fmt.Sprintf("可用 · %d 条", n), nil
+}
+
+// normalizeAPI cleans user input: trims spaces, adds scheme when missing.
+func normalizeAPI(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.Fragment = ""
+	return u.String()
+}
+
+func itoaSimple(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+// cleanDuration drops placeholder durations such as "0" or a lone digit.
+func cleanDuration(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" || len([]rune(s)) < 2 {
+		return ""
+	}
+	return s
+}

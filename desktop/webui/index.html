@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark" data-accent="cinnabar">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="catTV — 一只住在你电脑里的看片猫，轻量、快速、克制的影视聚合播放器">
+  <title>catTV · 喵一下，开播</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script>
+    // Pre-paint theme avoids a white flash before the app boots.
+    (function () {
+      try {
+        var t = localStorage.getItem('mj-theme') || 'dark';
+        var dark = t !== 'light';
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+        if (!localStorage.getItem('mj-theme')) document.documentElement.dataset.theme = 'dark';
+        var a = localStorage.getItem('mj-accent');
+        if (a) document.documentElement.dataset.accent = a;
+        var g = localStorage.getItem('mj-glass');
+        if (g) document.documentElement.style.setProperty('--glass-scale', g);
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/assets/css/app.css">
+</head>
+<body>
+  <div id="boot" class="boot" role="status" aria-live="polite">
+    <div class="boot-inner">
+      <svg class="boot-mark" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="15" fill="#17110C"/><g fill="none" stroke="#F3A651" stroke-width="1.8" stroke-linecap="round" opacity=".9"><path d="M10.5 35.5 3 33"/><path d="M10.5 40.5 2.5 41"/><path d="M10.5 45.5 3.5 49"/><path d="M53.5 35.5 61 33"/><path d="M53.5 40.5 61.5 41"/><path d="M53.5 45.5 60.5 49"/></g><g fill="#F2A75E" stroke="#F2A75E" stroke-width="2.6" stroke-linejoin="round"><path d="M17.5 25.5 16 10.5 28 19.5Z"/><path d="M46.5 25.5 48 10.5 36 19.5Z"/></g><rect x="11.5" y="20" width="41" height="34" rx="14" fill="#F2A75E"/><rect x="19" y="26.5" width="26" height="21" rx="7" fill="#1A120B"/><path d="M29 32 38.5 37 29 42Z" fill="#FFC680" stroke="#FFC680" stroke-width="2.4" stroke-linejoin="round"/></svg>
+      <div class="boot-name display">catTV</div>
+      <div class="boot-sub">MEOW CINEMA · 喵一下，开播</div>
+      <div class="boot-line"><i></i></div>
+    </div>
+  </div>
+
+  <div id="app" class="app is-hidden" aria-hidden="true"></div>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="player-root"></div>
+
+  <noscript>
+    <div style="padding:40px;font-family:sans-serif">catTV需要启用 JavaScript 才能运行。</div>
+  </noscript>
+  <script src="/assets/vendor/hls.min.js"></script>
+  <script type="module" src="/assets/js/app.js"></script>
+</body>
+</html>

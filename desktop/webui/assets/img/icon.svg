@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2B2119"/>
+      <stop offset="0.55" stop-color="#16110D"/>
+      <stop offset="1" stop-color="#080706"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFB867" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#FFB867" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fur" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFD69A"/>
+      <stop offset="0.55" stop-color="#F3A651"/>
+      <stop offset="1" stop-color="#D67A2E"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#241812"/>
+      <stop offset="1" stop-color="#110B08"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <circle cx="128" cy="132" r="108" fill="url(#glow)"/>
+
+  <!-- whiskers -->
+  <g fill="none" stroke="#F3A651" stroke-width="7" stroke-linecap="round" opacity="0.85">
+    <path d="M40 138 L10 128"/>
+    <path d="M38 154 L6 154"/>
+    <path d="M40 170 L10 182"/>
+    <path d="M216 138 L246 128"/>
+    <path d="M218 154 L250 154"/>
+    <path d="M216 170 L246 182"/>
+  </g>
+
+  <!-- ears -->
+  <g fill="url(#fur)" stroke="url(#fur)" stroke-width="10" stroke-linejoin="round">
+    <path d="M68 108 62 50 110 84Z"/>
+    <path d="M188 108 194 50 146 84Z"/>
+  </g>
+  <g fill="#B85E22">
+    <path d="M75 98 72 66 96 86Z"/>
+    <path d="M181 98 184 66 160 86Z"/>
+  </g>
+
+  <!-- head -->
+  <rect x="46" y="82" width="164" height="134" rx="56" fill="url(#fur)"/>
+  <!-- face TV screen -->
+  <rect x="78" y="108" width="100" height="80" rx="23" fill="url(#screen)"/>
+  <rect x="78" y="108" width="100" height="80" rx="23" fill="none" stroke="#FFE4BC" stroke-width="3" opacity="0.26"/>
+  <!-- play button -->
+  <path d="M116 128 152 148 116 168Z" fill="#FFC37A" stroke="#FFC37A" stroke-width="9" stroke-linejoin="round"/>
+  <!-- head highlight -->
+  <path d="M84 106 C 94 94 108 88 122 86" fill="none" stroke="#FFF3DE" stroke-width="6" stroke-linecap="round" opacity="0.55"/>
+</svg>

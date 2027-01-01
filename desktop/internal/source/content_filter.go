@@ -1,0 +1,170 @@
+package source
+
+import (
+	"regexp"
+	"strings"
+)
+
+// Content hygiene shared by every CMS adapter: public catalogues on the
+// internet are full of adult listings, gambling promos and watermark junk in
+// titles/remarks/descriptions. We drop adult entries outright and strip ad
+// noise from everything we show, so the grid stays safe for a living room.
+
+var adultRe = regexp.MustCompile(`(?i)` + strings.Join([]string{
+	`人妻`, `少妇`, `熟女`, `偷拍`, `自拍流出`, `流出无码`, `国产自拍`, `无码`, `有码`,
+	`女优`, `巨乳`, `爆乳`, `美乳`, `嫩模`, `乱伦`, `迷奸`, `强奸`, `做爱`, `口交`, `肛交`,
+	`群交`, `换妻`, `约炮`, `裸聊`, `艳照`, `三级片`, `伦理片`, `情色`, `成人片`, `成人电影`,
+	`足交`, `丝袜诱惑`, `蜜臀`, `肥臀`, `大奶`, `骚妇`, `淫妻`, `淫乱`, `妓女`, `嫖娼`,
+	`春药`, `迷药`, `母子乱伦`, `父女乱伦`, `继母`, `继女`, `福利姬`, `裸体`, `裸照`, `偷情`,
+	`高潮`, `呻吟`, `性爱`, `性奴`, `调教`, `SM调教`, `幼女`, `未成年`, `萝莉潮`, `嫩穴`,
+	`AV女优`, `无码AV`, `成人动漫`, `里番`, `H漫`, `工口`, `NTR`,
+}, "|"))
+
+var adultTypeRe = regexp.MustCompile(`(伦理|福利|写真|情色|自拍|无码|有码|三级片|色情|成人|午夜|偷拍)`)
+
+// adJunkRe matches the promotional noise that CMS sites inject into titles,
+// remarks and summaries: URLs, invite groups, mirror domains and so on.
+var adJunkRe = regexp.MustCompile(`(?i)` + strings.Join([]string{
+	`请勿相信[^。！!\n]{0,24}广告[。！!]?`,
+	`请收藏[^。！!\n]{0,20}[。！!]?`,
+	`本站[^。！!\n]{0,18}(?:免费|播放|首发|官方)[^。！!\n]{0,10}`,
+	`最新(?:地址|网址|域名|发布页)[:：]?\s*\S*`,
+	`永久(?:地址|域名|可用域名)[:：]?\s*\S*`,
+	`(?:加|进)?(?:QQ|qq|微信|VX|vx|TG|tg)(?:群|交流群|公众号)[:：]?\s*[A-Za-z0-9_-]*`,
+	`(?:公众号|微信号?|QQ群?)[:：]\s*[A-Za-z0-9_-]+`,
+	`https?://\S+`,
+	`www\.[A-Za-z0-9.-]+\S*`,
+	`[A-Za-z0-9-]+\.(?:com|net|cc|tv|xyz|top|vip|icu|la)(?:/\S*)?`,
+	`[【\[][^】\]]{0,10}(?:地址|网址|域名|广告|推广)[^】\]]{0,10}[】\]]`,
+}, "|"))
+
+// tailTagRe drops trailing production marks some CMS sites append to titles
+// such as "  AI" or "  HD" (kept only when they are a real edition name).
+var tailTagRe = regexp.MustCompile(`\s+(?:AI|AI生成|HD国语|HD中字|HD|TC|TS|抢先版|枪版)$`)
+
+// CleanText removes promo junk and collapses whitespace.
+func CleanText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\u3000", " ")
+	s = adJunkRe.ReplaceAllString(s, " ")
+	s = strings.Join(strings.Fields(s), " ")
+	s = tailTagRe.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
+// CleanDescription trims promo paragraphs from long synopses.
+func CleanDescription(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := CleanText(s)
+	// Cut from the first obvious promo sentence onward.
+	for _, mark := range []string{"请勿相信", "本站", "最新地址", "永久地址", "更多高清", "免费观看请", "手机用户请"} {
+		if i := strings.Index(out, mark); i > 24 {
+			out = strings.TrimSpace(out[:i])
+			break
+		}
+	}
+	if len([]rune(out)) > 420 {
+		r := []rune(out)
+		out = strings.TrimSpace(string(r[:420])) + "…"
+	}
+	return out
+}
+
+// IsAdultContent reports whether the metadata clearly belongs to adult fare.
+func IsAdultContent(title, typ, remarks, actors, dir string) bool {
+	if adultRe.MatchString(title) || adultRe.MatchString(remarks) {
+		return true
+	}
+	if typ != "" && adultTypeRe.MatchString(typ) {
+		return true
+	}
+	if adultRe.MatchString(actors) || adultRe.MatchString(dir) {
+		return true
+	}
+	return false
+}
+
+// IsSpamItem catches non-video junk: site notices, test rows, bare URLs.
+func IsSpamItem(title string) bool {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return true
+	}
+	for _, kw := range []string{"请勿相信", "最新地址", "永久地址", "发布页", "测试频道", "本站", "广告合作", "招聘", "声明：", "免费看片", "看片神器", "下载APP", "下载app", "漫剧", "动态漫画"} {
+		if strings.Contains(t, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsJunkType reports whether a category label describes short-form vertical
+// “漫剧/动态漫画” marketing reels rather than proper film or TV.
+func IsJunkType(typ string) bool {
+	return strings.Contains(typ, "漫剧") || strings.Contains(typ, "动态漫画") || strings.Contains(typ, "短剧推广")
+}
+
+// junkLineRe matches promo noise CMS sites use as play-line labels
+// ("请收藏本站", "最新地址", "福利线路" …).
+var junkLineRe = regexp.MustCompile(`(?i)请收藏|最新地址|永久地址|发布页|广告|加群|公众号|微信|QQ群|福利|看片|APP|下载|官网|HTTPS?://|WWW\.`)
+
+// IsJunkLineName reports whether a play-line label is advertising junk.
+func IsJunkLineName(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if len([]rune(s)) > 24 {
+		return true // real labels are short (“非凡云”、“线路1”); long ones are promo sentences
+	}
+	return junkLineRe.MatchString(s)
+}
+
+// IsAdultCategoryName reports whether a CMS class label belongs to adult or
+// junk categories that should never appear in navigation.
+func IsAdultCategoryName(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return true
+	}
+	if adultTypeRe.MatchString(s) || adultRe.MatchString(s) {
+		return true
+	}
+	for _, k := range []string{"福利", "写真", "美女", "网红", "主播", "直播回放", "解说", "资讯", "攻略", "专题", "演员", "明星", "预告", "花絮"} {
+		if strings.Contains(s, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// CleanEpisodeName strips ads from an episode label and keeps a sensible
+// fallback when the result is empty.
+func CleanEpisodeName(s string, index int) string {
+	out := CleanText(s)
+	if out == "" {
+		return "第" + itoaSimple(index+1) + "集"
+	}
+	if len([]rune(out)) > 40 {
+		out = string([]rune(out)[:40])
+	}
+	return out
+}
+
+var latinOnlyRe = regexp.MustCompile(`^[A-Za-z0-9]+$`)
+
+// looksLikePinyin catches romanisations some catalogues put in the "en name"
+// field (e.g. "baodaoximile", "kaixinchuichuiStorygaotadengshen"). They are
+// noise for a Chinese UI, so blank them out. Real alternate titles such as
+// "The Matrix" keep their spaces and survive.
+func looksLikePinyin(s string) bool {
+	if !latinOnlyRe.MatchString(s) {
+		return false
+	}
+	// All-lowercase strings of 8+ chars ("baodaoximile") or very long run-on
+	// strings ("kaixinchuichuiStorygaotadengshen") are romanisations.
+	return (len(s) >= 8 && s == strings.ToLower(s)) || len(s) >= 18
+}

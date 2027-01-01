@@ -1,0 +1,175 @@
+name: build-and-release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 EXE
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: desktop/go.sum
+
+      - name: Prepare icon resource
+        shell: pwsh
+        run: |
+          $root = Split-Path -Parent (Get-Location)
+          New-Item -ItemType Directory -Force -Path "$root\branding" | Out-Null
+          if (-not (Test-Path "$root\branding\icon.ico")) {
+            $bytes = [Convert]::FromBase64String((Get-Content -Raw "$root\branding\icon.ico.b64"))
+            [IO.File]::WriteAllBytes("$root\branding\icon.ico", $bytes)
+          }
+          go install github.com/akavel/rsrc@v0.10.2
+          $rsrc = Join-Path (go env GOPATH) "bin\rsrc.exe"
+          & $rsrc -ico "$root\branding\icon.ico" -arch amd64 -o rsrc_windows_amd64.syso
+
+      - name: Vet and build
+        shell: pwsh
+        run: |
+          go vet ./...
+          New-Item -ItemType Directory -Force -Path ..\dist | Out-Null
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -ldflags "-s -w -H=windowsgui" -o ..\dist\catTV-1.0.0-windows-x64.exe .
+          Get-Item ..\dist\catTV-1.0.0-windows-x64.exe | Select-Object Name, Length
+
+      - name: Smoke test (headless local API)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "..\dist\catTV-1.0.0-windows-x64.exe" `
+            -ArgumentList "--serve","--addr","127.0.0.1:8799","--token","citoken","--data-dir","$env:RUNNER_TEMP\cattv-data" -PassThru
+          Start-Sleep -Seconds 2
+          $ok = $false
+          for ($i = 0; $i -lt 12; $i++) {
+            try {
+              $r = Invoke-RestMethod -Uri "http://127.0.0.1:8799/api/health" -Headers @{ "X-Mujian-Token" = "citoken" } -TimeoutSec 3
+              if ($r.ok) { $ok = $true; $r | ConvertTo-Json -Compress; break }
+            } catch { Start-Sleep -Milliseconds 500 }
+          }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { throw "health check failed" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catTV-windows-x64
+          path: dist/catTV-1.0.0-windows-x64.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux x64 tar.gz + DEB
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: desktop/go.sum
+
+      - name: Decode raster icon
+        run: base64 -d branding/icon-256.png.b64 > branding/icon-256.png
+
+      - name: Vet
+        working-directory: desktop
+        run: |
+          go vet ./...
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+
+      - name: Build Linux packages
+        run: REBUILD=1 bash scripts/build-linux.sh
+
+      - name: Smoke test Linux binary
+        run: |
+          chmod +x dist/catTV-1.0.0-linux-x64
+          dist/catTV-1.0.0-linux-x64 --serve --addr 127.0.0.1:8798 --token citoken --data-dir "$RUNNER_TEMP/cattv-linux" > /tmp/cattv.log 2>&1 &
+          pid=$!
+          sleep 2
+          curl -fsS -H "X-Mujian-Token: citoken" http://127.0.0.1:8798/api/health | tee /tmp/health.json
+          kill $pid 2>/dev/null || true
+          grep -q '"ok":true' /tmp/health.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catTV-linux-x64
+          path: |
+            dist/catTV-1.0.0-linux-x64.tar.gz
+            dist/catTV-1.0.0-linux-amd64.deb
+          if-no-files-found: error
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0"
+
+      - name: Decode launcher icons
+        run: base64 -d android-icons.tar.gz.b64 | tar xzf - -C .
+
+      - name: Build APK (aapt2 + javac + d8 + apksigner)
+        run: bash android/scripts/build-apk.sh
+
+      - name: Verify signature
+        run: |
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose android/build/catTV-1.0.0-android.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catTV-android
+          path: android/build/catTV-1.0.0-android.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish v1.0.0 release
+    needs: [ windows, linux, android ]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build SHA256SUMS
+        run: |
+          cd release-assets
+          ls -lh
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: catTV v1.0.0 · 喵一下，开播
+          body_path: docs/RELEASE_NOTES.md
+          draft: false
+          prerelease: false
+          files: release-assets/*
+          fail_on_unmatched_files: true

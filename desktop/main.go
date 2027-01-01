@@ -1,0 +1,507 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"github.com/jchv/go-webview2"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+
+	"mujian/internal/danmaku"
+	"mujian/internal/proxy"
+	"mujian/internal/server"
+	"mujian/internal/source"
+	"mujian/internal/store"
+	"mujian/internal/subtitle"
+)
+
+const appVersion = "1.0.0"
+
+var (
+	user32               = windows.NewLazySystemDLL("user32.dll")
+	dwmapi               = windows.NewLazySystemDLL("dwmapi.dll")
+	procSetWindowLongPtr = user32.NewProc("SetWindowLongPtrW")
+	procGetWindowLongPtr = user32.NewProc("GetWindowLongPtrW")
+	procSetWindowPos     = user32.NewProc("SetWindowPos")
+	procShowWindow       = user32.NewProc("ShowWindow")
+	procMonitorFromWin   = user32.NewProc("MonitorFromWindow")
+	procGetMonitorInfo   = user32.NewProc("GetMonitorInfoW")
+	procGetWindowRect    = user32.NewProc("GetWindowRect")
+	procGetCursorPos     = user32.NewProc("GetCursorPos")
+	procReleaseCapture   = user32.NewProc("ReleaseCapture")
+	procSendMessageW     = user32.NewProc("SendMessageW")
+	procMessageBoxW      = user32.NewProc("MessageBoxW")
+	procSetForeground    = user32.NewProc("SetForegroundWindow")
+	procSetFocus         = user32.NewProc("SetFocus")
+	procDwmSetAttr       = dwmapi.NewProc("DwmSetWindowAttribute")
+	procCallWindowProcW  = user32.NewProc("CallWindowProcW")
+	kernel32             = windows.NewLazySystemDLL("kernel32.dll")
+	procCreateMutexW     = kernel32.NewProc("CreateMutexW")
+)
+
+// singleInstanceHandle keeps the named mutex alive for the process lifetime.
+var singleInstanceHandle uintptr
+
+// acquireSingleInstance returns false when another Obscura window already owns
+// the mutex, so a second launch focuses instead of fighting over WebView2 data.
+func acquireSingleInstance() bool {
+	name, _ := windows.UTF16PtrFromString("Local\\catTVSingleInstance")
+	h, _, err := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(name)))
+	if h == 0 {
+		return true
+	}
+	if err == windows.ERROR_ALREADY_EXISTS {
+		return false
+	}
+	singleInstanceHandle = h
+	return true
+}
+
+const (
+	gwlStyle       = ^uintptr(15) // -16
+	wsPopup        = 0x80000000
+	wsThickFrame   = 0x00040000
+	wsMinimizeBox  = 0x00020000
+	wsMaximizeBox  = 0x00010000
+	wsSysMenu      = 0x00080000
+	wsClipChildren = 0x02000000
+	wsClipSiblings = 0x04000000
+	wsVisible      = 0x10000000
+
+	swShow     = 5
+	swMinimize = 6
+
+	swpNoSize      = 0x0001
+	swpNoMove      = 0x0002
+	swpNoZOrder    = 0x0004
+	swpNoActivate  = 0x0010
+	swpFrameChange = 0x0020
+	swpShowWindow  = 0x0040
+
+	monitorDefaultToNearest = 2
+	wmNCLButtonDown         = 0x00A1
+	htCaption               = 2
+
+	gwlpWndProc    = ^uintptr(3) // -4
+	wmNCCalcSize   = 0x0083
+	wmEraseBkgnd   = 0x0014
+	dwmwaCorner    = 33
+	dwmwaBorder    = 34
+	dwmColorNone   = 0xFFFFFFFE
+	hwndTopmost    = ^uintptr(0) // (HWND)-1
+	hwndNotTopmost = ^uintptr(1) // (HWND)-2
+)
+
+// framelessProc makes the client area cover the whole window (no white DWM
+// frame around the page) while WS_THICKFRAME still provides resize borders.
+var prevWndProc uintptr
+
+func framelessProc(hwnd, msg, wp, lp uintptr) uintptr {
+	switch msg {
+	case wmNCCalcSize:
+		if wp != 0 {
+			return 0
+		}
+	case wmEraseBkgnd:
+		return 1
+	}
+	r, _, _ := procCallWindowProcW.Call(prevWndProc, hwnd, msg, wp, lp)
+	return r
+}
+
+type rect struct{ Left, Top, Right, Bottom int32 }
+
+func (r rect) width() int32  { return r.Right - r.Left }
+func (r rect) height() int32 { return r.Bottom - r.Top }
+
+type monitorInfo struct {
+	CbSize    uint32
+	RcMonitor rect
+	RcWork    rect
+	DwFlags   uint32
+}
+
+type point struct{ X, Y int32 }
+
+// winCtrl implements server.WindowController on top of a frameless WebView2 window.
+type winCtrl struct {
+	wv     webview2.WebView
+	hwnd   uintptr
+	style  uintptr
+	frame  rect
+	isMax  bool
+	isFull bool
+	isMini bool
+}
+
+func newWinCtrl(wv webview2.WebView) *winCtrl {
+	c := &winCtrl{wv: wv, hwnd: uintptr(wv.Window())}
+	c.style = wsPopup | wsThickFrame | wsMinimizeBox | wsMaximizeBox | wsSysMenu | wsClipChildren | wsClipSiblings | wsVisible
+	_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, c.style)
+	// Subclass the window so WM_NCCALCSIZE reports zero non-client area: the
+	// page then fills the entire window and no frame/background strip (the
+	// white line above the titlebar) can show through.
+	wndProc := syscall.NewCallback(framelessProc)
+	if old, _, _ := procSetWindowLongPtr.Call(c.hwnd, gwlpWndProc, wndProc); old != 0 {
+		prevWndProc = old
+	}
+	_, _, _ = procSetWindowPos.Call(c.hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpFrameChange|swpShowWindow)
+	// Windows 11 rounded corners (ignored on Windows 10) and no outer border line.
+	pref := int32(2)
+	_, _, _ = procDwmSetAttr.Call(c.hwnd, dwmwaCorner, uintptr(unsafe.Pointer(&pref)), 4)
+	none := int32(-2) // DWMWA_COLOR_NONE (0xFFFFFFFE)
+	_, _, _ = procDwmSetAttr.Call(c.hwnd, dwmwaBorder, uintptr(unsafe.Pointer(&none)), 4)
+	c.saveFrame()
+	return c
+}
+
+func (c *winCtrl) call(fn func()) {
+	done := make(chan struct{})
+	c.wv.Dispatch(func() {
+		fn()
+		close(done)
+	})
+	select {
+	case <-done:
+	case <-time.After(900 * time.Millisecond):
+	}
+}
+
+func (c *winCtrl) currentRect() rect {
+	var r rect
+	_, _, _ = procGetWindowRect.Call(c.hwnd, uintptr(unsafe.Pointer(&r)))
+	return r
+}
+
+func (c *winCtrl) saveFrame() {
+	if r := c.currentRect(); r.width() > 100 && r.height() > 100 {
+		c.frame = r
+	}
+}
+
+func (c *winCtrl) monitor(work bool) (rect, bool) {
+	hm, _, _ := procMonitorFromWin.Call(c.hwnd, monitorDefaultToNearest)
+	mi := monitorInfo{CbSize: uint32(unsafe.Sizeof(monitorInfo{}))}
+	ok, _, _ := procGetMonitorInfo.Call(hm, uintptr(unsafe.Pointer(&mi)))
+	if ok == 0 {
+		return rect{}, false
+	}
+	if work {
+		return mi.RcWork, true
+	}
+	return mi.RcMonitor, true
+}
+
+func (c *winCtrl) place(r rect, flags uintptr) {
+	_, _, _ = procSetWindowPos.Call(c.hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.width()), uintptr(r.height()), flags)
+}
+
+func (c *winCtrl) Minimize() {
+	c.call(func() { _, _, _ = procShowWindow.Call(c.hwnd, swMinimize) })
+}
+
+func (c *winCtrl) ToggleMaximize() bool {
+	out := false
+	c.call(func() {
+		if c.isFull || c.isMini {
+			out = false
+			return
+		}
+		if c.isMax {
+			c.isMax = false
+			c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
+		} else {
+			if r := c.currentRect(); r.width() > 100 && r.height() > 100 {
+				c.frame = r
+			}
+			if work, ok := c.monitor(true); ok {
+				c.isMax = true
+				c.place(work, swpNoZOrder|swpFrameChange|swpShowWindow)
+			}
+		}
+		out = c.isMax
+	})
+	return out
+}
+
+func (c *winCtrl) Maximized() bool {
+	out := false
+	c.call(func() { out = c.isMax })
+	return out
+}
+
+func (c *winCtrl) Fullscreen() bool {
+	out := false
+	c.call(func() { out = c.isFull })
+	return out
+}
+
+// ToggleMini switches between the normal window and a compact always-on-top
+// thumbnail window placed in the bottom-right corner of the work area. The
+// page receives /api/window/mini and switches to its compact player layout.
+func (c *winCtrl) ToggleMini() bool {
+	out := false
+	c.call(func() {
+		if c.isMini {
+			_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate)
+			c.isMini = false
+			c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
+			_, _, _ = procSetForeground.Call(c.hwnd)
+			_, _, _ = procSetFocus.Call(c.hwnd)
+		} else {
+			if c.isFull {
+				_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate)
+				c.isFull = false
+				_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, c.style)
+			}
+			c.isMax = false
+			if r := c.currentRect(); r.width() > 100 && r.height() > 100 {
+				c.frame = r
+			}
+			if work, ok := c.monitor(true); ok {
+				w, h := int32(460), int32(272)
+				margin := int32(28)
+				x, y := work.Right-w-margin, work.Bottom-h-margin
+				if x < work.Left {
+					x = work.Left
+				}
+				if y < work.Top {
+					y = work.Top
+				}
+				c.isMini = true
+				_, _, _ = procSetWindowPos.Call(c.hwnd, hwndTopmost, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpShowWindow)
+				_, _, _ = procSetForeground.Call(c.hwnd)
+				_, _, _ = procSetFocus.Call(c.hwnd)
+			}
+		}
+		out = c.isMini
+	})
+	return out
+}
+
+func (c *winCtrl) Mini() bool {
+	out := false
+	c.call(func() { out = c.isMini })
+	return out
+}
+
+func (c *winCtrl) ToggleFullscreen() bool {
+	out := false
+	c.call(func() {
+		if c.isMini {
+			// Snap back to the normal window before attempting fullscreen.
+			_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate)
+			c.isMini = false
+			c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
+		}
+		if c.isFull {
+			// Leave topmost first so the restored window can sit under others.
+			_, _, _ = procSetWindowPos.Call(c.hwnd, hwndNotTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate)
+			c.isFull = false
+			_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, c.style)
+			c.place(c.frame, swpNoZOrder|swpFrameChange|swpShowWindow)
+			_, _, _ = procSetForeground.Call(c.hwnd)
+			_, _, _ = procSetFocus.Call(c.hwnd)
+		} else {
+			if !c.isMax {
+				if r := c.currentRect(); r.width() > 100 && r.height() > 100 {
+					c.frame = r
+				}
+			}
+			if mon, ok := c.monitor(false); ok {
+				c.isFull = true
+				c.isMax = false
+				fullStyle := uintptr(wsPopup | wsVisible | wsClipChildren | wsClipSiblings)
+				_, _, _ = procSetWindowLongPtr.Call(c.hwnd, gwlStyle, fullStyle)
+				c.place(mon, swpNoZOrder|swpFrameChange|swpShowWindow)
+				// Own the foreground so keyboard shortcuts keep reaching the
+				// page while fullscreen (otherwise Esc/F appear dead).
+				_, _, _ = procSetWindowPos.Call(c.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+				_, _, _ = procSetForeground.Call(c.hwnd)
+				_, _, _ = procSetFocus.Call(c.hwnd)
+			}
+		}
+		out = c.isFull
+	})
+	return out
+}
+
+func (c *winCtrl) StartDrag() {
+	// SDK docs: ReleaseCapture + WM_NCLBUTTONDOWN(HTCAPTION) hands the drag to
+	// the window manager; this blocks until the user releases the mouse.
+	_, _, _ = procReleaseCapture.Call()
+	_, _, _ = procSendMessageW.Call(c.hwnd, wmNCLButtonDown, htCaption, 0)
+}
+
+func (c *winCtrl) Close() {
+	c.wv.Dispatch(func() { c.wv.Destroy() })
+}
+
+func messageBox(title, text string) {
+	t, _ := windows.UTF16PtrFromString(title)
+	m, _ := windows.UTF16PtrFromString(text)
+	_, _, _ = procMessageBoxW.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), 0x10)
+}
+
+func webView2Version() string {
+	for _, key := range []string{
+		`SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`,
+		`SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`,
+	} {
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE, key, registry.QUERY_VALUE)
+		if err == nil {
+			v, _, verr := k.GetStringValue("pv")
+			_ = k.Close()
+			if verr == nil && v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func main() {
+	runtime.LockOSThread()
+	// Keep the resident footprint low and predictable: soft 64 MiB Go heap
+	// ceiling and a slightly more eager GC. The heavy lifting (decoding,
+	// rendering) happens in WebView2, so the Go side stays tiny.
+	debug.SetMemoryLimit(64 << 20)
+	debug.SetGCPercent(45)
+	var (
+		serve   = flag.Bool("serve", false, "run headless local server without a window")
+		addr    = flag.String("addr", "", "listen address, e.g. 127.0.0.1:8799 (default: random free port)")
+		token   = flag.String("token", "", "fixed session token (testing only)")
+		debug   = flag.Bool("debug", false, "enable WebView2 devtools and context menu")
+		dataDir = flag.String("data-dir", "", "override data directory")
+		logFile = flag.String("log", "", "write logs to this file")
+		version = flag.Bool("version", false, "print version and exit")
+	)
+	flag.Parse()
+	if *version {
+		fmt.Println("catTV", appVersion)
+		return
+	}
+	if *logFile != "" {
+		if f, err := os.OpenFile(*logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			defer f.Close()
+			log.SetOutput(io.MultiWriter(f))
+		}
+	}
+	if *dataDir != "" {
+		_ = os.Setenv("MUJIAN_DATA_DIR", *dataDir)
+	}
+	if err := run(*serve, *addr, *token, *debug); err != nil {
+		log.Println("fatal:", err)
+		if !*serve {
+			messageBox("catTV", "启动失败：\n"+err.Error())
+		}
+		os.Exit(1)
+	}
+}
+
+func run(serve bool, addr, token string, debug bool) error {
+	dir := store.ResolveDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		return fmt.Errorf("无法打开数据目录 %s: %w", dir, err)
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          96,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	client := &http.Client{Transport: tr}
+	mgr := source.NewManager(st, client)
+	px := proxy.New(st.CacheDir("images"))
+	sub := subtitle.NewService(client, st.CacheDir("subtitles"))
+	dm := danmaku.New(client, st.CacheDir("danmaku"), dir)
+	srv := server.New(st, mgr, px, sub, dm, server.Options{Version: appVersion, Token: token})
+
+	if _, err := srv.Start(addr); err != nil {
+		return fmt.Errorf("无法启动本地服务: %w", err)
+	}
+	// Pull the bundled VOD/live pack in the background on first launch or when
+	// the pack version changes; the UI polls /api/presets/status and refreshes.
+	mgr.AutoSyncPresets()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
+	}()
+
+	if serve {
+		log.Printf("catTV %s headless on %s", appVersion, srv.Addr())
+		fmt.Printf("MUJIAN_URL=%s\nMUJIAN_TOKEN=%s\n", srv.URL(false), srv.Token())
+		os.Stdout.Sync()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		<-ctx.Done()
+		return nil
+	}
+
+	if !acquireSingleInstance() {
+		messageBox("catTV", "catTV已经在运行。\n请在任务栏中切换到已打开的窗口。")
+		return nil
+	}
+
+	// Allow autoplay after explicit user action and avoid throttling audio when
+	// the window is in the background. Must be set before WebView2 starts.
+	args := []string{"--autoplay-policy=no-user-gesture-required", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"}
+	if prev := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"); prev != "" {
+		args = append(args, prev)
+	}
+	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", strings.Join(args, " "))
+
+	dataPath := filepath.Join(dir, "webview2")
+	if base, err := os.UserCacheDir(); err == nil && base != "" && os.Getenv("MUJIAN_DATA_DIR") == "" && os.Getenv("CATTV_DATA_DIR") == "" {
+		dataPath = filepath.Join(base, "catTV", "WebView2")
+	}
+	_ = os.MkdirAll(dataPath, 0o755)
+
+	wv := webview2.NewWithOptions(webview2.WebViewOptions{
+		Debug:     debug,
+		AutoFocus: true,
+		DataPath:  dataPath,
+		WindowOptions: webview2.WindowOptions{
+			Title: "catTV", Width: 1380, Height: 880, Center: true,
+		},
+	})
+	if wv == nil {
+		return fmt.Errorf("WebView2 初始化失败。请安装 Microsoft Edge WebView2 Runtime 后重试")
+	}
+	ctrl := newWinCtrl(wv)
+	srv.SetWindow(ctrl, webView2Version())
+	wv.Navigate(srv.URL(true))
+	// If WebView2 fails to start, go-webview2 waits forever in its message
+	// loop and the user only sees an empty window. Watch for the first request
+	// and show an actionable message instead of hanging silently.
+	go func() {
+		time.Sleep(15 * time.Second)
+		if !srv.Alive() {
+			messageBox("catTV · WebView2", "页面没有响应。请安装或修复 Microsoft Edge WebView2 Runtime，关闭其它占用同一数据目录的窗口后重试；如果仍不行，可运行 `catTV-1.0.0-windows-x64.exe --serve` 用浏览器访问。")
+			os.Exit(1)
+		}
+	}()
+	wv.Run()
+	return nil
+}
