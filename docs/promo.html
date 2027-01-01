@@ -1,0 +1,1251 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>catTV · 宣传动画</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #F5EEE4; overflow: hidden;
+    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif; }
+  #wrap { position: absolute; inset: 0 0 64px 0; display: flex; align-items: center; justify-content: center; background: #060505; }
+  canvas { display: block; background: #0B0908; border-radius: 10px; box-shadow: 0 30px 80px rgba(0, 0, 0, .65); }
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; height: 64px; display: flex; align-items: center; gap: 10px;
+    padding: 0 16px; background: #11100F; border-top: 1px solid rgba(255, 255, 255, .08); box-sizing: border-box; font-size: 13px; }
+  .pbtn { height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid rgba(255, 246, 232, .16);
+    background: rgba(255, 255, 255, .06); color: #F5EEE4; font-size: 13px; font-weight: 600; cursor: pointer; font-family: inherit; }
+  .pbtn:hover { background: rgba(255, 255, 255, .12); }
+  .pbtn.primary { background: #F3A651; color: #1C1206; border-color: transparent; }
+  .pbtn.primary:hover { background: #F6B56A; }
+  .pbtn.rec { background: rgba(230, 128, 96, .2); border-color: rgba(230, 128, 96, .55); color: #F8C0A9; }
+  .pbtn.on { background: rgba(243, 166, 81, .22); border-color: rgba(243, 166, 81, .55); color: #FFD9AE; }
+  .ptime { font-variant-numeric: tabular-nums; color: rgba(245, 238, 228, .72); margin-left: 6px; }
+  .spacer { flex: 1; }
+  .hint { color: rgba(245, 238, 228, .42); font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1920" height="1080"></canvas></div>
+<div id="bar">
+  <button id="btnPlay" class="pbtn primary">▶ 播放</button>
+  <button id="btnReplay" class="pbtn">↺ 重播</button>
+  <span id="time" class="ptime">00:00 / 00:56</span>
+  <span class="spacer"></span>
+  <span class="hint">空格 播放/暂停 · R 重播 · F 全屏</span>
+  <button id="btnSound" class="pbtn on">音效：开</button>
+  <button id="btnRec" class="pbtn rec">⏺ 录制 WebM</button>
+  <button id="btnFs" class="pbtn">⛶ 全屏</button>
+</div>
+<script>
+'use strict';
+/* =========================================================================
+   catTV 宣传动画 —— 单文件 Canvas 2D，1920×1080，56 秒，30fps。
+   打开即可预览；点「录制 WebM」自动从头播放并按 1920×1080 画布流录成视频。
+   ========================================================================= */
+const CV = document.getElementById('cv');
+const ctx = CV.getContext('2d');
+const W = 1920, H = 1080, FPS = 30, DURATION = 56.0;
+
+/* ---------------- 基础工具 ---------------- */
+const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const easeOutCubic = t => { t = clamp(t); return 1 - Math.pow(1 - t, 3); };
+const easeInCubic = t => { t = clamp(t); return t * t * t; };
+const easeInOutCubic = t => { t = clamp(t); return t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; };
+const easeOutQuint = t => { t = clamp(t); return 1 - Math.pow(1 - t, 5); };
+const easeOutBack = (t, s = 1.7) => { t = clamp(t); const c3 = s + 1; return 1 + c3 * Math.pow(t - 1, 3) + s * Math.pow(t - 1, 2); };
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const appear = (t, delay, dur, ease = easeOutCubic) => ease(seg(t, delay, delay + dur));
+const pad2 = n => (n < 10 ? '0' : '') + n;
+const fmtTime = s => pad2(Math.floor(s / 60)) + ':' + pad2(Math.floor(s % 60));
+
+const FONT = '"Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Source Han Sans SC", sans-serif';
+const FONT_MONO = '"Cascadia Mono", "Consolas", "SFMono-Regular", "Menlo", monospace';
+
+let _seed = 20270101;
+function rnd() { _seed = (_seed * 1664525 + 1013904223) >>> 0; return _seed / 4294967296; }
+
+const STARS = Array.from({ length: 74 }, () => ({ x: rnd() * W, y: rnd() * H * 0.62, r: 0.6 + rnd() * 1.5, a: 0.22 + rnd() * 0.55, ph: rnd() * 6.28 }));
+const DUST = Array.from({ length: 44 }, () => ({ x: rnd() * W, y: rnd() * H, r: 1 + rnd() * 2.2, sp: 0.2 + rnd() * 0.6, ph: rnd() * 6.28, a: 0.10 + rnd() * 0.26 }));
+const GRAIN = [];
+for (let k = 0; k < 3; k++) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'); const im = g.createImageData(256, 256);
+  for (let i = 0; i < 256 * 256; i++) { const v = (rnd() * 255) | 0; im.data[i * 4] = v; im.data[i * 4 + 1] = v; im.data[i * 4 + 2] = v; im.data[i * 4 + 3] = 20; }
+  g.putImageData(im, 0, 0); GRAIN.push(c);
+}
+const GRAIN_PAT = GRAIN.map(c => ctx.createPattern(c, 'repeat'));
+
+/* ---------------- 绘制小工具 ---------------- */
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, Math.max(0, Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2))); }
+function A(a, fn) { if (a <= 0.002) return; ctx.save(); ctx.globalAlpha *= clamp(a); fn(); ctx.restore(); }
+
+function txt(str, x, y, o = {}) {
+  const { size = 48, weight = 700, color = '#FBF4E9', alpha = 1, align = 'center', baseline = 'middle', font = FONT, spacing = 0, shadow = 0 } = o;
+  if (alpha <= 0.002 || !str) return;
+  ctx.save();
+  ctx.globalAlpha *= clamp(alpha);
+  ctx.font = weight + ' ' + size + 'px ' + font;
+  ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = baseline;
+  if (spacing) { try { ctx.letterSpacing = spacing + 'px'; } catch (e) {} }
+  if (shadow) { ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = shadow; ctx.shadowOffsetY = shadow * 0.25; }
+  ctx.fillText(str, x, y);
+  ctx.restore();
+}
+
+function measure(str, size, weight = 700, font = FONT) {
+  ctx.save(); ctx.font = weight + ' ' + size + 'px ' + font; const w = ctx.measureText(str).width; ctx.restore(); return w;
+}
+
+function glass(x, y, w, h, r, o = {}) {
+  const { fill = 'rgba(26,21,17,.74)', border = 'rgba(255,255,255,.15)', shadow = 30, hi = true, line = 1.5 } = o;
+  ctx.save();
+  if (shadow) { ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = shadow; ctx.shadowOffsetY = shadow * 0.35; }
+  rr(x, y, w, h, r); ctx.fillStyle = fill; ctx.fill();
+  ctx.restore();
+  ctx.save(); ctx.lineWidth = line; ctx.strokeStyle = border; rr(x, y, w, h, r); ctx.stroke();
+  if (hi) { ctx.lineWidth = 1.2; ctx.strokeStyle = 'rgba(255,255,255,.09)'; rr(x + 2, y + 2, w - 4, h - 4, Math.max(0, r - 2)); ctx.stroke(); }
+  ctx.restore();
+}
+
+function pill(cx, cy, text, o = {}) {
+  const { size = 26, padX = 26, h = 54, weight = 600, color = '#F5EEE4', fill = 'rgba(255,255,255,.06)', border = 'rgba(255,255,255,.16)', alpha = 1, dy = 0, iconName = '', iconColor = '' } = o;
+  if (alpha <= 0.002) return 0;
+  const tw = measure(text, size, weight);
+  const iw = iconName ? size + 10 : 0;
+  const w = tw + padX * 2 + iw;
+  ctx.save(); ctx.globalAlpha *= clamp(alpha);
+  glass(cx - w / 2, cy - h / 2 + dy, w, h, h / 2, { fill, border, shadow: 14, hi: false });
+  if (iconName) icon(iconName, cx - w / 2 + padX + size * 0.42, cy + dy, size * 0.92, iconColor || color);
+  txt(text, cx + iw / 2, cy + dy + 1, { size, weight, color, align: 'center' });
+  ctx.restore();
+  return w;
+}
+
+function icon(name, cx, cy, s, color = '#F5EEE4', lw = 1.8) {
+  const c = ctx; c.save(); c.translate(cx, cy); const k = s / 24; c.scale(k, k);
+  c.strokeStyle = color; c.fillStyle = color; c.lineWidth = lw; c.lineCap = 'round'; c.lineJoin = 'round';
+  const R = (x, y, w, h, r) => { c.beginPath(); c.roundRect(x, y, w, h, r); };
+  switch (name) {
+    case 'play': c.beginPath(); c.moveTo(8, 5.2); c.lineTo(19.2, 12); c.lineTo(8, 18.8); c.closePath(); c.fill(); break;
+    case 'pause': R(6.2, 5, 4, 14, 1.2); c.fill(); R(13.8, 5, 4, 14, 1.2); c.fill(); break;
+    case 'prev': c.beginPath(); c.moveTo(19, 5.2); c.lineTo(8.2, 12); c.lineTo(19, 18.8); c.closePath(); c.fill(); c.beginPath(); c.moveTo(5, 5); c.lineTo(5, 19); c.stroke(); break;
+    case 'next': c.beginPath(); c.moveTo(5, 5.2); c.lineTo(15.8, 12); c.lineTo(5, 18.8); c.closePath(); c.fill(); c.beginPath(); c.moveTo(19, 5); c.lineTo(19, 19); c.stroke(); break;
+    case 'message': R(3.6, 5.4, 16.8, 12.2, 3.4); c.stroke(); c.beginPath(); c.moveTo(8.5, 17.4); c.lineTo(7.2, 21); c.lineTo(12.4, 17.4); c.stroke(); c.beginPath(); c.moveTo(7.6, 10.6); c.lineTo(16.4, 10.6); c.moveTo(7.6, 14); c.lineTo(13.2, 14); c.stroke(); break;
+    case 'captions': R(3.4, 5.2, 17.2, 13.6, 3); c.stroke(); c.beginPath(); c.moveTo(7.2, 10.8); c.lineTo(11.4, 10.8); c.moveTo(13.2, 10.8); c.lineTo(16.8, 10.8); c.moveTo(7.2, 14.4); c.lineTo(13.4, 14.4); c.stroke(); break;
+    case 'list': c.beginPath(); c.moveTo(8.6, 6.4); c.lineTo(20, 6.4); c.moveTo(8.6, 12); c.lineTo(20, 12); c.moveTo(8.6, 17.6); c.lineTo(20, 17.6); c.stroke(); for (const yy of [6.4, 12, 17.6]) { c.beginPath(); c.arc(4.6, yy, 1.25, 0, 7); c.fill(); } break;
+    case 'layers': c.beginPath(); c.moveTo(12, 3.4); c.lineTo(21, 8.2); c.lineTo(12, 13); c.lineTo(3, 8.2); c.closePath(); c.stroke(); c.beginPath(); c.moveTo(3, 12.4); c.lineTo(12, 17.2); c.lineTo(21, 12.4); c.moveTo(3, 16.4); c.lineTo(12, 21.2); c.lineTo(21, 16.4); c.stroke(); break;
+    case 'volume': c.beginPath(); c.moveTo(4, 9.6); c.lineTo(7.6, 9.6); c.lineTo(12, 6); c.lineTo(12, 18); c.lineTo(7.6, 14.4); c.lineTo(4, 14.4); c.closePath(); c.fill(); c.beginPath(); c.arc(12.6, 12, 5.4, -0.9, 0.9); c.stroke(); c.beginPath(); c.arc(12.6, 12, 9, -0.75, 0.75); c.stroke(); break;
+    case 'pin': c.beginPath(); c.moveTo(12, 3.4); c.lineTo(12, 6.6); c.stroke(); c.beginPath(); c.moveTo(8.4, 6.8); c.lineTo(15.6, 6.8); c.lineTo(17.4, 12); c.lineTo(6.6, 12); c.closePath(); c.stroke(); c.beginPath(); c.moveTo(12, 12.2); c.lineTo(12, 20.6); c.stroke(); break;
+    case 'lock': R(5.4, 10.6, 13.2, 9.8, 2.4); c.stroke(); c.beginPath(); c.moveTo(8.4, 10.6); c.lineTo(8.4, 8.2); c.arc(12, 8.2, 3.6, Math.PI, 0); c.lineTo(15.6, 10.6); c.stroke(); c.beginPath(); c.arc(12, 15.4, 1.2, 0, 7); c.fill(); break;
+    case 'pip': R(3.4, 5.4, 17.2, 13.2, 3); c.stroke(); R(12.2, 11.2, 6.6, 5.2, 1.3); c.fill(); break;
+    case 'full': c.beginPath(); c.moveTo(4, 9); c.lineTo(4, 4); c.lineTo(9, 4); c.moveTo(15, 4); c.lineTo(20, 4); c.lineTo(20, 9); c.moveTo(20, 15); c.lineTo(20, 20); c.lineTo(15, 20); c.moveTo(9, 20); c.lineTo(4, 20); c.lineTo(4, 15); c.stroke(); break;
+    case 'check': c.beginPath(); c.moveTo(5, 12.5); c.lineTo(9.6, 17); c.lineTo(19, 7.4); c.stroke(); break;
+    case 'search': c.beginPath(); c.arc(11, 11, 6.6, 0, 7); c.stroke(); c.beginPath(); c.moveTo(16, 16); c.lineTo(20.4, 20.4); c.stroke(); break;
+    case 'spark': c.beginPath(); c.moveTo(12, 3); c.lineTo(14, 10); c.lineTo(21, 12); c.lineTo(14, 14); c.lineTo(12, 21); c.lineTo(10, 14); c.lineTo(3, 12); c.lineTo(10, 10); c.closePath(); c.fill(); break;
+    case 'home': c.beginPath(); c.moveTo(3.4, 11); c.lineTo(12, 3.4); c.lineTo(20.6, 11); c.moveTo(5.8, 9.8); c.lineTo(5.8, 20.4); c.lineTo(18.2, 20.4); c.lineTo(18.2, 9.8); c.stroke(); break;
+    case 'compass': c.beginPath(); c.arc(12, 12, 8.6, 0, 7); c.stroke(); c.beginPath(); c.moveTo(15.4, 8.6); c.lineTo(13.2, 13.2); c.lineTo(8.6, 15.4); c.lineTo(10.8, 10.8); c.closePath(); c.stroke(); break;
+    case 'trophy': c.beginPath(); c.moveTo(7, 4); c.lineTo(17, 4); c.lineTo(16.2, 11); c.quadraticCurveTo(12, 15.4, 7.8, 11); c.closePath(); c.stroke(); c.beginPath(); c.moveTo(7.4, 5.6); c.lineTo(3.6, 5.6); c.lineTo(4.4, 9.4); c.lineTo(6.8, 10.4); c.moveTo(16.6, 5.6); c.lineTo(20.4, 5.6); c.lineTo(19.6, 9.4); c.lineTo(17.2, 10.4); c.moveTo(12, 14); c.lineTo(12, 19.4); c.moveTo(7.4, 20.4); c.lineTo(16.6, 20.4); c.stroke(); break;
+    case 'bookmark': c.beginPath(); c.moveTo(6.2, 3.6); c.lineTo(17.8, 3.6); c.lineTo(17.8, 20.6); c.lineTo(12, 16.8); c.lineTo(6.2, 20.6); c.closePath(); c.stroke(); break;
+    case 'tv': R(3.2, 6.6, 17.6, 12.4, 2.6); c.stroke(); c.beginPath(); c.moveTo(8.2, 3); c.lineTo(12, 6.8); c.lineTo(15.8, 3); c.stroke(); break;
+    case 'sliders': c.beginPath(); c.moveTo(4, 6.4); c.lineTo(10, 6.4); c.moveTo(14, 6.4); c.lineTo(20, 6.4); c.moveTo(4, 12); c.lineTo(4.5, 12); c.moveTo(8.5, 12); c.lineTo(20, 12); c.moveTo(4, 17.6); c.lineTo(12, 17.6); c.moveTo(16, 17.6); c.lineTo(20, 17.6); c.stroke(); c.beginPath(); c.arc(12, 6.4, 2, 0, 7); c.arc(6.5, 12, 2, 0, 7); c.arc(14, 17.6, 2, 0, 7); c.stroke(); break;
+    case 'monitor': R(3, 4.6, 18, 12.4, 2.6); c.stroke(); c.beginPath(); c.moveTo(9, 20); c.lineTo(15, 20); c.moveTo(12, 17); c.lineTo(12, 20); c.stroke(); break;
+    case 'phone': R(7, 2.8, 10, 18.4, 2.6); c.stroke(); c.beginPath(); c.moveTo(10.6, 18); c.lineTo(13.4, 18); c.stroke(); break;
+    case 'terminal': R(3, 4.6, 18, 14.8, 2.6); c.stroke(); c.beginPath(); c.moveTo(7.4, 10); c.lineTo(10.4, 12.6); c.lineTo(7.4, 15.2); c.moveTo(12.4, 15.2); c.lineTo(16.6, 15.2); c.stroke(); break;
+  }
+  c.restore();
+}
+
+/* ---------------- 品牌小猫 ---------------- */
+function drawCatMark(cx, cy, s, o = {}) {
+  const { glow = 0, alpha = 1, pop = 1 } = o;
+  if (alpha <= 0.002) return;
+  ctx.save();
+  ctx.globalAlpha *= clamp(alpha);
+  if (glow) {
+    ctx.save(); ctx.globalCompositeOperation = 'lighter';
+    const g = ctx.createRadialGradient(cx, cy, s * 0.2, cx, cy, s * 1.25);
+    g.addColorStop(0, 'rgba(243,166,81,' + (0.30 * glow) + ')');
+    g.addColorStop(0.55, 'rgba(230,128,96,' + (0.12 * glow) + ')');
+    g.addColorStop(1, 'rgba(230,128,96,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, s * 1.25, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  ctx.translate(cx, cy); ctx.scale(pop, pop); ctx.translate(-s / 2, -s / 2);
+  const k = s / 64; ctx.scale(k, k);
+  rr(0, 0, 64, 64, 15); ctx.fillStyle = '#17110C'; ctx.fill();
+  ctx.lineWidth = 1.4; ctx.strokeStyle = 'rgba(243,166,81,.34)'; rr(0.7, 0.7, 62.6, 62.6, 14.3); ctx.stroke();
+  // whiskers
+  ctx.strokeStyle = '#F3A651'; ctx.lineWidth = 1.8; ctx.lineCap = 'round'; ctx.globalAlpha *= 0.9;
+  ctx.beginPath();
+  ctx.moveTo(10.5, 35.5); ctx.lineTo(3, 33);
+  ctx.moveTo(10.5, 40.5); ctx.lineTo(2.5, 41);
+  ctx.moveTo(10.5, 45.5); ctx.lineTo(3.5, 49);
+  ctx.moveTo(53.5, 35.5); ctx.lineTo(61, 33);
+  ctx.moveTo(53.5, 40.5); ctx.lineTo(61.5, 41);
+  ctx.moveTo(53.5, 45.5); ctx.lineTo(60.5, 49);
+  ctx.stroke();
+  ctx.globalAlpha /= 0.9;
+  // ears
+  ctx.fillStyle = '#F2A75E'; ctx.strokeStyle = '#F2A75E'; ctx.lineWidth = 2.6; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(17.5, 25.5); ctx.lineTo(16, 10.5); ctx.lineTo(28, 19.5); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(46.5, 25.5); ctx.lineTo(48, 10.5); ctx.lineTo(36, 19.5); ctx.closePath(); ctx.fill(); ctx.stroke();
+  // face
+  rr(11.5, 20, 41, 34, 14); ctx.fill();
+  // screen
+  rr(19, 26.5, 26, 21, 7); ctx.fillStyle = '#1A120B'; ctx.fill();
+  // play triangle
+  const pul = 1 + 0.05 * Math.sin((o.t || 0) * 3.2);
+  ctx.save(); ctx.translate(33.4, 37); ctx.scale(pul, pul); ctx.translate(-33.4, -37);
+  ctx.fillStyle = '#FFC680'; ctx.strokeStyle = '#FFC680'; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.moveTo(29, 32); ctx.lineTo(38.5, 37); ctx.lineTo(29, 42); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.restore();
+  ctx.restore();
+}
+
+/* ---------------- 背景 ---------------- */
+const BLOBS = [
+  { cx: 0.08, cy: 0.10, r: 780, col: '255,148,62', a: 0.20, sp: 0.09, ph: 0.0 },
+  { cx: 0.92, cy: 0.14, r: 700, col: '64,142,190', a: 0.16, sp: 0.08, ph: 1.3 },
+  { cx: 0.88, cy: 0.94, r: 740, col: '206,92,58', a: 0.16, sp: 0.07, ph: 2.1 },
+  { cx: 0.08, cy: 0.90, r: 660, col: '118,92,200', a: 0.14, sp: 0.09, ph: 3.4 },
+];
+function drawBackdrop(t) {
+  const bg = ctx.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#110D0B'); bg.addColorStop(.55, '#0C0A09'); bg.addColorStop(1, '#0C0B0C');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  for (const b of BLOBS) {
+    const x = W * b.cx + Math.sin(t * b.sp * 2 + b.ph) * 80;
+    const y = H * b.cy + Math.cos(t * b.sp * 1.7 + b.ph) * 60;
+    const r = b.r * (1 + 0.06 * Math.sin(t * 0.5 + b.ph));
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, 'rgba(' + b.col + ',' + b.a + ')');
+    g.addColorStop(.55, 'rgba(' + b.col + ',' + (b.a * 0.42) + ')');
+    g.addColorStop(1, 'rgba(' + b.col + ',0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+  }
+  ctx.restore();
+  // dust
+  ctx.save();
+  for (const d of DUST) {
+    const x = ((d.x + t * d.sp * 26) % (W + 60)) - 30;
+    const y = d.y + Math.sin(t * 0.5 + d.ph) * 18;
+    const a = d.a * (0.55 + 0.45 * Math.sin(t * d.sp * 2 + d.ph));
+    ctx.globalAlpha = a; ctx.fillStyle = '#FFE7C4';
+    ctx.beginPath(); ctx.arc(x, y, d.r, 0, 7); ctx.fill();
+  }
+  ctx.restore();
+  // vignette
+  const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.36, W / 2, H / 2, H * 0.86);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,.55)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  // grain
+  const pi = ((t * 12) | 0) % 3;
+  const ox = ((Math.sin(t * 12.9898) * 43758.5453) % 1) * 256;
+  const oy = ((Math.sin(t * 78.233) * 12543.123) % 1) * 256;
+  ctx.save(); ctx.globalAlpha = 0.55; ctx.fillStyle = GRAIN_PAT[pi];
+  ctx.translate(-Math.abs(ox), -Math.abs(oy)); ctx.fillRect(0, 0, W + 256, H + 256); ctx.restore();
+}
+
+/* =========================================================================
+   Scene 01 · 0.0–5.0 开场：光点 → 小猫 → catTV
+   ========================================================================= */
+function sceneIntro(u, t, total) {
+  const cx = W / 2, cy = 388;
+  // burst glow
+  const burstOut = 1 - appear(u, 1.05, 1.8, easeOutCubic);
+  if (u > 0.1 && burstOut > 0.01) {
+    const r = lerp(50, 620, easeOutCubic(seg(u, 0.12, 1.5)));
+    ctx.save(); ctx.globalCompositeOperation = 'lighter';
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+    g.addColorStop(0, 'rgba(255,196,128,' + (0.34 * burstOut) + ')');
+    g.addColorStop(.5, 'rgba(230,128,96,' + (0.16 * burstOut) + ')');
+    g.addColorStop(1, 'rgba(230,128,96,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.fill(); ctx.restore();
+  }
+  // logo pop
+  const pop = seg(u, 0.42, 1.32);
+  const la = clamp(seg(u, 0.42, 0.9));
+  if (la > 0) {
+    const float = Math.sin(u * 1.25) * 5;
+    const sc = lerp(0.5, 1, easeOutBack(pop, 1.25));
+    drawCatMark(cx, cy + float, 178 * sc, { t: u, alpha: la, glow: 1, pop: 1 });
+  }
+  // wordmark
+  const wa = appear(u, 1.2, 0.65, easeOutCubic);
+  if (wa > 0) {
+    const wy = 548 + lerp(46, 0, appear(u, 1.2, 0.9, easeOutQuint));
+    const sp = lerp(34, 1, appear(u, 1.2, 1.15, easeOutQuint));
+    txt('catTV', cx, wy, { size: 136, weight: 800, color: '#FBF4E9', alpha: wa, spacing: sp, shadow: 26 });
+  }
+  // subtitle
+  const sa = appear(u, 1.8, 0.65);
+  if (sa > 0) {
+    const lw = 76 * easeOutCubic(seg(u, 1.76, 2.5));
+    ctx.save(); ctx.globalAlpha *= sa; ctx.strokeStyle = 'rgba(243,166,81,.72)'; ctx.lineWidth = 2; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(cx - lw - 152, 620); ctx.lineTo(cx - 152, 620); ctx.moveTo(cx + 152, 620); ctx.lineTo(cx + lw + 152, 620); ctx.stroke(); ctx.restore();
+    txt('喵一下，开播', cx, 621, { size: 34, weight: 600, color: '#F4C590', alpha: sa, spacing: 12 });
+  }
+  // tagline
+  const ta = appear(u, 2.55, 0.8);
+  if (ta > 0) txt('轻量  ·  快速  ·  干净的跨平台影视聚合播放器', cx, 772, { size: 26, weight: 400, color: 'rgba(245,238,228,.72)', alpha: ta, spacing: 3 });
+  // floating decorative glass chips
+  const chips = [
+    { x: 420, y: 250, w: 170, h: 58, s: '画质切换', d: 2.2 }, { x: 1480, y: 310, w: 150, h: 58, s: '弹幕', d: 2.45 },
+    { x: 360, y: 760, w: 186, h: 58, s: '迷你小窗', d: 2.7 }, { x: 1500, y: 720, w: 186, h: 58, s: '智能字幕', d: 2.95 },
+  ];
+  for (const c of chips) {
+    const a = appear(u, c.d, 0.6);
+    if (a > 0) A(a, () => {
+      const fy = Math.sin(u * 1.4 + c.x) * 8;
+      glass(c.x - c.w / 2, c.y + fy - c.h / 2, c.w, c.h, 16, { fill: 'rgba(26,21,17,.6)', border: 'rgba(255,255,255,.13)', shadow: 20 });
+      txt(c.s, c.x, c.y + fy + 1, { size: 20, weight: 600, color: 'rgba(245,238,228,.82)' });
+    });
+  }
+}
+
+/* =========================================================================
+   Scene 02 · 5.0–10.5 标语 + 三个胶囊
+   ========================================================================= */
+function typo(str, cx, y, size, color, u, o = {}) {
+  const { stagger = 0.036, dur = 0.42, weight = 800, font = FONT, rise = 28, alpha = 1 } = o;
+  if (alpha <= 0.002) return;
+  ctx.save();
+  ctx.font = weight + ' ' + size + 'px ' + font;
+  const chars = [...str];
+  const widths = chars.map(ch => ctx.measureText(ch).width);
+  const total = widths.reduce((a, b) => a + b, 0);
+  let x = cx - total / 2;
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  chars.forEach((ch, i) => {
+    const a = easeOutCubic(clamp((u - i * stagger) / dur));
+    if (a > 0.002) {
+      ctx.save(); ctx.globalAlpha *= a * alpha; ctx.fillStyle = color;
+      ctx.fillText(ch, x, y + (1 - a) * rise);
+      ctx.restore();
+    }
+    x += widths[i];
+  });
+  ctx.restore();
+}
+
+function sceneTagline(u, t, total) {
+  const cx = W / 2;
+  // eyebrow
+  const ea = appear(u, 0.1, 0.6);
+  if (ea > 0) {
+    txt('为什么是 catTV', cx, 250, { size: 25, weight: 600, color: '#F3A651', alpha: ea, spacing: 5 });
+    ctx.save(); ctx.globalAlpha *= ea * 0.5; ctx.strokeStyle = 'rgba(243,166,81,.6)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(cx - 150, 286); ctx.lineTo(cx + 150, 286); ctx.stroke(); ctx.restore();
+  }
+  // line 1
+  typo('把所有好片源，', cx, 430, 92, '#FBF4E9', u - 0.28, { stagger: 0.04, dur: 0.45 });
+  // line 2 (amber, with 「小猫」 emphasized by a soft underline glow)
+  typo('收进一只小猫的放映厅', cx, 562, 92, '#F3B06A', u - 0.86, { stagger: 0.04, dur: 0.45 });
+  const ul = appear(u, 1.9, 0.7, easeOutCubic);
+  if (ul > 0) {
+    const uw = 940 * ul;
+    ctx.save(); ctx.globalAlpha *= 0.55; ctx.strokeStyle = 'rgba(243,166,81,.8)'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(cx - uw / 2, 640); ctx.lineTo(cx + uw / 2, 640); ctx.stroke(); ctx.restore();
+  }
+  // pills
+  const py = 748;
+  const items = [
+    { s: '8 个精挑片源', w: 250, d: 2.45, ic: 'layers' },
+    { s: '直播 · 弹幕 · 字幕', w: 270, d: 2.7, ic: 'message' },
+    { s: 'Windows · Android · Linux', w: 330, d: 2.95, ic: 'monitor' },
+  ];
+  const gap = 22;
+  const totalW = items.reduce((a, b) => a + b.w, 0) + gap * (items.length - 1);
+  let px = cx - totalW / 2;
+  for (const it of items) {
+    const a = appear(u, it.d, 0.55);
+    if (a > 0) {
+      const dy = lerp(18, 0, a);
+      A(a, () => {
+        glass(px, py - 27 + dy, it.w, 54, 27, { fill: 'rgba(255,255,255,.06)', border: 'rgba(255,255,255,.16)', shadow: 14, hi: false });
+        icon(it.ic, px + 32, py + dy, 20, '#F3C48F');
+        txt(it.s, px + 52, py + dy + 1, { size: 23, weight: 600, color: '#F5EEE4', align: 'left' });
+      });
+    }
+    px += it.w + gap;
+  }
+  // footer
+  const fa = appear(u, 3.55, 0.7);
+  if (fa > 0) txt('免费  ·  开源  ·  本地优先', cx, 858, { size: 23, weight: 500, color: 'rgba(245,238,228,.56)', alpha: fa, spacing: 5 });
+}
+
+/* =========================================================================
+   Scene 03 · 10.5–16.0 体积：8.4 MB → 2.8 MB
+   ========================================================================= */
+function sceneSize(u, t, total) {
+  const cx = W / 2;
+  const head = appear(u, 0.1, 0.6);
+  txt('小到离谱', cx, 190, { size: 30, weight: 700, color: '#F3A651', alpha: head, spacing: 18 });
+
+  const roll = easeInOutCubic(seg(u, 0.75, 2.25));
+  const num = lerp(8.4, 2.8, roll).toFixed(1);
+  const numSize = 260;
+  const nw = measure(num, numSize, 800), mw = measure('MB', 76, 700);
+  const totalW = nw + 22 + mw;
+  const nx = cx - totalW / 2;
+  const appearNum = appear(u, 0.25, 0.7, easeOutBack);
+  const bump = 1 + 0.035 * Math.sin(Math.PI * clamp(seg(u, 2.25, 2.75)));
+  const numCol = roll < 0.98 ? '#FBF4E9' : (u > 2.3 && u < 2.9 ? '#FFD7A6' : '#FBF4E9');
+  if (appearNum > 0.01) {
+    ctx.save(); ctx.translate(cx, 456); ctx.scale(bump, bump); ctx.translate(-cx, -456);
+    A(appearNum, () => {
+      txt(num, nx, 452, { size: numSize, weight: 800, color: numCol, align: 'left', shadow: 30 });
+      txt('MB', nx + nw + 22, 500, { size: 76, weight: 700, color: '#F3A651', align: 'left' });
+    });
+    ctx.restore();
+  }
+  // comparison bar
+  const barW = 980, bx = cx - barW / 2, by = 648, bh = 18;
+  A(appear(u, 0.5, 0.6), () => {
+    rr(bx, by, barW, bh, bh / 2); ctx.fillStyle = 'rgba(255,255,255,.09)'; ctx.fill();
+    const fw = lerp(barW, barW * (2.8 / 8.4), roll);
+    const g = ctx.createLinearGradient(bx, 0, bx + barW, 0);
+    g.addColorStop(0, '#E68060'); g.addColorStop(1, '#F3A651');
+    rr(bx, by, Math.max(bh, fw), bh, bh / 2); ctx.fillStyle = g; ctx.fill();
+    // end dot
+    ctx.beginPath(); ctx.arc(bx + Math.max(bh, fw), by + bh / 2, 13, 0, 7); ctx.fillStyle = '#FFF3E2';
+    ctx.shadowColor = 'rgba(243,166,81,.8)'; ctx.shadowBlur = 18; ctx.fill(); ctx.shadowBlur = 0;
+    // labels
+    txt('v1.0.1 · 8.4 MB', bx, by + 46, { size: 22, weight: 500, color: 'rgba(245,238,228,.5)', align: 'left' });
+    A(appear(u, 2.15, 0.5), () => txt('v1.0.2 · 2.8 MB', bx + barW, by + 46, { size: 22, weight: 600, color: '#F4B27A', align: 'right' }));
+    A(appear(u, 2.3, 0.55, easeOutBack), () => txt('−66%', cx, by - 40, { size: 54, weight: 800, color: '#F3A651' }));
+  });
+  // platform cards
+  const cards = [
+    { ic: 'monitor', label: 'Windows EXE', val: '2.8 MB' },
+    { ic: 'phone', label: 'Android APK', val: '0.46 MB' },
+    { ic: 'terminal', label: 'Linux 便携包', val: '2.6 MB 起' },
+  ];
+  const cw = 376, ch = 68, gap = 26, cy = 800;
+  let cx0 = cx - (cards.length * cw + (cards.length - 1) * gap) / 2;
+  cards.forEach((c, i) => {
+    const a = appear(u, 2.75 + i * 0.14, 0.55);
+    if (a > 0) A(a, () => {
+      const dy = lerp(20, 0, a);
+      glass(cx0, cy + dy, cw, ch, 18, { fill: 'rgba(26,21,17,.7)', border: 'rgba(255,255,255,.14)', shadow: 18 });
+      icon(c.ic, cx0 + 40, cy + dy + ch / 2, 24, '#F3C48F');
+      txt(c.label, cx0 + 70, cy + dy + ch / 2 + 1, { size: 23, weight: 600, color: '#F5EEE4', align: 'left' });
+      txt(c.val, cx0 + cw - 24, cy + dy + ch / 2 + 1, { size: 23, weight: 700, color: '#F3A651', align: 'right' });
+    });
+    cx0 += cw + gap;
+  });
+  const foot = appear(u, 3.75, 0.6);
+  if (foot > 0) txt('单文件 · 免安装 · 打开即用', cx, 924, { size: 22, weight: 500, color: 'rgba(245,238,228,.5)', alpha: foot, spacing: 3 });
+}
+
+/* =========================================================================
+   Scene 04 · 16.0–23.0 首页：骨架 → 货架秒出
+   ========================================================================= */
+const POSTERS = [
+  { t: '三体', g: ['#243C55', '#0E1622'], tag: '9.2' },
+  { t: '妈妈发疯了', g: ['#5A2E1F', '#24120D'], tag: '热播' },
+  { t: '复仇者联盟5', g: ['#3A1F2E', '#170C13'], tag: '正片' },
+  { t: '你好，星期六', g: ['#5C4418', '#241B0C'], tag: '综艺' },
+  { t: '钢铁少女团3', g: ['#1F4238', '#0B1A16'], tag: '6.8' },
+  { t: '流浪地球2', g: ['#20304F', '#0B1220'], tag: '9.0' },
+  { t: '沙丘2', g: ['#5A3A1E', '#1E120A'], tag: '8.9' },
+  { t: '繁花', g: ['#4A1F24', '#1C0C0F'], tag: '8.7' },
+  { t: '漫长的季节', g: ['#274043', '#0D1718'], tag: '9.4' },
+  { t: '奥本海默', g: ['#3A2A1E', '#120D09'], tag: '8.8' },
+  { t: '狂飙', g: ['#4B2331', '#1A0C12'], tag: '8.5' },
+  { t: '灌篮高手', g: ['#5A2A16', '#1E0E07'], tag: '9.1' },
+];
+const SIDEBAR = ['home', 'compass', 'trophy', 'bookmark', 'tv', 'sliders'];
+
+function posterCard(x, y, w, h, idx, a) {
+  const p = POSTERS[idx % POSTERS.length];
+  A(a, () => {
+    ctx.save(); ctx.translate(x + w / 2, y + h / 2); const sc = lerp(0.9, 1, a); ctx.scale(sc, sc); ctx.translate(-(x + w / 2), -(y + h / 2));
+    rr(x, y, w, h, 14); ctx.save(); ctx.clip();
+    const g = ctx.createLinearGradient(x, y, x + w, y + h);
+    g.addColorStop(0, p.g[0]); g.addColorStop(1, p.g[1]);
+    ctx.fillStyle = g; ctx.fillRect(x, y, w, h);
+    // abstract poster shapes
+    ctx.save(); ctx.globalAlpha = 0.18; ctx.fillStyle = '#FFF';
+    ctx.beginPath(); ctx.arc(x + w * (0.3 + 0.4 * ((idx * 37) % 10) / 10), y + h * 0.38, w * 0.34, 0, 7); ctx.fill(); ctx.restore();
+    ctx.save(); ctx.globalAlpha = 0.10; ctx.fillStyle = '#000';
+    ctx.beginPath(); ctx.ellipse(x + w * 0.5, y + h * 0.9, w * 0.7, h * 0.35, 0, 0, 7); ctx.fill(); ctx.restore();
+    const bg = ctx.createLinearGradient(0, y + h * 0.5, 0, y + h);
+    bg.addColorStop(0, 'rgba(0,0,0,0)'); bg.addColorStop(1, 'rgba(0,0,0,.78)');
+    ctx.fillStyle = bg; ctx.fillRect(x, y + h * 0.45, w, h * 0.55);
+    txt(p.t, x + 12, y + h - 22, { size: 17, weight: 600, color: '#FBF4E9', align: 'left' });
+    // tag
+    const tw = measure(p.tag, 12, 700) + 16;
+    ctx.save(); ctx.globalAlpha *= 0.85; rr(x + w - tw - 8, y + 8, tw, 22, 11); ctx.fillStyle = 'rgba(12,10,9,.62)'; ctx.fill(); ctx.restore();
+    txt(p.tag, x + w - tw / 2 - 8, y + 19.5, { size: 12, weight: 700, color: '#FFD8B0' });
+    ctx.restore();
+    ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(255,255,255,.10)'; rr(x, y, w, h, 14); ctx.stroke();
+    ctx.restore();
+  });
+}
+
+function skeletonCard(x, y, w, h) {
+  rr(x, y, w, h, 14); ctx.fillStyle = 'rgba(255,255,255,.06)'; ctx.fill();
+}
+
+function sceneHome(u, t, total) {
+  const wx = 270, wy = 150 + lerp(44, 0, appear(u, 0, 0.6, easeOutQuint)), ww = 1380, wh = 780;
+  const winA = appear(u, 0, 0.5);
+  if (winA <= 0) return;
+
+  // floating callout above window
+  const ca = appear(u, 2.55, 0.55, easeOutBack);
+  if (ca > 0) {
+    const s1 = '重启后首屏', s2 = '7 ms', s3 = '· 货架落盘 + 启动预热';
+    const w1 = measure(s1, 20, 600), w2 = measure(s2, 27, 800), w3 = measure(s3, 17, 500);
+    const cw2 = 52 + w1 + 12 + w2 + 12 + w3 + 22, ch2 = 60;
+    const cx2 = wx + ww - cw2, cy2 = wy - 76;
+    A(clamp(ca), () => {
+      const dy = lerp(16, 0, clamp(ca));
+      glass(cx2, cy2 + dy, cw2, ch2, 18, { fill: 'rgba(30,23,17,.82)', border: 'rgba(243,166,81,.45)', shadow: 24 });
+      icon('spark', cx2 + 28, cy2 + dy + ch2 / 2, 18, '#F3A651');
+      const ty = cy2 + dy + ch2 / 2 + 1;
+      txt(s1, cx2 + 52, ty, { size: 20, weight: 600, color: 'rgba(245,238,228,.82)', align: 'left' });
+      txt(s2, cx2 + 52 + w1 + 12, ty - 1, { size: 27, weight: 800, color: '#F6B56A', align: 'left' });
+      txt(s3, cx2 + 52 + w1 + 12 + w2 + 12, ty, { size: 17, weight: 500, color: 'rgba(245,238,228,.56)', align: 'left' });
+    });
+  }
+
+  A(winA, () => {
+    // window shell
+    glass(wx, wy, ww, wh, 26, { fill: 'rgba(27,21,16,.86)', border: 'rgba(255,255,255,.15)', shadow: 60 });
+    ctx.save(); rr(wx, wy, ww, wh, 26); ctx.clip();
+
+    // titlebar
+    ctx.fillStyle = 'rgba(255,255,255,.035)'; ctx.fillRect(wx, wy, ww, 64);
+    ctx.strokeStyle = 'rgba(255,255,255,.07)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(wx, wy + 64); ctx.lineTo(wx + ww, wy + 64); ctx.stroke();
+    drawCatMark(wx + 40, wy + 32, 34, { pop: 1 });
+    txt('catTV', wx + 66, wy + 34, { size: 21, weight: 800, color: '#FBF4E9', align: 'left', spacing: 1 });
+    // search box
+    glass(wx + 300, wy + 14, 470, 36, 12, { fill: 'rgba(255,255,255,.07)', border: 'rgba(255,255,255,.12)', shadow: 0, hi: false, line: 1 });
+    icon('search', wx + 326, wy + 32, 17, 'rgba(245,238,228,.5)');
+    txt('搜索片名、导演或年份…', wx + 346, wy + 33, { size: 15, weight: 400, color: 'rgba(245,238,228,.42)', align: 'left' });
+    // source pill
+    glass(wx + ww - 336, wy + 16, 132, 32, 16, { fill: 'rgba(255,255,255,.06)', border: 'rgba(255,255,255,.12)', shadow: 0, hi: false, line: 1 });
+    ctx.beginPath(); ctx.arc(wx + ww - 316, wy + 32, 4, 0, 7); ctx.fillStyle = '#93BE9F'; ctx.fill();
+    txt('10 个片源', wx + ww - 304, wy + 33, { size: 14, weight: 600, color: 'rgba(245,238,228,.82)', align: 'left' });
+    // window buttons
+    ['—', '▢', '✕'].forEach((s, i) => txt(s, wx + ww - 74 + i * 24, wy + 32, { size: 13, weight: 600, color: 'rgba(245,238,228,.5)' }));
+
+    // sidebar
+    SIDEBAR.forEach((ic, i) => {
+      const sx = wx + 22, sy = wy + 86 + i * 66;
+      if (i === 0) {
+        rr(sx, sy, 54, 50, 15); ctx.fillStyle = 'rgba(243,166,81,.18)'; ctx.fill();
+        rr(sx, sy, 54, 50, 15); ctx.strokeStyle = 'rgba(243,166,81,.4)'; ctx.lineWidth = 1; ctx.stroke();
+      }
+      icon(ic, sx + 27, sy + 25, 22, i === 0 ? '#F3A651' : 'rgba(245,238,228,.5)');
+    });
+
+    // content
+    const cx0 = wx + 96, cw2 = ww - 96 - 22;
+    // hero
+    const heroA = appear(u, 0.25, 0.6);
+    A(heroA, () => {
+      const hx = cx0, hy = wy + 84, hw = cw2, hh = 216;
+      rr(hx, hy, hw, hh, 20); ctx.save(); ctx.clip();
+      const g = ctx.createLinearGradient(hx, hy, hx + hw, hy + hh);
+      g.addColorStop(0, '#57351F'); g.addColorStop(.55, '#2E1D13'); g.addColorStop(1, '#1A1310');
+      ctx.fillStyle = g; ctx.fillRect(hx, hy, hw, hh);
+      ctx.save(); ctx.globalAlpha = 0.22; ctx.fillStyle = '#FFC680';
+      ctx.beginPath(); ctx.arc(hx + hw - 150, hy + hh * 0.42, 120, 0, 7); ctx.fill(); ctx.restore();
+      drawCatMark(hx + hw - 150, hy + hh / 2, 150, { pop: 1, alpha: 0.26 });
+      txt('今日精选', hx + 34, hy + 62, { size: 40, weight: 800, color: '#FFF6EA', align: 'left' });
+      txt('秋天到了，窝在沙发里看点什么。', hx + 34, hy + 108, { size: 19, weight: 400, color: 'rgba(255,244,230,.72)', align: 'left' });
+      rr(hx + 34, hy + 138, 128, 42, 12); ctx.fillStyle = '#F3A651'; ctx.fill();
+      icon('play', hx + 58, hy + 159, 16, '#1C1206');
+      txt('立即播放', hx + 72, hy + 160, { size: 16, weight: 700, color: '#1C1206', align: 'left' });
+      ctx.restore();
+      rr(hx, hy, hw, hh, 20); ctx.strokeStyle = 'rgba(255,255,255,.10)'; ctx.lineWidth = 1; ctx.stroke();
+    });
+
+    // section head
+    const shA = appear(u, 1.3, 0.5);
+    A(shA, () => {
+      txt('最新上架', cx0, wy + 342, { size: 24, weight: 800, color: '#FBF4E9', align: 'left' });
+      txt('查看全部 ›', cx0 + cw2, wy + 342, { size: 15, weight: 500, color: 'rgba(245,238,228,.45)', align: 'right' });
+    });
+
+    // posters (2 rows)
+    const gap = 18, pw = 196, ph = 268, py1 = wy + 366;
+    const showContent = u >= 1.42;
+    for (let i = 0; i < 12; i++) {
+      const col = i % 6, row = (i / 6) | 0;
+      const px = cx0 + col * (pw + gap), py = py1 + row * (ph + 18);
+      if (!showContent) {
+        // skeleton with moving shimmer
+        skeletonCard(px, py, pw, ph);
+        ctx.save(); rr(px, py, pw, ph, 14); ctx.clip();
+        const sx = px - 120 + ((u * 260 + i * 37) % (pw + 240));
+        const sg = ctx.createLinearGradient(sx, 0, sx + 90, 0);
+        sg.addColorStop(0, 'rgba(255,255,255,0)'); sg.addColorStop(.5, 'rgba(255,255,255,.08)'); sg.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = sg; ctx.fillRect(px, py, pw, ph);
+        ctx.restore();
+      } else {
+        const idx = row === 0 ? i : i;
+        const a = appear(u, 1.42 + idx * 0.055, 0.42, easeOutBack);
+        posterCard(px, py, pw, ph, idx, a);
+      }
+    }
+    // skeleton hint text
+    if (!showContent) {
+      A(appear(u, 0.5, 0.4) * (1 - seg(u, 1.3, 1.42)), () => {
+        txt('正在整理片单…', cx0 + cw2 / 2, py1 - 30, { size: 20, weight: 600, color: 'rgba(245,238,228,.55)' });
+      });
+    }
+    ctx.restore(); // clip
+  });
+}
+
+/* =========================================================================
+   Scene 05–08 · 23.0–48.0 播放器四小节
+   ========================================================================= */
+function drawHills(k, color, baseY, amp, sd) {
+  ctx.beginPath(); ctx.moveTo(0, H);
+  for (let x = 0; x <= W; x += 16) {
+    const y = baseY + Math.sin(x * 0.0028 * k + sd) * amp * 0.5 + Math.sin(x * 0.0013 * k + sd * 2) * amp * 0.5 + Math.sin(x * 0.006 * k + sd * 3) * amp * 0.15;
+    ctx.lineTo(x, y);
+  }
+  ctx.lineTo(W, H); ctx.closePath(); ctx.fillStyle = color; ctx.fill();
+}
+
+function drawVideoFrame(t) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0B1220'); g.addColorStop(.55, '#131A2C'); g.addColorStop(1, '#1C1A24');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // moon
+  const mx = 1370, my = 260, mr = 74;
+  const mg = ctx.createRadialGradient(mx, my, 10, mx, my, 380);
+  mg.addColorStop(0, 'rgba(255,240,210,.5)'); mg.addColorStop(.25, 'rgba(255,230,190,.16)'); mg.addColorStop(1, 'rgba(255,230,190,0)');
+  ctx.fillStyle = mg; ctx.fillRect(mx - 380, my - 380, 760, 760);
+  ctx.beginPath(); ctx.arc(mx, my, mr, 0, 7); ctx.fillStyle = '#FFEAC6'; ctx.fill();
+  ctx.save(); ctx.globalAlpha = .10; ctx.fillStyle = '#B99A6E';
+  ctx.beginPath(); ctx.arc(mx - 22, my - 16, 18, 0, 7); ctx.arc(mx + 26, my + 8, 24, 0, 7); ctx.arc(mx - 6, my + 34, 13, 0, 7); ctx.fill(); ctx.restore();
+  // stars
+  for (const s of STARS) {
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(t * 0.8 + s.ph));
+    ctx.globalAlpha = s.a * tw; ctx.fillStyle = '#FFF';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // hills
+  drawHills(0.55, '#0E1524', 640, 130, 0.3);
+  drawHills(0.8, '#0A0F1A', 790, 140, 2.1);
+  // light vignette
+  const vg = ctx.createLinearGradient(0, 0, 0, H);
+  vg.addColorStop(0, 'rgba(0,0,0,.28)'); vg.addColorStop(.25, 'rgba(0,0,0,0)'); vg.addColorStop(.75, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,.5)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+}
+
+function drawCue(str, x, y, alpha, pop = 0) {
+  if (alpha <= 0.002) return;
+  ctx.save(); ctx.globalAlpha *= clamp(alpha);
+  ctx.font = '600 46px ' + FONT; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(0,0,0,.85)'; ctx.shadowBlur = 16; ctx.shadowOffsetY = 2;
+  ctx.fillStyle = '#FFF9F0';
+  ctx.fillText(str, x, y - pop * 12);
+  ctx.restore();
+}
+
+/* 控制条：x/y/w/h 为条位置；p 为进度（0..1）；opts: {dragging, qualityText, pinOn, focus, ripple, pinRipple} */
+function drawPlayerBar(x, y, w, h, p, o = {}) {
+  const { dragging = false, qualityText = '自动·720P', pinOn = false, focus = '', pinPulse = 0, dragHint = 0 } = o;
+  // bar background
+  glass(x, y, w, h, h * 0.24, { fill: 'rgba(20,16,12,.82)', border: 'rgba(255,255,255,.14)', shadow: 30 });
+  const total = 2700, cur = p * total;
+  // progress row
+  const py = y + h * 0.30;
+  const padL = 24, padR = 24;
+  txt(fmtTime(cur), x + padL, py + 1, { size: 13, weight: 500, color: 'rgba(245,238,228,.72)', align: 'left' });
+  txt(fmtTime(total), x + w - padR, py + 1, { size: 13, weight: 500, color: 'rgba(245,238,228,.72)', align: 'right' });
+  const tx0 = x + 74, tx1 = x + w - 74, tw = tx1 - tx0;
+  rr(tx0, py - 2.5, tw, 5, 2.5); ctx.fillStyle = 'rgba(255,255,255,.24)'; ctx.fill();
+  const fw = Math.max(5, tw * p);
+  const fg = ctx.createLinearGradient(tx0, 0, tx0 + tw, 0);
+  fg.addColorStop(0, '#E68060'); fg.addColorStop(1, '#F3A651');
+  rr(tx0, py - 2.5, fw, 5, 2.5); ctx.fillStyle = fg; ctx.fill();
+  const dotX = tx0 + fw, dotY = py;
+  if (dragging) {
+    ctx.save(); ctx.beginPath(); ctx.arc(dotX, dotY, 15, 0, 7); ctx.fillStyle = 'rgba(243,166,81,.25)'; ctx.fill(); ctx.restore();
+  }
+  ctx.save(); ctx.beginPath(); ctx.arc(dotX, dotY, dragging ? 11 : 7, 0, 7); ctx.fillStyle = '#FFF7EF';
+  ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 6; ctx.fill(); ctx.restore();
+  // drag hint bubble
+  if (dragHint > 0.01) {
+    A(dragHint, () => {
+      const bxx = dotX, byy = py - 46;
+      glass(bxx - 108, byy - 20, 216, 40, 12, { fill: 'rgba(30,23,17,.92)', border: 'rgba(243,166,81,.5)', shadow: 14, hi: false });
+      txt('松开 → 自动续播', bxx, byy + 1, { size: 16, weight: 600, color: '#FFD7AE' });
+    });
+  }
+  // button row
+  const byc = y + h * 0.68;
+  // left: play / prev / next
+  const playX = x + 42;
+  ctx.beginPath(); ctx.arc(playX, byc, 18, 0, 7); ctx.fillStyle = 'rgba(255,255,255,.12)'; ctx.fill();
+  icon(o.playing === false ? 'play' : 'pause', playX, byc, 17, '#FFF9F1');
+  icon('prev', x + 88, byc, 18, 'rgba(245,238,228,.8)');
+  icon('next', x + 118, byc, 18, 'rgba(245,238,228,.8)');
+  // right group (anchored to right edge)
+  const R = x + w - 30;
+  const items = [
+    { ic: 'full', x: R - 0 }, { ic: 'pip', x: R - 32 }, { ic: 'lock', x: R - 64 }, { ic: 'pin', x: R - 96 },
+    { ic: 'volume', x: R - 128 },
+    { div: true, x: R - 150 },
+    { ic: 'layers', x: R - 172 }, { ic: 'list', x: R - 204 }, { ic: 'captions', x: R - 236 }, { ic: 'message', x: R - 268 },
+    { div: true, x: R - 290 },
+    { ic: 'speed', x: R - 318 },
+    { ic: 'quality', x: R - 392 },
+  ];
+  for (const it of items) {
+    if (it.div) { ctx.save(); ctx.globalAlpha *= 0.35; rr(it.x - 0.5, byc - 9, 1, 18, 0.5); ctx.fillStyle = '#FFF'; ctx.fill(); ctx.restore(); continue; }
+    if (it.ic === 'speed') { txt('1.0×', it.x, byc + 1, { size: 13, weight: 600, color: 'rgba(245,238,228,.82)' }); continue; }
+    if (it.ic === 'quality') { txt(qualityText, it.x, byc + 1, { size: 13, weight: 700, color: focus === 'quality' ? '#FFD7A6' : 'rgba(245,238,228,.86)' }); continue; }
+    const col = it.ic === 'pin' ? (pinOn ? '#F3A651' : 'rgba(245,238,228,.82)') : 'rgba(245,238,228,.82)';
+    icon(it.ic, it.x, byc, 19, col);
+    if (it.ic === 'pin' && pinOn) { ctx.beginPath(); ctx.arc(it.x, byc + 13, 2.2, 0, 7); ctx.fillStyle = '#F3A651'; ctx.fill(); }
+  }
+  // focus ring for quality
+  if (focus === 'quality') {
+    ctx.save(); ctx.strokeStyle = 'rgba(243,166,81,.65)'; ctx.lineWidth = 1.6; rr(R - 428, byc - 14, 72, 28, 9); ctx.stroke(); ctx.restore();
+  }
+  // pin ripple
+  if (pinPulse > 0.01 && pinPulse < 1.01) {
+    ctx.save(); ctx.strokeStyle = 'rgba(243,166,81,' + (1 - pinPulse) + ')'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(R - 96, byc, 12 + pinPulse * 26, 0, 7); ctx.stroke(); ctx.restore();
+  }
+  // quality ripple (click)
+  if (o.qualityRipple > 0.01 && o.qualityRipple < 1.01) {
+    ctx.save(); ctx.strokeStyle = 'rgba(243,166,81,' + (1 - o.qualityRipple) + ')'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(R - 392, byc, 14 + o.qualityRipple * 22, 0, 7); ctx.stroke(); ctx.restore();
+  }
+  // play ripple
+  if (o.playRipple > 0.01 && o.playRipple < 1.01) {
+    ctx.save(); ctx.strokeStyle = 'rgba(255,220,170,' + (1 - o.playRipple) + ')'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(playX, byc, 18 + o.playRipple * 34, 0, 7); ctx.stroke(); ctx.restore();
+  }
+}
+
+const QMENU = [
+  { label: '自动（按网速）', sub: '' },
+  { label: '1080P', sub: '5.2 Mbps' },
+  { label: '720P', sub: '2.6 Mbps' },
+  { label: '480P', sub: '1.1 Mbps' },
+];
+function drawQualityMenu(mx, my, mw, o = {}) {
+  const { a = 1, hl = -1, active = 0 } = o;
+  if (a <= 0.002) return;
+  const rh = 44, headH = 42, mh = headH + rh * QMENU.length + 12;
+  ctx.save(); ctx.translate(mx + mw / 2, my + mh); ctx.scale(0.94 + 0.06 * a, 0.9 + 0.1 * a); ctx.translate(-(mx + mw / 2), -(my + mh));
+  A(a, () => {
+    glass(mx, my, mw, mh, 16, { fill: 'rgba(23,18,14,.95)', border: 'rgba(255,255,255,.15)', shadow: 34 });
+    icon('sliders', mx + 26, my + 21, 16, 'rgba(245,238,228,.55)');
+    txt('清晰度', mx + 42, my + 22, { size: 15, weight: 700, color: 'rgba(245,238,228,.58)', align: 'left', spacing: 2 });
+    QMENU.forEach((q, i) => {
+      const ry = my + headH + i * rh;
+      if (hl === i) { rr(mx + 8, ry + 2, mw - 16, rh - 4, 10); ctx.fillStyle = 'rgba(230,128,96,.22)'; ctx.fill(); }
+      const on = active === i || hl === i;
+      txt(q.label, mx + 20, ry + rh / 2 + 1, { size: 19, weight: 600, color: on ? '#F8C6AE' : 'rgba(245,238,228,.88)', align: 'left' });
+      if (q.sub) txt(q.sub, mx + mw - 42, ry + rh / 2 + 1, { size: 13, weight: 500, color: 'rgba(245,238,228,.46)', align: 'right' });
+      if (on) icon('check', mx + mw - 24, ry + rh / 2, 17, '#F8C6AE');
+    });
+  });
+  ctx.restore();
+}
+
+function stageTag(idx, title, sub, alpha) {
+  if (alpha <= 0.002) return;
+  A(alpha, () => {
+    const x = 92, y = 86;
+    rr(x, y, 48, 48, 14); ctx.fillStyle = 'rgba(243,166,81,.16)'; ctx.fill();
+    rr(x, y, 48, 48, 14); ctx.strokeStyle = 'rgba(243,166,81,.45)'; ctx.lineWidth = 1.2; ctx.stroke();
+    txt(idx, x + 24, y + 25, { size: 20, weight: 800, color: '#F3A651' });
+    txt(title, x + 64, y + 16, { size: 32, weight: 800, color: '#FBF4E9', align: 'left', shadow: 10 });
+    txt(sub, x + 64, y + 46, { size: 19, weight: 500, color: 'rgba(245,238,228,.66)', align: 'left' });
+  });
+}
+
+function scenePlayerBlock(u, t, total) {
+  // shared player scene, 25s: A[0,6) B[6,12) C[12,18) D[18,25)
+  const uA = u, uB = u - 6, uC = u - 12, uD = u - 18;
+  drawVideoFrame(t);
+
+  // ---- state
+  let barX, barY, barW, barH, cueY, p, dragging = false, dragHint = 0, qualityText = '自动·720P', pinOn = false;
+  let focus = '', playRipple = 0, qualityRipple = 0, pinPulse = 0, playingIcon = true;
+  let cueA = 0, cueStr = '今晚的月色真美。';
+  let menuA = 0, menuHl = -1, menuActive = 0;
+  // stage A
+  if (uA < 6) {
+    const k = easeInOutCubic(seg(uA, 0.95, 2.05));
+    barW = lerp(1872, 840, k); barH = lerp(96, 78, k); barX = (W - barW) / 2; barY = H - 18 - barH;
+    cueY = lerp(1006, 924, easeInOutCubic(seg(uA, 1.1, 2.2)));
+    p = 0.28 + Math.max(0, uA - 2.3) * 0.0009;
+    cueA = 1; cueStr = '今晚的月色真美。';
+  } else {
+    barW = 840; barH = 78; barX = 540; barY = H - 18 - 78; cueY = 924;
+    p = 0.30 + Math.max(0, uB - 1.7) * 0.0014 + 0.34 * easeInOutCubic(seg(uB, 0.35, 1.6)) * (uB > 0 ? 1 : 0);
+  }
+  if (uB >= 0 && uB < 6) {
+    const k = easeInOutCubic(seg(uB, 0.35, 1.6));
+    p = 0.30 + 0.34 * k + Math.max(0, uB - 1.7) * 0.0014;
+    dragging = uB > 0.28 && uB < 1.66;
+    dragHint = appear(uB, 0.4, 0.3) * (1 - seg(uB, 1.66, 1.9));
+    focus = '';
+    cueA = 1; cueStr = uB > 1.55 ? '那我们出去走走吧。' : '今晚的月色真美。';
+    playRipple = seg(uB, 1.62, 2.35);
+  }
+  if (uC >= 0 && uC < 6) {
+    p = 0.64 + uC * 0.0012;
+    cueStr = '明早见。';
+    cueA = 1;
+    const pressed = uC >= 0.55 && uC < 1.25;
+    focus = (uC > 0.1 && uC < 3.0) ? 'quality' : '';
+    qualityRipple = seg(uC, 0.5, 0.95);
+    menuA = appear(uC, 0.55, 0.45, easeOutBack) * (1 - easeInCubic(seg(uC, 2.0, 2.35)));
+    if (uC > 1.0) menuHl = 1;
+    menuActive = uC >= 2.25 ? 1 : 0;
+    qualityText = uC >= 2.25 ? '1080P' : '自动·720P';
+    if (uC >= 1.0 && uC < 2.2) menuHl = 1;
+  }
+  if (uD >= 0) {
+    p = 0.64 + 6 * 0.0012 + uD * 0.0012;
+    cueStr = uD > 1.9 ? '不见不散。' : '明早见。';
+    cueA = 1; qualityText = '1080P';
+    focus = '';
+    pinPulse = seg(uD, 1.62, 2.2);
+    pinOn = uD >= 1.72;
+  }
+
+  // ---- extra layers for stage D (other windows)
+  if (uD >= 0) {
+    // darken player when other windows cover it
+    const cover = Math.min(easeOutCubic(seg(uD, 0.4, 0.95)) * (1 - easeInCubic(seg(uD, 1.15, 1.55))), 1);
+    const cover2 = easeOutCubic(seg(uD, 3.0, 3.6)) * 0.55;
+    if (cover > 0.01) { ctx.save(); ctx.globalAlpha = cover * 0.42; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.restore(); }
+    // window glow when pinned
+    const glowA = appear(uD, 2.15, 0.5) * (1 - 0.3 * appear(uD, 5.6, 0.8));
+    if (glowA > 0.01) {
+      ctx.save(); ctx.globalAlpha = glowA;
+      ctx.strokeStyle = 'rgba(243,166,81,.75)'; ctx.lineWidth = 4;
+      ctx.shadowColor = 'rgba(243,166,81,.9)'; ctx.shadowBlur = 46 + 8 * Math.sin(t * 3);
+      rr(10, 10, W - 20, H - 20, 26); ctx.stroke();
+      ctx.restore();
+    }
+    // other-window cards
+    const slideIn = easeOutQuint(seg(uD, 0.35, 0.95));
+    const retreat = easeInCubic(seg(uD, 1.12, 1.55));
+    const again = easeOutQuint(seg(uD, 2.95, 3.55));
+    const off = (1 - slideIn) * 1 + retreat;   // 0 = on screen, 1 = off
+    const zOnTop = uD < 1.6;                    // first pass: they cover the player
+    const drawOther = (x, y, w, h, title, aMul) => {
+      A(aMul, () => {
+        glass(x, y, w, h, 18, { fill: 'rgba(52,47,42,.96)', border: 'rgba(255,255,255,.16)', shadow: 40 });
+        txt(title, x + 22, y + 30, { size: 18, weight: 600, color: 'rgba(245,238,228,.72)', align: 'left' });
+        ctx.save(); ctx.globalAlpha *= 0.5;
+        for (let i = 0; i < 3; i++) { rr(x + 22, y + 60 + i * 34, w - 44 - i * 34, 16, 8); ctx.fillStyle = 'rgba(255,255,255,.14)'; ctx.fill(); }
+        ctx.restore();
+      });
+    };
+    if (zOnTop && cover > 0.01) {
+      const kx = -560 * retreat;
+      drawOther(300 + kx - (1 - slideIn) * 220, 250, 640, 400, '浏览器 · 正在查资料', cover);
+      drawOther(1010 + kx * -0.7 + (1 - slideIn) * 200, 430, 560, 360, '备忘录', cover);
+    }
+    if (again > 0.01) {
+      // they poke in from the edges but stop at the glowing border, behind the player
+      drawOther(lerp(-480, 90, again), 320, 460, 330, '其它窗口', again * 0.85);
+      drawOther(lerp(W + 20, W - 490, again), 520, 460, 330, '其它窗口', again * 0.85);
+    }
+  }
+
+  // ---- subtitles (under the bar so the wide bar covers them)
+  const cueSwap = uB >= 0 && uB < 6 ? seg(uB, 1.5, 1.8) : 0;
+  const cueA1 = uB >= 0 && uB < 6 ? 1 - cueSwap : 1;
+  const cueA2 = uB >= 0 && uB < 6 ? cueSwap : 1;
+  if (cueA1 > 0.002) drawCue(cueStr, W / 2, cueY, cueA1 * cueA, 1 - cueA1);
+  if (uB >= 0 && uB < 6 && cueA2 > 0.002) drawCue('那我们出去走走吧。', W / 2, cueY, cueA2, 1 - cueA2);
+
+  // ---- quality menu (stage C)
+  if (uC >= 0 && menuA > 0.002) {
+    drawQualityMenu(barX + barW - 294, barY - 12 - 230, 280, { a: menuA, hl: menuHl, active: menuActive });
+  }
+
+  // ---- control bar
+  drawPlayerBar(barX, barY, barW, barH, p, { dragging, dragHint, qualityText, pinOn, focus, playRipple, qualityRipple, pinPulse, playing: playingIcon });
+
+  // ---- stage tags
+  if (uA < 6) stageTag('01', '控制条居中 · 字幕让位', '840px 窄条 + 毛玻璃；显示时字幕自动上移 92px，不再被挡', appear(uA, 0.45, 0.5) * (1 - seg(uA, 5.55, 5.9)));
+  if (uB >= 0 && uB < 6) stageTag('02', '拖动进度条 · 自动续播', '松手就从新位置继续播放，不用再点一次播放键', appear(uB, 0.3, 0.5) * (1 - seg(uB, 5.55, 5.9)));
+  if (uC >= 0 && uC < 6) stageTag('03', '画质随你挑', '自动 / 1080P / 720P / 480P，选一次就记住', appear(uC, 0.3, 0.5) * (1 - seg(uC, 5.55, 5.9)));
+  if (uD >= 0) stageTag('04', '固定窗口 · 但不挡你', '默认不置顶；点一下图钉（T）才钉在最前，再点取消', appear(uD, 0.3, 0.5) * (1 - seg(uD, 6.5, 6.9)));
+}
+
+/* =========================================================================
+   Scene 09 · 48.0–51.5 三个小功能
+   ========================================================================= */
+function sceneFeatures(u, t, total) {
+  const cx = W / 2;
+  txt('还有这些顺手的小东西', cx, 196, { size: 32, weight: 700, color: '#F3A651', alpha: appear(u, 0.08, 0.5), spacing: 12 });
+  const cards = [
+    { ic: 'lock', title: '锁定防误触', key: 'L', sub: '锁定后只留解锁按钮，躺床上也不怕碰到' },
+    { ic: 'pip', title: '迷你小窗', key: 'P', sub: '460×272 置顶小窗，边看边干别的' },
+    { ic: 'message', title: '弹幕 · 字幕', key: 'D', sub: 'B 站弹幕多路兜底，智能字幕自动匹配' },
+  ];
+  const cw = 430, ch = 400, gap = 30, x0 = cx - (3 * cw + 2 * gap) / 2, y0 = 300;
+  cards.forEach((c, i) => {
+    const a = appear(u, 0.25 + i * 0.22, 0.6, easeOutBack);
+    if (a <= 0.002) return;
+    A(clamp(a), () => {
+      const dy = lerp(46, 0, a);
+      const x = x0 + i * (cw + gap), y = y0 + dy;
+      glass(x, y, cw, ch, 28, { fill: 'rgba(27,21,16,.82)', border: 'rgba(255,255,255,.14)', shadow: 40 });
+      // icon disc
+      ctx.beginPath(); ctx.arc(x + 76, y + 84, 42, 0, 7); ctx.fillStyle = 'rgba(243,166,81,.16)'; ctx.fill();
+      ctx.beginPath(); ctx.arc(x + 76, y + 84, 42, 0, 7); ctx.strokeStyle = 'rgba(243,166,81,.4)'; ctx.lineWidth = 1.4; ctx.stroke();
+      icon(c.ic, x + 76, y + 84, 38, '#F3A651');
+      txt(c.title, x + 138, y + 74, { size: 34, weight: 800, color: '#FBF4E9', align: 'left' });
+      // key cap
+      ctx.save(); rr(x + 138, y + 100, 46, 32, 8); ctx.fillStyle = 'rgba(255,255,255,.08)'; ctx.fill();
+      rr(x + 138, y + 100, 46, 32, 8); ctx.strokeStyle = 'rgba(255,255,255,.22)'; ctx.lineWidth = 1; ctx.stroke(); ctx.restore();
+      txt(c.key, x + 161, y + 117, { size: 17, weight: 700, color: 'rgba(245,238,228,.85)' });
+      txt('快捷键', x + 196, y + 117, { size: 15, weight: 500, color: 'rgba(245,238,228,.42)', align: 'left' });
+      // sub
+      const lines = c.sub.split('，');
+      txt(lines[0], x + 34, y + 190, { size: 22, weight: 500, color: 'rgba(245,238,228,.72)', align: 'left' });
+      if (lines[1]) txt(lines[1], x + 34, y + 226, { size: 22, weight: 500, color: 'rgba(245,238,228,.72)', align: 'left' });
+      // mini mock inside card
+      const mx = x + 34, my = y + 280, mw = cw - 68, mh = 86;
+      rr(mx, my, mw, mh, 16); ctx.fillStyle = 'rgba(255,255,255,.045)'; ctx.fill();
+      rr(mx, my, mw, mh, 16); ctx.strokeStyle = 'rgba(255,255,255,.08)'; ctx.lineWidth = 1; ctx.stroke();
+      if (i === 0) {
+        // lock pill
+        ctx.beginPath(); ctx.arc(mx + 48, my + 43, 17, 0, 7); ctx.fillStyle = 'rgba(243,166,81,.2)'; ctx.fill();
+        icon('lock', mx + 48, my + 43, 17, '#F3A651');
+        txt('已锁定 · 点击解锁', mx + 78, my + 44, { size: 19, weight: 600, color: 'rgba(245,238,228,.82)', align: 'left' });
+      } else if (i === 1) {
+        rr(mx + (mw - 110) / 2, my + 10, 110, 66, 10); ctx.fillStyle = 'rgba(255,255,255,.10)'; ctx.fill();
+        rr(mx + (mw - 110) / 2 + 54, my + 44, 48, 26, 5); ctx.fillStyle = '#F3A651'; ctx.fill();
+      } else {
+        for (let j = 0; j < 3; j++) {
+          const dx = mx + 22 + Math.sin(t * 1.4 + j * 2) * 26 + j * 74;
+          txt(j === 1 ? '2333' : '好耶！', dx + 24, my + 30 + (j % 2) * 26, { size: 19, weight: 700, color: j === 1 ? '#FFD08C' : 'rgba(255,255,255,.82)' });
+        }
+      }
+    });
+  });
+}
+
+/* =========================================================================
+   Scene 10 · 51.5–56.0 收尾
+   ========================================================================= */
+function sceneOutro(u, t, total) {
+  const cx = W / 2;
+  const gl = appear(u, 0.1, 0.9, easeOutCubic);
+  if (gl > 0.01) {
+    ctx.save(); ctx.globalCompositeOperation = 'lighter';
+    const r = lerp(120, 700, gl);
+    const g = ctx.createRadialGradient(cx, 356, 0, cx, 356, r);
+    g.addColorStop(0, 'rgba(243,166,81,' + (0.26 * gl) + ')'); g.addColorStop(.55, 'rgba(230,128,96,' + (0.10 * gl) + ')'); g.addColorStop(1, 'rgba(230,128,96,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, 356, r, 0, 7); ctx.fill(); ctx.restore();
+  }
+  const pa = seg(u, 0.08, 0.88);
+  if (pa > 0) drawCatMark(cx, 356 + Math.sin(u * 1.3) * 4, 158 * lerp(0.6, 1, easeOutBack(pa, 1.3)), { t: u, alpha: clamp(seg(u, 0.08, 0.5)), glow: 1, pop: 1 });
+  const wa = appear(u, 0.45, 0.6);
+  txt('catTV', cx, 506 + lerp(30, 0, appear(u, 0.45, 0.8, easeOutQuint)), { size: 104, weight: 800, color: '#FBF4E9', alpha: wa, spacing: lerp(22, 3, appear(u, 0.45, 1.0, easeOutQuint)), shadow: 20 });
+  txt('喵一下，开播', cx, 578, { size: 28, weight: 600, color: '#F3B987', alpha: appear(u, 0.85, 0.6), spacing: 9 });
+  // github link
+  const la = appear(u, 1.25, 0.6);
+  if (la > 0) {
+    const link = 'github.com/9Soul-Reaper/catTV';
+    const lw = measure(link, 30, 600, FONT_MONO);
+    const bx = cx - lw / 2 - 26, by = 666, bw = lw + 52, bh = 62;
+    A(la, () => {
+      glass(bx, by, bw, bh, 18, { fill: 'rgba(255,255,255,.06)', border: 'rgba(255,255,255,.16)', shadow: 14, hi: false });
+      txt(link, cx, by + 32, { size: 30, weight: 600, color: '#F5EEE4', font: FONT_MONO });
+    });
+  }
+  // pills
+  const pills = ['免费开源 · MIT', '2.8 MB 单文件', 'Windows · Android · Linux'];
+  const widths = pills.map(s => measure(s, 21, 600) + 48);
+  const totalW = widths.reduce((a, b) => a + b, 0) + 18 * (pills.length - 1);
+  let px = cx - totalW / 2;
+  pills.forEach((s, i) => {
+    const a = appear(u, 1.7 + i * 0.12, 0.5);
+    if (a > 0) A(a, () => {
+      const dy = lerp(14, 0, a);
+      glass(px, 772 + dy, widths[i], 46, 23, { fill: 'rgba(255,255,255,.06)', border: 'rgba(255,255,255,.16)', shadow: 10, hi: false });
+      txt(s, px + widths[i] / 2, 796 + dy, { size: 21, weight: 600, color: 'rgba(245,238,228,.86)' });
+    });
+    px += widths[i] + 18;
+  });
+  const ea = appear(u, 2.5, 0.7);
+  if (ea > 0) txt('找一只猫，看一场好电影。', cx, 886, { size: 23, weight: 500, color: 'rgba(245,238,228,.5)', alpha: ea, spacing: 4 });
+}
+
+/* =========================================================================
+   时间线 & 渲染
+   ========================================================================= */
+const SEGS = [
+  [0.0, 5.0, sceneIntro],
+  [5.0, 10.5, sceneTagline],
+  [10.5, 16.0, sceneSize],
+  [16.0, 23.0, sceneHome],
+  [23.0, 48.0, scenePlayerBlock],
+  [48.0, 51.5, sceneFeatures],
+  [51.5, 56.0, sceneOutro],
+];
+const CUTS = [5.0, 10.5, 16.0, 23.0, 48.0, 51.5];
+
+function drawAll(t) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  drawBackdrop(t);
+  for (const [a, b, fn] of SEGS) {
+    if (t >= a && t < b) { ctx.save(); fn(t - a, t, b - a); ctx.restore(); }
+  }
+  // cut to black between scenes
+  for (const k of CUTS) {
+    const d = Math.abs(t - k);
+    if (d < 0.3) { ctx.save(); ctx.globalAlpha = 1 - d / 0.3; ctx.fillStyle = '#090807'; ctx.fillRect(0, 0, W, H); ctx.restore(); }
+  }
+  // end fade
+  if (t > DURATION - 0.55) {
+    ctx.save(); ctx.globalAlpha = clamp((t - (DURATION - 0.55)) / 0.55); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.restore();
+  }
+}
+
+/* =========================================================================
+   音效 / 轻节拍（WebAudio 合成，可静音）
+   ========================================================================= */
+const AU = {
+  ctx: null, master: null, streamDest: null, muted: false, noiseBuf: null,
+  _q: undefined, _h: undefined, _bar: undefined, _marks: null,
+  ensure() {
+    if (this.ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    this.ctx = new AC();
+    this.master = this.ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.5;
+    this.master.connect(this.ctx.destination);
+    try { this.streamDest = this.ctx.createMediaStreamDestination(); this.master.connect(this.streamDest); } catch (e) {}
+    const len = this.ctx.sampleRate * 0.4, buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    this.noiseBuf = buf;
+  },
+  resume() { if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume().catch(() => {}); },
+  setMuted(m) { this.muted = !!m; if (this.master) this.master.gain.value = this.muted ? 0 : 0.5; },
+  reset() { this._q = undefined; this._h = undefined; this._bar = undefined; this._marks = new Set(); },
+  kick(at, g) {
+    const c = this.ctx, o = c.createOscillator(), gn = c.createGain();
+    o.type = 'sine'; o.frequency.setValueAtTime(150, at); o.frequency.exponentialRampToValueAtTime(46, at + 0.12);
+    gn.gain.setValueAtTime(0.0001, at); gn.gain.exponentialRampToValueAtTime(g, at + 0.008); gn.gain.exponentialRampToValueAtTime(0.0001, at + 0.24);
+    o.connect(gn); gn.connect(this.master); o.start(at); o.stop(at + 0.3);
+  },
+  hat(at, g) {
+    if (!this.noiseBuf) return;
+    const c = this.ctx, s = c.createBufferSource(); s.buffer = this.noiseBuf;
+    const f = c.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 6500;
+    const gn = c.createGain(); gn.gain.setValueAtTime(g, at); gn.gain.exponentialRampToValueAtTime(0.0001, at + 0.05);
+    s.connect(f); f.connect(gn); gn.connect(this.master); s.start(at); s.stop(at + 0.08);
+  },
+  bass(at, freq, dur, g) {
+    const c = this.ctx, o = c.createOscillator(), gn = c.createGain(), f = c.createBiquadFilter();
+    o.type = 'triangle'; o.frequency.value = freq;
+    f.type = 'lowpass'; f.frequency.value = 420;
+    gn.gain.setValueAtTime(0.0001, at); gn.gain.exponentialRampToValueAtTime(g, at + 0.03); gn.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+    o.connect(f); f.connect(gn); gn.connect(this.master); o.start(at); o.stop(at + dur + 0.05);
+  },
+  pad(at, freqs, dur, g) {
+    const c = this.ctx, gn = c.createGain(), f = c.createBiquadFilter();
+    f.type = 'lowpass'; f.frequency.value = 900;
+    gn.gain.setValueAtTime(0.0001, at); gn.gain.linearRampToValueAtTime(g, at + 0.5); gn.gain.setValueAtTime(g, at + dur - 0.6); gn.gain.linearRampToValueAtTime(0.0001, at + dur);
+    f.connect(gn); gn.connect(this.master);
+    for (const fr of freqs) {
+      const o = c.createOscillator(); o.type = 'sine'; o.frequency.value = fr;
+      const o2 = c.createOscillator(); o2.type = 'triangle'; o2.frequency.value = fr * 2.002;
+      const g2 = c.createGain(); g2.gain.value = 0.22;
+      o.connect(f); o2.connect(g2); g2.connect(f); o.start(at); o2.start(at); o.stop(at + dur + 0.1); o2.stop(at + dur + 0.1);
+    }
+  },
+  whoosh() {
+    if (!this.ctx || !this.noiseBuf || this.muted) return;
+    const c = this.ctx, at = c.currentTime + 0.01, s = c.createBufferSource(); s.buffer = this.noiseBuf;
+    const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.setValueAtTime(320, at); f.frequency.exponentialRampToValueAtTime(2400, at + 0.3); f.Q.value = 1.2;
+    const gn = c.createGain(); gn.gain.setValueAtTime(0.0001, at); gn.gain.linearRampToValueAtTime(0.10, at + 0.08); gn.gain.exponentialRampToValueAtTime(0.0001, at + 0.42);
+    s.connect(f); f.connect(gn); gn.connect(this.master); s.start(at); s.stop(at + 0.5);
+  },
+  chime(freq) {
+    if (!this.ctx || this.muted) return;
+    const c = this.ctx, at = c.currentTime + 0.01;
+    [freq, freq * 1.5].forEach((f, i) => {
+      const o = c.createOscillator(), gn = c.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      gn.gain.setValueAtTime(0.0001, at); gn.gain.exponentialRampToValueAtTime(0.07 / (i + 1), at + 0.02); gn.gain.exponentialRampToValueAtTime(0.0001, at + 0.9);
+      o.connect(gn); gn.connect(this.master); o.start(at); o.stop(at + 1.0);
+    });
+  },
+  schedule(t) {
+    if (!this.ctx || this.muted) return;
+    const q = 0.625, h = 0.3125, now = this.ctx.currentTime, ahead = now + 0.03;
+    const CH = [[220, 261.63, 329.63], [174.61, 220, 261.63], [261.63, 329.63, 392], [196, 246.94, 293.66]];
+    const ROOTS = [110, 87.31, 130.81, 98];
+    const nt = Math.max(0, t);
+    // quarter notes
+    const qn = Math.floor(nt / q);
+    if (this._q === undefined) this._q = qn - 1;
+    const qUpto = Math.min(qn, this._q + 4);
+    for (let i = Math.max(this._q + 1, qn - 2); i <= qUpto; i++) {
+      const at = now + Math.max(0, i * q - nt) + 0.02;
+      const bar = Math.floor(i / 4), beat = i % 4;
+      if (beat === 0) { this.kick(at, 0.42); this.bass(at, ROOTS[bar % 4], q * 1.7, 0.14); this.pad(at, CH[bar % 4], q * 4, 0.035); }
+      else if (beat === 2) { this.kick(at, 0.30); this.bass(at, ROOTS[bar % 4], q * 0.9, 0.10); }
+      else { this.kick(at, 0.14); }
+    }
+    if (qUpto > this._q) this._q = qUpto;
+    // hats on half notes
+    const hn = Math.floor(nt / h);
+    if (this._h === undefined) this._h = hn - 1;
+    const hUpto = Math.min(hn, this._h + 8);
+    for (let i = Math.max(this._h + 1, hn - 4); i <= hUpto; i++) {
+      const at = now + Math.max(0, i * h - nt) + 0.02;
+      this.hat(at, i % 2 === 0 ? 0.075 : 0.038);
+    }
+    if (hUpto > this._h) this._h = hUpto;
+    // transitions
+    if (!this._marks) this._marks = new Set();
+    for (const k of CUTS) {
+      if (nt >= k - 0.02 && nt < k + 0.5 && !this._marks.has(k)) { this._marks.add(k); this.whoosh(); }
+    }
+    for (const k2 of [1.25, 2.3, 51.6 + 0.6]) {
+      if (nt >= k2 && nt < k2 + 0.3 && !this._marks.has('c' + k2)) { this._marks.add('c' + k2); this.chime(k2 === 1.25 ? 660 : 880); }
+    }
+  },
+};
+
+/* =========================================================================
+   播放控制 / 录制 / UI
+   ========================================================================= */
+let tCur = 0, playing = false, lastNow = 0, recording = false, recorder = null, chunks = [], recMime = '';
+const $ = id => document.getElementById(id);
+const btnPlay = $('btnPlay'), btnReplay = $('btnReplay'), btnSound = $('btnSound'), btnRec = $('btnRec'), btnFs = $('btnFs'), timeEl = $('time');
+
+function updateUI() {
+  btnPlay.textContent = playing ? '❚❚ 暂停' : '▶ 播放';
+  btnSound.textContent = '音效：' + (AU.muted ? '关' : '开');
+  btnSound.classList.toggle('on', !AU.muted);
+  btnRec.textContent = recording ? '⏺ 录制中… ' + Math.round(Math.min(1, tCur / DURATION) * 100) + '%' : '⏺ 录制 WebM';
+  btnRec.disabled = recording;
+}
+function updateTimeUI() {
+  timeEl.textContent = fmtTime(Math.min(tCur, DURATION)) + ' / ' + fmtTime(DURATION);
+}
+function setPlaying(v) {
+  if (v) {
+    if (tCur >= DURATION - 0.02) { tCur = 0; AU.reset(); }
+    AU.ensure(); AU.resume();
+  }
+  playing = !!v;
+  updateUI();
+}
+function replay() { tCur = 0; AU.reset(); setPlaying(true); }
+
+function pickMime() {
+  if (!window.MediaRecorder) return '';
+  const cands = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  for (const m of cands) { try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (e) {} }
+  return '';
+}
+function startRecording() {
+  if (recording) return;
+  if (!window.MediaRecorder) { alert('当前浏览器不支持 MediaRecorder，请用 Chrome / Edge 打开。'); return; }
+  AU.ensure(); AU.resume();
+  const stream = CV.captureStream(FPS);
+  if (AU.streamDest) { try { AU.streamDest.stream.getAudioTracks().forEach(tr => stream.addTrack(tr)); } catch (e) {} }
+  const mime = pickMime();
+  try {
+    recorder = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 12000000, audioBitsPerSecond: 160000 } : undefined);
+  } catch (e) { alert('无法开始录制：' + e.message); return; }
+  chunks = [];
+  recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => {
+    recording = false;
+    const blob = new Blob(chunks, { type: mime || 'video/webm' });
+    chunks = [];
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'catTV-promo.webm';
+    document.body.appendChild(a); a.click(); a.remove();
+    window.__promoRecordingDone = true; window.__promoRecordingBytes = blob.size;
+    updateUI();
+  };
+  recording = true;
+  tCur = 0; AU.reset(); setPlaying(true);
+  try { recorder.start(200); } catch (e) { recording = false; alert('录制启动失败：' + e.message); updateUI(); return; }
+  updateUI();
+}
+
+function tick(now) {
+  if (!lastNow) lastNow = now;
+  let dt = (now - lastNow) / 1000; lastNow = now;
+  if (dt > 0.1) dt = 0.1;
+  if (playing) {
+    tCur += dt;
+    if (tCur >= DURATION) {
+      tCur = DURATION;
+      if (recording && recorder && recorder.state !== 'inactive') { try { recorder.stop(); } catch (e) {} }
+      setPlaying(false);
+    }
+  }
+  drawAll(tCur);
+  if ((playing || recording) && AU.ctx) AU.schedule(tCur);
+  if (recording) { /* keep record button percent fresh */ if ((now / 250 | 0) !== tick._ui) { tick._ui = (now / 250 | 0); updateUI(); } }
+  updateTimeUI();
+  requestAnimationFrame(tick);
+}
+
+/* ---- wiring ---- */
+btnPlay.addEventListener('click', () => setPlaying(!playing));
+btnReplay.addEventListener('click', replay);
+btnSound.addEventListener('click', () => { AU.ensure(); AU.resume(); AU.setMuted(!AU.muted); updateUI(); });
+btnRec.addEventListener('click', startRecording);
+btnFs.addEventListener('click', () => {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+  else document.exitFullscreen().catch(() => {});
+});
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); setPlaying(!playing); }
+  else if (e.key === 'r' || e.key === 'R') replay();
+  else if (e.key === 'f' || e.key === 'F') btnFs.click();
+  else if (e.key === 'm' || e.key === 'M') btnSound.click();
+});
+function fit() {
+  const w = window.innerWidth, h = window.innerHeight - 64;
+  const s = Math.min(w / W, h / H);
+  CV.style.width = Math.max(320, Math.floor(W * s)) + 'px';
+  CV.style.height = Math.max(180, Math.floor(H * s)) + 'px';
+}
+window.addEventListener('resize', fit);
+fit();
+
+/* ---- external hooks (for automated screenshots / recording) ---- */
+window.__promo = {
+  duration: DURATION,
+  setTime(t) { playing = false; tCur = clamp(t, 0, DURATION); drawAll(tCur); updateUI(); updateTimeUI(); },
+  play() { setPlaying(true); },
+  pause() { setPlaying(false); },
+  record() { startRecording(); },
+  ready: true,
+};
+if (new URLSearchParams(location.search).get('autoplay') === '1') { setPlaying(true); }
+
+AU.reset();
+drawAll(0);
+updateUI(); updateTimeUI();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
