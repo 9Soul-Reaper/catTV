@@ -450,3 +450,36 @@ WebView2 的鼠标捕获在浏览器进程，宿主线程 `ReleaseCapture()` 无
 - **预览状态机**（`webui/assets/js/player.js`）：`initSeekThumb` 在 `MEDIA_ATTACHED` 后 `loadSource`（HLS 另一实例关闭 `capLevelToPlayerSize`、`startLevel 0`），`pumpSeekThumb` 每 260ms 及媒体事件触发；`paintSeekFrame` 优先 `requestVideoFrameCallback`；`seek-preview-frame` 以海报作背景；控制栏 `pointerenter` 预热；`destroySeekThumb` 清理 interval/hls/video/海报标记。
 - **Android**：`PresetSync` VERSION 11、MAX_VOD 18 / MAX_BACKUP 5 / MAX_LIVE 10、14 个 VOD 候选 + 12 个直播列表、mixed 源补满 + 同组异主机备用；共享前端带入新的图片队列与预览状态机。
 - **最终构建**：EXE 2,785,792 B（sha256 d8e55f46…）、APK 301,215 B（c04c1f83…）、tar.gz 2,625,335 B（d3a222a7…）、deb 2,641,340 B（50ca35a9…）。
+
+
+## 18. v1.0.9：看番、跳过片头片尾、预览重写、源仓换血
+
+### 18.1 看番（Anime hub）
+- `source/aggregate.go`：新增 `AnimeCategories`（`anime / anime_jp / anime_cn / anime_west / anime_hk / anime_movie`）并写入 `categoryAliases`；`categoryName` 同时查询 `GlobalCategories` 与 `AnimeCategories`。`browseAll`、`browseSafe` 原样复用 `/api/browse?source=&cat=&page=`。
+- `model.SourceConfig.Anime`（`json:"anime,omitempty"`）：番剧专源标记。`presets.go` 新增 `presetAnimeSources`（魔都动漫），以 `animeProbeQueries = {"海贼王","火影忍者"}` 探测，`maxPresetAnime=4`，另保留最多 2 个番源备用；`PresetSyncStatus.TotalPresetAnime` 记录启用数。
+- 巡检与自动换源：`pickAuditReplacementFor(..., wantAnime)` 与 `healDownSource` 均按类别过滤候选并排除已占用的 host/group；`resetDownPreset()` 在全源处于冷却时复位熔断；`Home` 通过 `homeMu/homeRun` 单飞合并并发抓取。
+- 前端：`app.js` 的 `renderAnime/fetchAnime/paintAnime`（`S.anime` 状态、`ANIME_CATS` 常量、`animeURL()`、动作 `anime-source/anime-cat/anime-more/anime-retry/anime-refresh`），侧栏新增 `看番`（`sparkle` 图标）；首页/发现/源仓同步后自动失效缓存。
+- 冷启动：`CMS.Browse` 不再同步等待 `ensureCats`，只用 `knownCats()` 并在后台刷新；`CMS.ensureCats` 以 `catMu/catsLoading` 单飞；`SyncPresets` 结尾 `go warmCats(10s)`；统一浏览缓存对 <24 条的薄页只保留 6 秒。
+- Android：`SourceEngine` 增加 `ANIME_CATS` 与 `anime_*` 别名；`PresetSync VERSION=12`、`MAX_VOD=20 / MAX_BACKUP=6 / MAX_LIVE=12 / MAX_ANIME=4`，`Candidate.anime`，番源独立挑选并写 `anime:true`；`ApiRouter.VERSION="1.0.9"`。
+
+### 18.2 跳过片头片尾
+- `model.SkipSettings`（`Skip` 字段，默认 `{enabled:true, introSec:90, outroSec:60, auto:false}`）：桌面 `store.go` 的默认状态 + `migrate()` 为旧状态补默认 + `clampSkip`（0–600）；Android `Store.defaultSettings/sanitizeSettings` 同步。
+- `player.js`：模板加 `#mj-skip`（`data-p="skip-now"`）；`updateProgressUI` 调 `updateSkipUI()`（节流 120ms）按 `skipSettings()`、`hasNextEpisode()`、`isMovieLike()` 判定 `intro/outro` 模式，`btn.dataset.mode` 控制样式；`skipNow()` 执行 `currentTime = introSec` 或 `stepEpisode(1)`；`loadEpisode` 调 `resetSkipState()`。
+- 设置页（`app.js`）：`skip.enabled / skip.introSec / skip.outroSec / skip.auto` 四个控件，`fmtSkipSec` 显示「关闭 / N 秒」。
+
+### 18.3 进度条预览状态机（v2）
+- `requestSeekThumb(t)`：记录 `_thumbWanted`，70 ms 防抖（`_thumbSettleTimer`）后 `pumpSeekThumb()`；同时以 `paintOnly=true` 尝试立即绘制已就绪的匹配帧。
+- `pumpSeekThumb(paintOnly)`：若 `|currentTime-target|>0.45` 且非 paintOnly，按 130 ms 节流 seek 并清空 `_thumbDrawnAt`；`seeking===false && readyState>=2 && videoWidth>0` 才进入 `paintSeekFrame()`；`_thumbDrawnAt` 在 `drawSeekThumb()` 成功绘制后才写入，绘制前校验 `|currentTime-_thumbWanted|<=0.9`。
+- 预热：`onPlaying()` → `warmSeekThumb()` 1.5 s 后 `initSeekThumb()`；`destroySeekThumb()` 清理 `_thumbWarmTimer/_thumbSettleTimer` 等。
+- `initSeekThumb()` 的 HLS 配置 `maxBufferLength 8 / backBufferLength 0 / maxBufferSize 18MB / startFragPrefetch`；主播放器 VOD 缓冲 `backBufferLength 10 / maxBufferLength 18 / maxMaxBufferLength 36 / maxBufferSize 18MB`。
+- CSS：`.seek-preview.is-loading` 流光层（`::before` 扫描 + canvas 降透明度）。
+
+### 18.4 Hero 翻页器与交互
+- `heroMarkup` 拆出 `heroSlideMarkup` 与 `.hero-pager`（`prev / .hero-dots / next`）；`switchHero(nextIdx, dir)` 150 ms 离场后用 `innerHTML` 替换 `#hero-slide` 内容并加 `.is-entering` 动画，不再 `outerHTML` 整块替换；`startHeroTimer` 改用 `switchHero(S.home.heroIndex+1)`，周期 `HERO_INTERVAL=7500ms` 同步写入 `--hero-interval` 供指示点填充动画使用；`preloadHeroNext()` 在渲染后 420ms 预取下一张背景。
+- `app.css` Theme v15：`.hero-pager`、`.hero-slide` 转场、`.hero-dot i::after` 进度填充、`.anime-*` 样式、`.p-skip-btn`、`.seek-preview.is-loading`、按钮/卡片/弹窗/侧栏微交互；`prefers-reduced-motion` 与 `.reduce-motion` 关闭动画。
+
+### 18.5 前端内存
+- `S.items` 超过 900 时裁剪到 700；`S.detailCache` 通过 `trimDetailCache()` 限制 36 条。
+
+### 18.6 v1.0.9 最终构建
+- `dist/catTV-1.0.9-windows-x64.exe` 2,798,080 B；`dist/catTV-1.0.9-android.apk` 305,311 B（versionCode 10）；`dist/catTV-1.0.9-linux-x64.tar.gz` 2,641,649 B；`dist/catTV-1.0.9-linux-amd64.deb` 2,658,660 B。

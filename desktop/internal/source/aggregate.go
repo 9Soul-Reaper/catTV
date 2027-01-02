@@ -35,23 +35,39 @@ var GlobalCategories = []model.Category{
 	{ID: "animation", Name: "动画电影"},
 }
 
+// AnimeCategories is the chip set of the 看番 hub. Every id is also a valid
+// `cat` for the ordinary unified browser, so the hub reuses /api/browse.
+var AnimeCategories = []model.Category{
+	{ID: "anime", Name: "全部番剧"},
+	{ID: "anime_jp", Name: "日韩动漫"},
+	{ID: "anime_cn", Name: "国产动漫"},
+	{ID: "anime_west", Name: "欧美动漫"},
+	{ID: "anime_hk", Name: "港台动漫"},
+	{ID: "anime_movie", Name: "剧场版"},
+}
+
 var categoryAliases = map[string][]string{
-	"movie":     {"电影", "动作片", "喜剧片", "爱情片", "科幻片", "恐怖片", "剧情片", "战争片", "犯罪片", "奇幻片", "惊悚片", "悬疑片", "灾难片", "武侠片", "古装片", "冒险片", "歌舞片", "家庭片", "历史片", "传记片"},
-	"series":    {"电视剧", "连续剧", "国产剧", "大陆剧", "内地剧", "港台剧", "香港剧", "台湾剧", "港剧", "台剧", "欧美剧", "美国剧", "韩剧", "韩国剧", "日剧", "日本剧", "泰国剧", "海外剧", "其他剧", "海外剧场"},
-	"anime":     {"动漫", "动画", "国产动漫", "日韩动漫", "日本动漫", "欧美动漫", "港台动漫", "番剧", "国创"},
-	"variety":   {"综艺", "大陆综艺", "港台综艺", "日韩综艺", "欧美综艺", "真人秀", "晚会"},
-	"doc":       {"纪录片", "记录片", "纪录"},
-	"short":     {"短剧"},
-	"action":    {"动作片", "动作"},
-	"comedy":    {"喜剧片", "喜剧"},
-	"romance":   {"爱情片", "爱情"},
-	"scifi":     {"科幻片", "科幻"},
-	"suspense":  {"悬疑片", "悬疑", "惊悚"},
-	"crime":     {"犯罪片", "犯罪"},
-	"horror":    {"恐怖片", "恐怖"},
-	"war":       {"战争片", "战争"},
-	"fantasy":   {"奇幻片", "奇幻"},
-	"animation": {"动画片", "动画电影"},
+	"movie":       {"电影", "动作片", "喜剧片", "爱情片", "科幻片", "恐怖片", "剧情片", "战争片", "犯罪片", "奇幻片", "惊悚片", "悬疑片", "灾难片", "武侠片", "古装片", "冒险片", "歌舞片", "家庭片", "历史片", "传记片"},
+	"series":      {"电视剧", "连续剧", "国产剧", "大陆剧", "内地剧", "港台剧", "香港剧", "台湾剧", "港剧", "台剧", "欧美剧", "美国剧", "韩剧", "韩国剧", "日剧", "日本剧", "泰国剧", "海外剧", "其他剧", "海外剧场"},
+	"anime":       {"动漫", "动画", "国产动漫", "日韩动漫", "日本动漫", "欧美动漫", "港台动漫", "海外动漫", "番剧", "国创", "动漫片", "动漫电影", "动画电影", "动画片"},
+	"anime_jp":    {"日韩动漫", "日本动漫", "日漫", "日韩"},
+	"anime_cn":    {"国产动漫", "国漫", "国产动画", "国创"},
+	"anime_west":  {"欧美动漫", "欧美动画"},
+	"anime_hk":    {"港台动漫", "香港动漫", "台湾动漫", "港澳台动漫", "海外动漫"},
+	"anime_movie": {"动漫电影", "动画电影", "动画片", "剧场版"},
+	"variety":     {"综艺", "大陆综艺", "港台综艺", "日韩综艺", "欧美综艺", "真人秀", "晚会"},
+	"doc":         {"纪录片", "记录片", "纪录"},
+	"short":       {"短剧"},
+	"action":      {"动作片", "动作"},
+	"comedy":      {"喜剧片", "喜剧"},
+	"romance":     {"爱情片", "爱情"},
+	"scifi":       {"科幻片", "科幻"},
+	"suspense":    {"悬疑片", "悬疑", "惊悚"},
+	"crime":       {"犯罪片", "犯罪"},
+	"horror":      {"恐怖片", "恐怖"},
+	"war":         {"战争片", "战争"},
+	"fantasy":     {"奇幻片", "奇幻"},
+	"animation":   {"动画片", "动画电影"},
 }
 
 // classifyType folds a source-specific type label into one of the six broad
@@ -84,6 +100,11 @@ func classifyType(t string) string {
 
 func categoryName(key string) string {
 	for _, c := range GlobalCategories {
+		if c.ID == key {
+			return c.Name
+		}
+	}
+	for _, c := range AnimeCategories {
 		if c.ID == key {
 			return c.Name
 		}
@@ -332,6 +353,7 @@ func (m *Manager) aggSnapshot() ([]model.MediaItem, time.Time) {
 type browseCacheEntry struct {
 	res model.BrowseResult
 	at  time.Time
+	ttl time.Duration
 }
 
 // browseAll fans a unified category request out to every healthy CMS source
@@ -353,23 +375,41 @@ func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.Bro
 	cacheKey := catKey + "|" + page
 	m.browseMu.Lock()
 	if m.browseCache != nil {
-		if ce, ok := m.browseCache[cacheKey]; ok && time.Since(ce.at) < 45*time.Second {
-			m.browseMu.Unlock()
-			return ce.res, nil
+		if ce, ok := m.browseCache[cacheKey]; ok {
+			ttl := ce.ttl
+			if ttl <= 0 {
+				ttl = 45 * time.Second
+			}
+			if time.Since(ce.at) < ttl {
+				m.browseMu.Unlock()
+				return ce.res, nil
+			}
 		}
 	}
 	m.browseMu.Unlock()
 
 	m.mu.RLock()
-	var targets []*entry
+	var allCMS []*entry
 	for _, e := range m.entries {
-		if e.cfg.Enabled && e.cfg.Kind == "cms" && e.adapter != nil && !e.isDown() {
-			targets = append(targets, e)
+		if e.cfg.Enabled && e.cfg.Kind == "cms" && e.adapter != nil {
+			allCMS = append(allCMS, e)
 		}
 	}
 	m.mu.RUnlock()
-	if len(targets) == 0 {
+	if len(allCMS) == 0 {
 		return model.BrowseResult{}, errors.New("没有可用的点播片源，请在片源管理中检查")
+	}
+	if !m.anyUsableSource(allCMS) {
+		m.resetDownPreset()
+	}
+	var targets []*entry
+	for _, e := range allCMS {
+		if !e.isDown() {
+			targets = append(targets, e)
+		}
+	}
+	if len(targets) == 0 {
+		return model.BrowseResult{}, errors.New("所有片源暂时都在冷却，请稍后重试")
 	}
 
 	type one struct {
@@ -517,7 +557,14 @@ func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.Bro
 		if len(m.browseCache) > 60 {
 			m.browseCache = map[string]browseCacheEntry{}
 		}
-		m.browseCache[cacheKey] = browseCacheEntry{res: res, at: time.Now()}
+		// A thin first page usually means several catalogues were still
+		// resolving their class list inside the 2.6 s collection window; keep
+		// it only briefly so the next visit gets the full merged page.
+		ttl := 45 * time.Second
+		if len(items) < 24 {
+			ttl = 6 * time.Second
+		}
+		m.browseCache[cacheKey] = browseCacheEntry{res: res, at: time.Now(), ttl: ttl}
 		m.browseMu.Unlock()
 	}
 	return res, nil
@@ -734,20 +781,57 @@ func (m *Manager) healDownSource(ctx context.Context, failedKey string) {
 	if failIdx < 0 || !list[failIdx].Enabled {
 		return
 	}
+	// A replacement must stay in the same class: an anime catalogue only
+	// accepts another anime catalogue, and a general slot only accepts a
+	// general one. Hosts/groups already served by a healthy enabled source are
+	// skipped so two mirrors of one catalogue never run side by side.
+	wantAnime := list[failIdx].Anime
+	usedHost := map[string]bool{}
+	usedGroup := map[string]bool{}
+	for i, c := range list {
+		if i == failIdx || !c.Preset || c.Kind != "cms" || !c.Enabled {
+			continue
+		}
+		if h := apiHost(c.API); h != "" {
+			usedHost[h] = true
+		}
+		if g := presetGroupForAPI(c.API); g != "" {
+			usedGroup[g] = true
+		}
+	}
+	conflict := func(api, group string) bool {
+		h := apiHost(api)
+		if h == "" || usedHost[h] {
+			return true
+		}
+		if group == "" {
+			group = presetGroupForAPI(api)
+		}
+		return group != "" && usedGroup[group]
+	}
 	// 1) already-probed standby sources first (fastest path, no network wait).
 	var candidates []vodCandidate
 	for _, c := range list {
-		if c.Preset && c.Kind == "cms" && !c.Enabled && c.Key != failedKey {
-			candidates = append(candidates, vodCandidate{name: c.Name, api: normalizeAPI(c.API), format: c.Format, searchable: true})
+		if c.Preset && c.Kind == "cms" && !c.Enabled && c.Key != failedKey && c.Anime == wantAnime {
+			api := normalizeAPI(c.API)
+			grp := presetGroupForAPI(api)
+			if conflict(api, grp) {
+				continue
+			}
+			candidates = append(candidates, vodCandidate{name: c.Name, api: api, format: c.Format, searchable: true, anime: wantAnime, group: grp})
 		}
 	}
-	// 2) whitelist entries not present in the current install.
-	for _, p := range presetVODSources {
+	// 2) whitelist entries not present in the current install (same class).
+	whitelist := presetVODSources
+	if wantAnime {
+		whitelist = presetAnimeSources
+	}
+	for _, p := range whitelist {
 		api := normalizeAPI(p.URL)
-		if current[strings.ToLower(api)] || !nameLooksClean(p.Name) {
+		if current[strings.ToLower(api)] || !nameLooksClean(p.Name) || conflict(api, p.Group) {
 			continue
 		}
-		candidates = append(candidates, vodCandidate{name: p.Name, api: api, format: "json", searchable: true})
+		candidates = append(candidates, vodCandidate{name: p.Name, api: api, format: "json", searchable: true, anime: wantAnime, group: p.Group})
 	}
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
@@ -769,6 +853,7 @@ func (m *Manager) healDownSource(ctx context.Context, failedKey string) {
 			if strings.EqualFold(normalizeAPI(next[i].API), normalizeAPI(cand.api)) {
 				next[i].Enabled = true
 				next[i].Preset = true
+				next[i].Anime = next[i].Anime || cand.anime
 				next[i].Name = cand.name
 				standbyKey = next[i].Key
 				replaced = true
@@ -777,9 +862,14 @@ func (m *Manager) healDownSource(ctx context.Context, failedKey string) {
 		}
 		if !replaced {
 			key := presetKey("preset-cms", cand.api)
+			for _, c := range next {
+				if strings.EqualFold(c.Key, key) {
+					key = presetKey("preset-cms", cand.api+"#"+cand.name)
+				}
+			}
 			next = append(next, model.SourceConfig{
 				Key: key, Name: cand.name, Kind: "cms", API: cand.api, Format: "json",
-				Enabled: true, Searchable: true, AddedAt: time.Now().Unix(), Preset: true,
+				Enabled: true, Searchable: true, AddedAt: time.Now().Unix(), Preset: true, Anime: cand.anime,
 			})
 			standbyKey = key
 		}
@@ -792,6 +882,20 @@ func (m *Manager) healDownSource(ctx context.Context, failedKey string) {
 		}
 		// One-line audit for the Sources screen.
 		st := m.PresetStatus()
+		vodN, animeN, backupN := 0, 0, 0
+		for _, c := range next {
+			if !c.Preset || c.Kind == "m3u" {
+				continue
+			}
+			if c.Anime && c.Enabled {
+				animeN++
+			} else if c.Enabled {
+				vodN++
+			} else {
+				backupN++
+			}
+		}
+		st.TotalPresetVOD, st.TotalPresetAnime, st.BackupVOD = vodN, animeN, backupN
 		st.Details = append([]string{
 			"自动切换片源：" + list[failIdx].Name + " 失效，已由 " + cand.name + " 接管",
 		}, st.Details...)

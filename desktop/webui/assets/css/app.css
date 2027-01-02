@@ -2405,3 +2405,157 @@ html.platform-windows .titlebar-spacer { touch-action: none; }
 
 /* Queued background images (deferred loader): fill their positioned parent. */
 .bg-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+
+/* ==========================================================================
+   Theme v15 — v1.0.9：Hero 底栏翻页器 / 看番栏目 / 跳过片头片尾 / 丝滑交互
+   ========================================================================== */
+
+/* --- Hero: slide cross-fade + staggered copy reveal --- */
+.hero-slide { position: absolute; inset: 0; z-index: 1; transition: opacity .16s ease, transform .16s ease; will-change: opacity, transform; }
+.hero-slide.is-leaving { opacity: 0; transform: translateY(4px) scale(1.004); }
+.hero-slide.is-entering { animation: heroSlideIn .52s cubic-bezier(.2, .8, .2, 1) both; }
+@keyframes heroSlideIn { from { opacity: 0; transform: translateY(12px) scale(1.012); } to { opacity: 1; transform: none; } }
+.hero-slide.is-entering .hero-content > * { animation: heroCopyIn .5s cubic-bezier(.2, .8, .2, 1) both; }
+.hero-slide.is-entering .hero-content > *:nth-child(2) { animation-delay: .04s; }
+.hero-slide.is-entering .hero-content > *:nth-child(3) { animation-delay: .08s; }
+.hero-slide.is-entering .hero-content > *:nth-child(4) { animation-delay: .12s; }
+.hero-slide.is-entering .hero-content > *:nth-child(5) { animation-delay: .16s; }
+.hero-slide.is-entering .hero-content > *:nth-child(6) { animation-delay: .2s; }
+@keyframes heroCopyIn { from { opacity: 0; transform: translateY(9px); } to { opacity: 1; transform: none; } }
+.hero.is-switching .hero-poster { opacity: .4; }
+.hero-poster { transition: transform .5s var(--ease), opacity .2s ease; }
+
+/* Bottom-right pager pill: ‹  ● ● ●  ›  — replaces the two floating circles
+   that used to sit awkwardly over the hero artwork. */
+.hero-pager {
+  position: absolute; right: 22px; bottom: 20px; z-index: 6;
+  display: inline-flex; align-items: center; gap: 4px; padding: 5px 6px; border-radius: 999px;
+  background: rgba(12, 10, 8, .46); border: 1px solid rgba(255, 255, 255, .13);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4); backdrop-filter: blur(16px) saturate(1.4);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .36), inset 0 1px 0 rgba(255, 255, 255, .12);
+  transition: background .22s ease, border-color .22s ease, box-shadow .22s ease;
+}
+.hero:hover .hero-pager { background: rgba(12, 10, 8, .62); border-color: rgba(255, 255, 255, .22); box-shadow: 0 16px 36px rgba(0, 0, 0, .44), inset 0 1px 0 rgba(255, 255, 255, .16); }
+.hero-pager .hero-dots { position: static; right: auto; bottom: auto; padding: 0 4px; background: none; border: 0; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; display: inline-flex; align-items: center; gap: 6px; }
+.hero .hero-arrow {
+  position: relative; top: auto; left: auto; right: auto; transform: none; opacity: .82;
+  width: 30px; height: 30px; border-radius: 50%; background: transparent; border: 0; box-shadow: none;
+  -webkit-backdrop-filter: none; backdrop-filter: none; color: rgba(247, 242, 233, .86);
+  transition: background .18s ease, color .18s ease, transform .18s cubic-bezier(.2, .8, .2, 1), opacity .18s ease;
+}
+.hero:hover .hero-arrow { opacity: 1; }
+.hero .hero-arrow:hover { background: rgba(255, 255, 255, .14); color: #fff; transform: scale(1.08); }
+.hero .hero-arrow:active { transform: scale(.93); }
+.hero .hero-dot { position: relative; width: 7px; height: 7px; padding: 0; border-radius: 99px; overflow: visible; background: rgba(245, 237, 225, .34); transition: width .34s cubic-bezier(.2, .8, .2, 1), background .22s ease; }
+.hero .hero-dot:hover { background: rgba(245, 237, 225, .66); }
+.hero .hero-dot.is-active { width: 30px; background: rgba(245, 237, 225, .22); }
+.hero .hero-dot i { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; display: block; }
+.hero .hero-dot.is-active i::after {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 0; border-radius: inherit;
+  background: linear-gradient(90deg, #F5EDE1, #FFD3A3);
+  animation: heroDotFill var(--hero-interval, 7500ms) linear forwards;
+}
+.hero:hover .hero-dot.is-active i::after { animation-play-state: paused; }
+@keyframes heroDotFill { to { width: 100%; } }
+@media (max-width: 760px) { .hero-pager { display: none; } }
+
+/* --- 看番 hub --- */
+.anime-head .page-title { display: inline-flex; align-items: center; gap: 10px; }
+.anime-head .page-title::after {
+  content: "ANIME"; font-family: var(--sans); font-size: 10px; font-weight: 800; letter-spacing: .2em;
+  padding: 4px 8px; border-radius: 7px; color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent-line);
+  transform: translateY(2px);
+}
+.anime-badge { height: 34px; padding: 0 14px; font-size: 12.5px; font-weight: 700; letter-spacing: .02em; display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; }
+.anime-filters { border-radius: 20px; }
+.chip.is-anime { border-color: var(--accent-line); background: linear-gradient(135deg, var(--accent-soft), transparent 72%), var(--surface-soft); }
+.chip.is-anime:hover { border-color: var(--accent); }
+.chip .chip-tag { font-style: normal; font-size: 9.5px; font-weight: 800; line-height: 1; padding: 3px 5px; border-radius: 6px; background: var(--accent); color: var(--on-accent); margin-left: 1px; }
+.chip.is-active .chip-tag { background: var(--bg); color: var(--ink); }
+.anime-grid > .poster-card { animation: cardRise .42s cubic-bezier(.2, .8, .2, 1) both; }
+.anime-grid > .poster-card:nth-child(2) { animation-delay: .03s; }
+.anime-grid > .poster-card:nth-child(3) { animation-delay: .06s; }
+.anime-grid > .poster-card:nth-child(4) { animation-delay: .09s; }
+.anime-grid > .poster-card:nth-child(5) { animation-delay: .12s; }
+.anime-grid > .poster-card:nth-child(6) { animation-delay: .15s; }
+.anime-grid > .poster-card:nth-child(7) { animation-delay: .18s; }
+.anime-grid > .poster-card:nth-child(8) { animation-delay: .21s; }
+@keyframes cardRise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+
+/* --- Skip intro / outro pill above the player bar --- */
+.p-skip-btn {
+  position: absolute; left: 50%; bottom: calc(118px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); z-index: 26;
+  display: inline-flex; align-items: center; gap: 8px; height: 42px; padding: 0 20px 0 16px; border-radius: 999px;
+  font-size: 13.5px; font-weight: 650; letter-spacing: .01em; color: #F8F2E8; white-space: nowrap;
+  background: rgba(14, 12, 10, .66); border: 1px solid rgba(255, 255, 255, .18);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4); backdrop-filter: blur(16px) saturate(1.4);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, .44), inset 0 1px 0 rgba(255, 255, 255, .14);
+  animation: skipIn .34s cubic-bezier(.2, .8, .2, 1) both;
+  transition: background .18s ease, border-color .18s ease, box-shadow .18s ease, opacity .2s ease;
+}
+.p-skip-btn[hidden] { display: none; }
+.p-skip-btn[data-mode="outro"], .p-skip-btn:not([data-mode="intro"]):not([data-mode]) { border-color: var(--accent-line); }
+.p-skip-btn em { font-style: normal; font-size: 11.5px; font-weight: 500; color: rgba(248, 242, 232, .62); margin-left: 2px; }
+.p-skip-btn:hover { background: rgba(28, 22, 17, .8); border-color: var(--accent); box-shadow: 0 18px 42px rgba(0, 0, 0, .5), 0 0 0 3px var(--accent-soft), inset 0 1px 0 rgba(255, 255, 255, .18); }
+.p-skip-btn:active { transform: translateX(-50%) scale(.96); }
+.player.is-idle .p-skip-btn { opacity: 0; pointer-events: none; }
+@keyframes skipIn { from { opacity: 0; transform: translateX(-50%) translateY(10px) scale(.94); } to { opacity: 1; transform: translateX(-50%); } }
+@media (max-width: 760px) {
+  .p-skip-btn { bottom: calc(96px + env(safe-area-inset-bottom, 0px)); height: 38px; padding: 0 16px 0 13px; font-size: 12.5px; }
+  .p-skip-btn em { display: none; }
+}
+
+/* --- Seek preview loading veil: shimmer while the decoder fetches the frame --- */
+.seek-preview.is-loading .seek-preview-frame::before {
+  content: ""; position: absolute; inset: 0; z-index: 2; pointer-events: none;
+  background: linear-gradient(100deg, transparent 25%, rgba(255, 255, 255, .12) 48%, transparent 72%);
+  background-size: 220% 100%; animation: seekShimmer 1.05s linear infinite;
+}
+.seek-preview.is-loading .seek-preview-frame canvas { opacity: .32; }
+.seek-preview .seek-preview-time { z-index: 3; }
+@keyframes seekShimmer { from { background-position: 170% 0; } to { background-position: -70% 0; } }
+
+/* --- Smooth micro-interactions across the shell --- */
+body { transition: background-color .32s ease, color .22s ease; }
+.rail {
+  overflow-y: auto; scrollbar-width: none;
+  background-image: linear-gradient(180deg, var(--glass-highlight) 0%, transparent 120px);
+}
+.rail::-webkit-scrollbar { width: 0; height: 0; }
+.rail-btn { height: 55px; }
+.rail-btn.is-active { box-shadow: inset 0 1px 0 var(--glass-inset), 0 8px 20px -12px var(--accent); }
+.rail-btn svg { transition: transform .24s cubic-bezier(.2, .8, .2, 1); }
+.rail-btn:active svg { transform: scale(.9); }
+.btn { transition: transform .18s cubic-bezier(.2, .8, .2, 1), background .18s ease, border-color .18s ease, color .18s ease, box-shadow .2s ease; }
+.btn:hover { transform: translateY(-1px); }
+.btn:active { transform: translateY(0) scale(.97); }
+.chip { transition: background .18s ease, border-color .18s ease, color .18s ease, transform .18s cubic-bezier(.2, .8, .2, 1), box-shadow .2s ease; }
+.chip:hover { transform: translateY(-1px); }
+.chip:active { transform: scale(.97); }
+.chip.is-active { box-shadow: 0 8px 18px rgba(0, 0, 0, .24); }
+.section-link { transition: color .16s ease, background .16s ease, transform .18s cubic-bezier(.2, .8, .2, 1); }
+.section-link:hover { transform: translateX(2px); }
+.poster-card { transition: transform .26s cubic-bezier(.2, .8, .2, 1); }
+.poster-card:active { transform: scale(.985); }
+.filter-bar { transition: background .2s ease, border-color .2s ease; }
+.modal-box, .modal > div { animation: modalPop .3s cubic-bezier(.2, .8, .2, 1) both; }
+@keyframes modalPop { from { opacity: 0; transform: translateY(12px) scale(.97); } to { opacity: 1; transform: none; } }
+.icon-btn:active { transform: scale(.92); }
+.continue-card { transition: transform .26s cubic-bezier(.2, .8, .2, 1), box-shadow .26s ease; }
+.continue-card:hover { transform: translateY(-3px); }
+.live-card:active { transform: scale(.985); }
+.settings-section { transition: border-color .2s ease, box-shadow .24s ease; }
+.live-group, .tab, .rank-tab { transition: background .18s ease, color .18s ease, transform .18s cubic-bezier(.2, .8, .2, 1); }
+::-webkit-scrollbar-thumb { transition: background .2s ease; }
+:root[data-theme="dark"] .poster-card:hover .poster { box-shadow: 0 26px 50px rgba(0, 0, 0, .6), 0 0 0 1px var(--accent-line), inset 0 0 0 1px rgba(255, 255, 255, .1); }
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-slide, .hero-slide.is-entering, .hero-slide.is-entering .hero-content > *, .anime-grid > .poster-card, .modal-box, .modal > div, .hero .hero-dot.is-active i::after { animation: none !important; }
+  .hero-dot.is-active i::after { width: 100%; }
+}
+.reduce-motion .hero-slide, .reduce-motion .hero-slide.is-entering, .reduce-motion .hero-slide.is-entering .hero-content > *, .reduce-motion .anime-grid > .poster-card, .reduce-motion .modal-box, .reduce-motion .hero .hero-dot.is-active i::after { animation: none !important; transition: none !important; }
+.reduce-motion .hero-dot.is-active i::after { width: 100%; }
+
+/* While the seek-preview bubble is open, tuck the skip pill away so the two
+   floating controls never overlap. */
+.player:has(.seek-preview:not([hidden])) .p-skip-btn { opacity: 0; pointer-events: none; transform: translateX(-50%) translateY(6px); }

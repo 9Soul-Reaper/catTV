@@ -20,7 +20,7 @@ import java.util.regex.Pattern;
 
 /** Android implementation of the desktop's local HTTP API (same JSON shapes). */
 public class ApiRouter implements LocalServer.Handler {
-    public static final String VERSION = "1.0.8";
+    public static final String VERSION = "1.0.9";
 
     private final Store store;
     private final SourceEngine engine;

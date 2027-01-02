@@ -338,6 +338,7 @@ export class Player {
       </div>
 
       <div class="p-status" id="mj-status"></div>
+      <button class="p-skip-btn" id="mj-skip" data-p="skip-now" hidden></button>
       <button class="p-lock-pill" data-p="unlock" title="点击解锁">${icon('unlock', 18)}<span>已锁定 · 点击解锁</span></button>
       <button class="p-mini-restore" data-p="mini" title="退出小窗">${icon('restore', 15)}<span>退出小窗</span></button>
 
@@ -613,6 +614,7 @@ export class Player {
       case 'lock': this.setLocked(true); break;
       case 'unlock': this.setLocked(false); break;
       case 'mini': this.toggleMini(); break;
+      case 'skip-now': this.skipNow(); break;
       case 'ad': this.showAd(); break;
       case 'ad-dismiss': this.hideAd(); break;
       case 'retry': this.retry(); break;
@@ -702,6 +704,102 @@ export class Player {
       const val = d ? clamp(c / d, 0, 1) : 0;
       seek.value = String(Math.round(val * 1000));
       seek.style.setProperty('--p', `${(val * 100).toFixed(1)}%`);
+    }
+    this.updateSkipUI();
+  }
+
+  // ---------- skip intro / outro ----------
+  isMovieLike() {
+    if (this.isLive) return true;
+    const t = String(this.item?.type || '');
+    return /电影|剧场版|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|犯罪片|奇幻片|惊悚片|悬疑片|灾难片|武侠片|古装片|冒险片|歌舞片|家庭片|历史片|传记片|动画片/.test(t);
+  }
+
+  skipSettings() {
+    const sk = this.settings()?.skip || {};
+    if (sk.enabled === false) return null;
+    const intro = clamp(Math.round(Number(sk.introSec) || 0), 0, 600);
+    const outro = clamp(Math.round(Number(sk.outroSec) || 0), 0, 600);
+    return { intro, outro, auto: !!sk.auto };
+  }
+
+  hasNextEpisode() {
+    const line = this.lines[this.lineIndex];
+    if (line && this.epIndex + 1 < (line.episodes?.length || 0)) return true;
+    for (let i = this.lineIndex + 1; i < this.lines.length; i++) {
+      if ((this.lines[i].episodes?.length || 0) > 0) return true;
+    }
+    return false;
+  }
+
+  resetSkipState() {
+    this._skipMode = '';
+    this._skipIntroDone = false;
+    this._skipOutroDone = false;
+    const btn = this.overlay?.querySelector('#mj-skip');
+    if (btn) btn.hidden = true;
+  }
+
+  updateSkipUI() {
+    const o = this.overlay, v = this.video;
+    const btn = o?.querySelector('#mj-skip');
+    if (!btn || !v) return;
+    const d = Number.isFinite(v.duration) ? v.duration : 0;
+    if (this.isLive || this.isMovieLike() || !d || v.seeking) {
+      if (this._skipMode) { this._skipMode = ''; btn.hidden = true; }
+      return;
+    }
+    const sk = this.skipSettings();
+    const t = v.currentTime || 0;
+    let mode = '';
+    if (sk && d > 120) {
+      const canNext = this.hasNextEpisode();
+      if (canNext && sk.outro > 0 && !this._skipOutroDone && d > sk.outro + 45 && t >= d - sk.outro && t < d - 0.6) {
+        mode = 'outro';
+      } else if (sk.intro > 0 && !this._skipIntroDone && d > sk.intro + 45 && t >= 0.8 && t < sk.intro - 1.2) {
+        mode = 'intro';
+      }
+    }
+    if (mode !== this._skipMode) {
+      this._skipMode = mode;
+      if (mode === 'intro') {
+        btn.innerHTML = `${icon('skip-forward', 15)}<span>跳过片头</span><em></em>`;
+        btn.dataset.mode = 'intro';
+        btn.hidden = false;
+      } else if (mode === 'outro') {
+        btn.innerHTML = `${icon('skip-forward', 15)}<span>跳过片尾 · 下一集</span>`;
+        btn.dataset.mode = 'outro';
+        btn.hidden = false;
+      } else {
+        btn.hidden = true;
+        delete btn.dataset.mode;
+      }
+    }
+    if (mode === 'intro') {
+      const em = btn.querySelector('em');
+      if (em) em.textContent = `片头剩 ${fmtTime(Math.max(0, sk.intro - t))}`;
+      if (sk?.auto && t >= 1.5) this.skipNow(true);
+    } else if (mode === 'outro' && sk?.auto) {
+      this.skipNow(true);
+    }
+  }
+
+  skipNow(auto = false) {
+    const v = this.video;
+    if (!v) return;
+    const mode = this._skipMode;
+    if (mode === 'intro') {
+      const sk = this.skipSettings();
+      if (!sk || sk.intro <= 0) return;
+      const target = Math.min(sk.intro, Math.max(0, (Number.isFinite(v.duration) ? v.duration : sk.intro) - 1));
+      if (target - (v.currentTime || 0) <= 0.5) return;
+      this._skipIntroDone = true;
+      try { v.currentTime = target; } catch {}
+      this.setStatus(`已跳过片头 · ${fmtTime(target)}${auto ? '' : ''}`, 1800);
+    } else if (mode === 'outro') {
+      this._skipOutroDone = true;
+      this.setStatus('已跳过片尾，播放下一集', 1600);
+      this.stepEpisode(1);
     }
   }
 
@@ -931,6 +1029,7 @@ export class Player {
     this.loaded = false;
     this.autoSwitching = false;
     this._recoveredNet = false;
+    this.resetSkipState();
     this.isLive = !!(this.item && (this.item.isLive || this.item.source === 'live'));
     this.overlay?.classList.toggle('is-live', this.isLive);
     this.pendingResume = resume;
@@ -1023,10 +1122,10 @@ export class Player {
         // Keep the MediaSource buffer tight: 30s back-buffer + 60s forward
         // buffer used to hold ~60-90 MB inside the renderer; a shorter window
         // cuts WebView2 memory without hurting smoothness.
-        backBufferLength: 15,
-        maxBufferLength: 24,
-        maxMaxBufferLength: 48,
-        maxBufferSize: 26 * 1000 * 1000,
+        backBufferLength: 10,
+        maxBufferLength: 18,
+        maxMaxBufferLength: 36,
+        maxBufferSize: 18 * 1000 * 1000,
         capLevelToPlayerSize: true,
         testBandwidth: false,
         startLevel: 0,
@@ -1140,6 +1239,19 @@ export class Player {
     this.scheduleIdle();
     this.maybeAutoSubtitle();
     this.maybeFetchDanmaku();
+    this.warmSeekThumb();
+  }
+
+  // Bring up the muted preview decoder 1.5 s after playback starts so the
+  // first hover on the progress bar has a manifest + buffer ready instead of
+  // paying the HLS handshake on demand.
+  warmSeekThumb() {
+    if (this.isLive || !this._mediaUrl || this._thumb || this._thumbWarmTimer || this.closed) return;
+    this._thumbWarmTimer = setTimeout(() => {
+      this._thumbWarmTimer = 0;
+      if (this.closed || this.isLive || !this._mediaUrl || this._thumb || !this.overlay) return;
+      this.initSeekThumb();
+    }, 1500);
   }
 
   onPaused() {
@@ -2223,20 +2335,34 @@ export class Player {
   requestSeekThumb(t) {
     if (this.isLive || !this._mediaUrl || !this.overlay) return;
     this._thumbWanted = t;
-    if (!this._thumb) {
+    const pv = this.overlay.querySelector('#mj-seek-preview');
+    const tv = this._thumb;
+    if (!tv) {
       if (!this._thumbInitTimer) {
-        this._thumbInitTimer = setTimeout(() => { this._thumbInitTimer = 0; this.initSeekThumb(); }, 80);
+        this._thumbInitTimer = setTimeout(() => { this._thumbInitTimer = 0; this.initSeekThumb(); }, 40);
       }
       return;
     }
-    this.pumpSeekThumb();
+    // If the wanted time is not where the decoder currently sits, show the
+    // loading veil right away so the stale frame is never mistaken for the
+    // target position.
+    if (pv && (tv.seeking || Math.abs((tv.currentTime || 0) - t) > 0.6)) pv.classList.add('is-loading');
+    // Debounce: seeking the decoder for every intermediate drag position kept
+    // aborting its fragment load, so the bubble froze on the first frame.
+    // Only settle on the final position, then seek once.
+    clearTimeout(this._thumbSettleTimer);
+    this._thumbSettleTimer = setTimeout(() => {
+      this._thumbSettleTimer = 0;
+      this.pumpSeekThumb();
+    }, 70);
+    this.pumpSeekThumb(true); // paint immediately if a matching frame is ready
   }
 
-  // A second muted decoder used only for the preview bubble. It is created
-  // lazily on first hover. The pump loop below drives it by polling: hls.js
-  // VOD fragments arrive asynchronously and several media events (seeked,
-  // timeupdate, canplay) can fire before the frame is actually drawable, so
-  // waiting on one event left the bubble black on real catalogues.
+  // A second muted decoder used only for the preview bubble. Created lazily
+  // (or warmed 1.5 s after playback starts). hls.js VOD fragments arrive
+  // asynchronously and currentTime flips to the pending target immediately, so
+  // painting must wait until seeking===false and readyState>=2 — otherwise the
+  // canvas kept the previous frame forever.
   initSeekThumb() {
     if (this._thumb || this.closed || !this._mediaUrl || !this.overlay) return;
     const tv = document.createElement('video');
@@ -2258,17 +2384,20 @@ export class Player {
           autoStartLoad: true,
           startLevel: 0,
           capLevelToPlayerSize: false,
-          maxBufferLength: 2,
-          backBufferLength: 1,
-          maxMaxBufferLength: 4,
-          maxBufferSize: 12 * 1000 * 1000,
+          lowLatencyMode: false,
+          maxBufferLength: 8,
+          backBufferLength: 0,
+          maxMaxBufferLength: 12,
+          maxBufferSize: 18 * 1000 * 1000,
           testBandwidth: false,
+          startFragPrefetch: true,
           manifestLoadingTimeOut: 6000,
           manifestLoadingMaxRetry: 2,
           levelLoadingTimeOut: 6000,
           levelLoadingMaxRetry: 2,
-          fragLoadingTimeOut: 10000,
-          fragLoadingMaxRetry: 3,
+          fragLoadingTimeOut: 12000,
+          fragLoadingMaxRetry: 4,
+          fragLoadingRetryDelay: 300,
         });
         this._thumbHls = th;
         th.on(window.Hls.Events.MEDIA_ATTACHED, () => { try { th.loadSource(url); } catch {} });
@@ -2281,61 +2410,73 @@ export class Player {
       try { tv.load(); } catch {}
     }
     if (this._thumbPoll) clearInterval(this._thumbPoll);
-    this._thumbPoll = setInterval(() => this.pumpSeekThumb(), 260);
+    this._thumbPoll = setInterval(() => this.pumpSeekThumb(), 170);
     if (this._thumbWanted != null) this.pumpSeekThumb();
   }
 
-  pumpSeekThumb() {
+  pumpSeekThumb(paintOnly = false) {
     const tv = this._thumb;
     const wanted = this._thumbWanted;
-    if (!tv || this.closed || wanted == null) return;
+    if (!tv || this.closed || wanted == null || this._thumbFailed) return;
     if (tv.readyState < 1) return; // no metadata yet
     const d = tv.duration;
     if (!Number.isFinite(d) || d <= 0) return;
     const target = Math.min(Math.max(wanted, 0), Math.max(0, d - 0.2));
     const cur = tv.currentTime || 0;
-    if (Math.abs(cur - target) > 0.4) {
+    if (Math.abs(cur - target) > 0.45) {
+      if (paintOnly) return;
       const now = performance.now();
-      if (now - (this._thumbLastSeek || 0) < 200) return;
+      if (now - (this._thumbLastSeek || 0) < 130) return;
       this._thumbLastSeek = now;
+      this._thumbDrawnAt = null;
       try { tv.currentTime = target; } catch {}
       return;
     }
-    if (tv.readyState < 2 || !tv.videoWidth) return;
-    if (this._thumbDrawnAt != null && Math.abs(this._thumbDrawnAt - target) < 0.35) return;
-    this._thumbDrawnAt = target;
+    if (tv.seeking || tv.readyState < 2 || !tv.videoWidth) return;
+    if (this._thumbDrawnAt != null && Math.abs(this._thumbDrawnAt - target) < 0.3) return;
     this.paintSeekFrame();
   }
 
   // Draw on the next presented frame when supported (most accurate after a
-  // seek); fall back to a short timeout because a paused decoder does not
-  // always deliver a video-frame callback.
+  // seek); the short timeout covers browsers that never deliver the callback
+  // while paused. The draw only runs when the decoder has finished seeking.
   paintSeekFrame() {
     const tv = this._thumb;
-    if (!tv) return;
+    if (!tv || tv.seeking || tv.readyState < 2) return;
+    const finish = () => {
+      if (!this._thumb || this._thumb !== tv || this.closed) return;
+      if (tv.seeking || tv.readyState < 2) return;
+      this.drawSeekThumb();
+    };
     if (typeof tv.requestVideoFrameCallback === 'function') {
       let done = false;
-      const finish = () => { if (!done) { done = true; clearTimeout(timer); this.drawSeekThumb(); } };
-      const timer = setTimeout(finish, 200);
-      try { tv.requestVideoFrameCallback(finish); } catch { finish(); }
+      const once = () => { if (done) return; done = true; clearTimeout(timer); finish(); };
+      const timer = setTimeout(() => { if (done) return; done = true; finish(); }, 240);
+      try { tv.requestVideoFrameCallback(once); } catch { once(); }
     } else {
-      this.drawSeekThumb();
+      finish();
     }
   }
 
   drawSeekThumb() {
     const tv = this._thumb;
     const canvas = this.overlay?.querySelector('#mj-seek-canvas');
-    if (!tv || !canvas || tv.readyState < 2 || !tv.videoWidth) return;
+    if (!tv || !canvas || tv.seeking || tv.readyState < 2 || !tv.videoWidth) return;
+    const pos = tv.currentTime || 0;
+    if (this._thumbWanted != null && Math.abs(pos - this._thumbWanted) > 0.9) return;
     try {
       const ctx = canvas.getContext('2d');
       ctx.drawImage(tv, 0, 0, canvas.width, canvas.height);
       canvas.classList.add('has-frame');
+      this._thumbDrawnAt = pos;
+      this.overlay?.querySelector('#mj-seek-preview')?.classList.remove('is-loading');
     } catch {}
   }
 
   destroySeekThumb() {
     if (this._thumbInitTimer) { clearTimeout(this._thumbInitTimer); this._thumbInitTimer = 0; }
+    if (this._thumbWarmTimer) { clearTimeout(this._thumbWarmTimer); this._thumbWarmTimer = 0; }
+    if (this._thumbSettleTimer) { clearTimeout(this._thumbSettleTimer); this._thumbSettleTimer = 0; }
     if (this._thumbPoll) { clearInterval(this._thumbPoll); this._thumbPoll = 0; }
     if (this._thumbTimer) { clearTimeout(this._thumbTimer); this._thumbTimer = 0; }
     if (this._previewHideTimer) { clearTimeout(this._previewHideTimer); this._previewHideTimer = 0; }
@@ -2349,10 +2490,11 @@ export class Player {
     this._thumbWanted = null;
     this._thumbDrawnAt = null;
     this._thumbLastSeek = 0;
+    this._thumbWarmTimer = 0;
     const c = this.overlay?.querySelector('#mj-seek-canvas');
     if (c) { c.classList.remove('has-frame'); try { c.getContext('2d').clearRect(0, 0, c.width, c.height); } catch {} }
     const p = this.overlay?.querySelector('#mj-seek-preview');
-    if (p) p.hidden = true;
+    if (p) { p.hidden = true; p.classList.remove('is-loading'); }
   }
 
   seekBy(delta) {

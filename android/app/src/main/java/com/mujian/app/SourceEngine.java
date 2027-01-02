@@ -1200,7 +1200,12 @@ public class SourceEngine {
     static {
         CAT_ALIASES.put("movie", new String[]{"电影", "动作片", "喜剧片", "爱情片", "科幻片", "恐怖片", "剧情片", "战争片", "犯罪片", "奇幻片", "惊悚片", "悬疑片", "灾难片", "武侠片", "古装片", "冒险片", "歌舞片", "家庭片", "历史片", "传记片"});
         CAT_ALIASES.put("series", new String[]{"电视剧", "连续剧", "国产剧", "大陆剧", "内地剧", "港台剧", "香港剧", "台湾剧", "港剧", "台剧", "欧美剧", "美国剧", "韩剧", "韩国剧", "日剧", "日本剧", "泰国剧", "海外剧", "其他剧", "海外剧场"});
-        CAT_ALIASES.put("anime", new String[]{"动漫", "动画", "国产动漫", "日韩动漫", "日本动漫", "欧美动漫", "港台动漫", "番剧", "国创"});
+        CAT_ALIASES.put("anime", new String[]{"动漫", "动画", "国产动漫", "日韩动漫", "日本动漫", "欧美动漫", "港台动漫", "海外动漫", "番剧", "国创", "动漫片", "动漫电影", "动画电影", "动画片"});
+        CAT_ALIASES.put("anime_jp", new String[]{"日韩动漫", "日本动漫", "日漫", "日韩"});
+        CAT_ALIASES.put("anime_cn", new String[]{"国产动漫", "国漫", "国产动画", "国创"});
+        CAT_ALIASES.put("anime_west", new String[]{"欧美动漫", "欧美动画"});
+        CAT_ALIASES.put("anime_hk", new String[]{"港台动漫", "香港动漫", "台湾动漫", "港澳台动漫", "海外动漫"});
+        CAT_ALIASES.put("anime_movie", new String[]{"动漫电影", "动画电影", "动画片", "剧场版"});
         CAT_ALIASES.put("variety", new String[]{"综艺", "大陆综艺", "港台综艺", "日韩综艺", "欧美综艺", "真人秀", "晚会"});
         CAT_ALIASES.put("doc", new String[]{"纪录片", "记录片", "纪录"});
         CAT_ALIASES.put("short", new String[]{"短剧"});
@@ -1224,8 +1229,15 @@ public class SourceEngine {
         return out;
     }
 
+    // Chips of the 看番 hub; ids are valid `cat` values for /api/browse.
+    static final String[][] ANIME_CATS = {
+            {"anime", "全部番剧"}, {"anime_jp", "日韩动漫"}, {"anime_cn", "国产动漫"},
+            {"anime_west", "欧美动漫"}, {"anime_hk", "港台动漫"}, {"anime_movie", "剧场版"}
+    };
+
     static String categoryName(String id) {
         for (String[] c : GLOBAL_CATS) if (c[0].equals(id)) return c[1];
+        for (String[] c : ANIME_CATS) if (c[0].equals(id)) return c[1];
         return "";
     }
 

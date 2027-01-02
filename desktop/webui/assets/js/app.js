@@ -8,7 +8,7 @@ import {
 import { api, imageURL, posterURL, backdropURL, playableURL } from './api.js';
 import { Player } from './player.js';
 
-const APP_VERSION = '1.0.8';
+const APP_VERSION = '1.0.9';
 const ACCENTS = ['cinnabar', 'pine', 'indigo', 'ochre'];
 const LANGS = [
   { id: 'zh-cn', label: '简体中文' },
@@ -38,6 +38,7 @@ const S = {
   search: null,
   searchSeq: 0,
   browse: { seq: 0 },
+  anime: { seq: 0, key: '', source: 'all', cat: '', data: null, loading: false, loadingMore: false, error: '', page: '1' },
   ranks: { data: null, loading: false, error: '', board: 'hot', seq: 0 },
   live: { data: null, loading: false, error: '', group: '全部', filter: '', seq: 0, limit: 300, visible: [] },
   libraryTab: 'history',
@@ -78,12 +79,20 @@ function normalizeSettings(s) {
       blockWords: [], bilibili: true, dandanAppId: '', dandanAppSecret: '', customUrl: '',
     },
     player: { speed: 1, autoNext: true, volume: 0.9 },
+    skip: { enabled: true, introSec: 90, outroSec: 60, auto: false },
   };
   const out = deepMerge(def, s || {});
   // The whole search stream is bounded by 1.5–3 s. Migrate old 4.5 s+ values
   // (the former default / select options) so an upgrade is fast immediately.
   const t = Number(out.searchTimeoutMs);
   out.searchTimeoutMs = (t >= 1500 && t <= 3000) ? Math.round(t) : 2200;
+  const sk = out.skip || {};
+  out.skip = {
+    enabled: sk.enabled !== false,
+    introSec: clamp(Math.round(Number(sk.introSec) || 0), 0, 600),
+    outroSec: clamp(Math.round(Number(sk.outroSec) || 0), 0, 600),
+    auto: !!sk.auto,
+  };
   return out;
 }
 
@@ -103,7 +112,7 @@ const player = new Player({
   onPersistHistory: (entry, sync) => persistHistoryEntry(entry, sync),
   onResolveAlternative: async (alt) => {
     const d = await api.detail(alt.source, alt.vodId || alt.id);
-    S.detailCache.set(`${alt.source}:${alt.vodId}`, { at: Date.now(), data: d });
+    S.detailCache.set(`${alt.source}:${alt.vodId}`, { at: Date.now(), data: d }); trimDetailCache();
     return d;
   },
   onClose: () => {
@@ -205,6 +214,7 @@ function buildShell() {
     <div class="app-body">
       <aside class="rail glass" id="rail">
         ${railBtn('home', '/', 'home', '首页')}
+        ${railBtn('anime', '/anime', 'sparkle', '看番')}
         ${railBtn('discover', '/discover', 'compass', '发现')}
         ${railBtn('ranks', '/ranks', 'trophy', '榜单')}
         ${railBtn('library', '/library', 'bookmark', '片单')}
@@ -310,6 +320,7 @@ async function handleRoute() {
         renderHomeView();
       }
       break;
+    case 'anime': renderAnime(); break;
     case 'discover': renderDiscover(); break;
     case 'ranks': renderRanks(); break;
     case 'search': renderSearchView(); break;
@@ -437,7 +448,8 @@ function watchPresetSync(manual = false) {
         if (S.route.name === 'home') renderHomeView(true);
         if (S.route.name === 'live') { S.live.data = null; S.live.error = ''; S.live.limit = 300; renderLive(); }
         if (S.route.name === 'discover') { S.browse.key = ''; S.browse.data = null; renderDiscover(); }
-        if (!manual) toast(`源仓已实测更新：${S.preset.totalPresetVod || 0} 个点播源、${S.preset.backupVod || 0} 个备用、${S.preset.totalPresetLive || 0} 个直播源`, 'ok', 4200);
+        if (S.route.name === 'anime') { S.anime.key = ''; S.anime.data = null; renderAnime(); }
+        if (!manual) toast(`源仓已实测更新：${S.preset.totalPresetVod || 0} 个点播源、${S.preset.totalPresetAnime || 0} 个番剧源、${S.preset.backupVod || 0} 个备用、${S.preset.totalPresetLive || 0} 个直播源`, 'ok', 4200);
       }
       if (S.route.name === 'sources') { paintPresetCard(); paintSourceList(); }
     } else {
@@ -482,6 +494,7 @@ async function watchPresetAudit() {
         loadHomeFull(true);
         if (S.route.name === 'sources') { paintPresetCard(); paintSourceList(); }
         if (S.route.name === 'home') renderHomeView(true);
+        if (S.route.name === 'anime') { S.anime.key = ''; S.anime.data = null; renderAnime(); }
         const line = (S.preset?.details || [])[0] || '巡检完成';
         toast(line, 'ok', 5000);
       } else {
@@ -509,7 +522,7 @@ function paintPresetCard() {
     meta = `正在逐个实测候选片源（搜索命中 + 直链校验）并筛选直播列表…<br>失效候选会被自动淘汰，其余健康源留作备用。`;
   } else if (done) {
     badge = '<span class="pill pill-accent">已就绪</span>';
-    meta = `已启用 <b>${st.totalPresetVod || 0}</b> 个点播源 · <b>${st.backupVod || 0}</b> 个备用 · <b>${st.totalPresetLive || 0}</b> 个直播源${st.syncedAt ? ` · 上次实测 ${esc(fmtRelative(st.syncedAt * 1000))}` : ''}${st.auditedAt ? ` · 最近巡检 ${esc(fmtRelative(st.auditedAt * 1000))}` : ''}<br>只收录实测可用且含直链的站点；失效或过慢的源会被自动停用并换成健康源（启动后 12 小时自动巡检一次，也可手动巡检）。`;
+    meta = `已启用 <b>${st.totalPresetVod || 0}</b> 个点播源 · <b>${st.totalPresetAnime || 0}</b> 个番剧源 · <b>${st.backupVod || 0}</b> 个备用 · <b>${st.totalPresetLive || 0}</b> 个直播源${st.syncedAt ? ` · 上次实测 ${esc(fmtRelative(st.syncedAt * 1000))}` : ''}${st.auditedAt ? ` · 最近巡检 ${esc(fmtRelative(st.auditedAt * 1000))}` : ''}<br>只收录实测可用且含直链的站点；失效或过慢的源会被自动停用并换成健康源（启动后 12 小时自动巡检一次，也可手动巡检）。`;
   } else if (err) {
     badge = '<span class="pill" style="color:var(--err)">本次未通过</span>';
     meta = `本轮实测没有完成：${esc(st.lastError || '网络不可用')}。现有片源保持不变，随时可以重试。`;
@@ -550,7 +563,23 @@ document.addEventListener('error', (e) => {
 }, true);
 
 function registerItem(item) {
-  if (item && item.id) S.items.set(item.id, item);
+  if (!item || !item.id) return;
+  S.items.set(item.id, item);
+  // Keep the lookup map bounded so a long browsing session does not hold
+  // thousands of poster descriptions in the WebView heap.
+  if (S.items.size > 900) {
+    const extra = S.items.size - 700;
+    let i = 0;
+    for (const k of S.items.keys()) { if (i++ >= extra) break; S.items.delete(k); }
+  }
+}
+
+function trimDetailCache() {
+  while (S.detailCache.size > 36) {
+    const k = S.detailCache.keys().next().value;
+    if (k === undefined) break;
+    S.detailCache.delete(k);
+  }
 }
 
 function registerItems(items) {
@@ -563,6 +592,7 @@ async function getDetail(source, id, { force = false } = {}) {
   if (!force && cached && Date.now() - cached.at < 120000) return cached.data;
   const d = await api.detail(source, id);
   S.detailCache.set(key, { at: Date.now(), data: d });
+  trimDetailCache();
   registerItem(d);
   // Warm the first playable manifest while the user is still reading the page.
   prefetchFirstStream(d);
@@ -735,13 +765,11 @@ function featuredSection() {
   return secs.find(s => s.style === 'hero' && s.items?.length) || secs.find(s => s.items?.length) || null;
 }
 
-function heroMarkup(items, sectionTitle = '') {
-  const idx = clamp(S.home.heroIndex, 0, items.length - 1);
-  S.home.heroIndex = idx;
-  const it = items[idx]; registerItem(it);
-  const eyebrow = sectionTitle || '今日精选';
-  const wide = !!(it.backdrop && backdropURL(it) !== posterURL(it));
-  return `<section class="hero ${wide ? '' : 'is-portrait'} ${posterURL(it) ? 'has-poster' : ''}" id="home-hero" aria-label="${esc(eyebrow)}">
+const HERO_INTERVAL = 7500;
+let _heroSwitchTimer = 0;
+
+function heroSlideMarkup(it, eyebrow, wide) {
+  return `
     <div class="hero-bg">${backdropURL(it) ? `<img class="bg-img" decoding="async" data-src="${esc(backdropURL(it))}" alt="">` : ''}</div>
     <div class="hero-shade"></div>
     <span class="hero-badge pill pill-glass">${icon('flame', 13)} 正在热播</span>
@@ -762,10 +790,74 @@ function heroMarkup(items, sectionTitle = '') {
         <button class="btn btn-primary btn-lg" data-action="play-item" data-source="${esc(it.source)}" data-id="${esc(it.vodId)}">${icon('play', 18)} 立即播放</button>
         <button class="btn-hero-glass" data-action="open-detail" data-source="${esc(it.source)}" data-id="${esc(it.vodId)}">${icon('info', 17)} 查看详情</button>
       </div>
-    </div>
-    ${items.length > 1 ? `<button class="hero-arrow prev" data-action="hero-prev" aria-label="上一部">${icon('chevron-left', 20)}</button><button class="hero-arrow next" data-action="hero-next" aria-label="下一部">${icon('chevron-right', 20)}</button>` : ''}
-    <div class="hero-dots">${items.map((_, i) => `<button class="hero-dot ${i === idx ? 'is-active' : ''}" data-action="hero-dot" data-idx="${i}" aria-label="第 ${i + 1} 部精选"></button>`).join('')}</div>
+    </div>`;
+}
+
+function heroMarkup(items, sectionTitle = '') {
+  const idx = clamp(S.home.heroIndex, 0, items.length - 1);
+  S.home.heroIndex = idx;
+  const it = items[idx]; registerItem(it);
+  const eyebrow = sectionTitle || '今日精选';
+  const wide = !!(it.backdrop && backdropURL(it) !== posterURL(it));
+  const dots = items.map((_, i) => `<button class="hero-dot ${i === idx ? 'is-active' : ''}" data-action="hero-dot" data-idx="${i}" aria-label="第 ${i + 1} 部精选" title="第 ${i + 1} 部精选"><i></i></button>`).join('');
+  const pager = items.length > 1
+    ? `<div class="hero-pager">
+        <button class="hero-arrow prev" data-action="hero-prev" aria-label="上一部" title="上一部">${icon('chevron-left', 18)}</button>
+        <div class="hero-dots" role="tablist">${dots}</div>
+        <button class="hero-arrow next" data-action="hero-next" aria-label="下一部" title="下一部">${icon('chevron-right', 18)}</button>
+      </div>`
+    : `<div class="hero-dots">${dots}</div>`;
+  return `<section class="hero ${wide ? '' : 'is-portrait'} ${posterURL(it) ? 'has-poster' : ''}" id="home-hero" data-idx="${idx}" data-total="${items.length}" style="--hero-interval:${HERO_INTERVAL}ms" aria-label="${esc(eyebrow)}">
+    <div class="hero-slide" id="hero-slide">${heroSlideMarkup(it, eyebrow, wide)}</div>
+    ${pager}
   </section>`;
+}
+
+function preloadHeroNext(items, idx) {
+  if (!items || items.length < 2) return;
+  const nxt = items[(idx + 1) % items.length];
+  const u = backdropURL(nxt);
+  if (!u) return;
+  setTimeout(() => {
+    if (S.route.name !== 'home') return;
+    try { const im = new Image(); im.decoding = 'async'; im.src = u; } catch {}
+  }, 420);
+}
+
+// switchHero swaps the slide inside #home-hero with a short fade/slide instead
+// of replacing the whole section (which flashed the poster and reset focus).
+function switchHero(nextIdx, dir = 1) {
+  const items = (featuredSection()?.items || []).slice(0, 6);
+  if (items.length < 2) return;
+  const hero = $('#home-hero');
+  const idx = ((nextIdx % items.length) + items.length) % items.length;
+  if (!hero) { S.home.heroIndex = idx; renderHomeView(true); return; }
+  if (idx === S.home.heroIndex && hero.dataset.idx === String(idx)) return;
+  S.home.heroIndex = idx;
+  const eyebrow = S.home.heroTitle || '今日精选';
+  const it = items[idx]; registerItem(it);
+  const wide = !!(it.backdrop && backdropURL(it) !== posterURL(it));
+  const slide = hero.querySelector('#hero-slide');
+  clearTimeout(_heroSwitchTimer);
+  hero.dataset.dir = dir >= 0 ? 'next' : 'prev';
+  if (slide) slide.classList.add('is-leaving');
+  hero.classList.add('is-switching');
+  _heroSwitchTimer = setTimeout(() => {
+    const h2 = $('#home-hero');
+    const s2 = h2?.querySelector('#hero-slide');
+    if (!h2 || !s2 || S.route.name !== 'home') return;
+    h2.classList.remove('is-switching');
+    h2.className = `hero ${wide ? '' : 'is-portrait'} ${posterURL(it) ? 'has-poster' : ''}`;
+    h2.classList.toggle('is-switching', true);
+    s2.innerHTML = heroSlideMarkup(it, eyebrow, wide);
+    s2.classList.remove('is-leaving');
+    s2.classList.add('is-entering');
+    h2.dataset.idx = String(idx);
+    h2.querySelectorAll('.hero-dot').forEach((d, i) => d.classList.toggle('is-active', i === idx));
+    requestAnimationFrame(() => h2.classList.remove('is-switching'));
+    setTimeout(() => { s2.classList.remove('is-entering'); h2.classList.remove('is-switching'); }, 620);
+    preloadHeroNext(items, idx);
+  }, 150);
 }
 
 // ---------- Horizontal shelves: arrows + mouse drag ----------
@@ -907,6 +999,7 @@ function renderHomeView(preserveScroll = false) {
   if (preserveScroll) content.scrollTop = scroll; else content.scrollTop = 0;
   requestAnimationFrame(() => $$('.shelf-wrap', content).forEach(updateShelfArrows));
   startHeroTimer();
+  if (heroItems.length > 1) preloadHeroNext(heroItems, S.home.heroIndex);
 }
 
 function renderContinueSection(hist) {
@@ -943,10 +1036,8 @@ function startHeroTimer() {
     const items = (featuredSection()?.items || []).slice(0, 6);
     if (items.length < 2 || S.route.name !== 'home' || player.isOpen || document.hidden) return;
     if ($('#home-hero')?.matches(':hover')) return;
-    S.home.heroIndex = (S.home.heroIndex + 1) % items.length;
-    const hero = $('#home-hero');
-    if (hero) hero.outerHTML = heroMarkup(items, S.home.heroTitle); else renderHomeView(true);
-  }, 7500);
+    switchHero(S.home.heroIndex + 1, 1);
+  }, HERO_INTERVAL);
 }
 
 // ---------- Search ----------
@@ -1307,6 +1398,7 @@ function paintDiscover(preserveScroll) {
     <div class="page-head">
       <div><div class="eyebrow">DISCOVER</div><div class="page-title">发现</div></div>
       <div class="page-actions">
+        <button class="btn btn-ghost btn-sm" data-action="nav" data-route="/anime">${icon('sparkle', 15)} 看番</button>
         <button class="btn btn-ghost btn-sm" data-action="nav" data-route="/ranks">${icon('trophy', 15)} 排行榜</button>
         <button class="icon-btn" data-action="browse-refresh" title="刷新">${icon('refresh', 18)}</button>
       </div>
@@ -1316,6 +1408,134 @@ function paintDiscover(preserveScroll) {
       <div class="filter-row"><span class="filter-label">分类</span><div class="filter-scroll">${catChips}</div></div>
     </div>
     <div id="browse-grid">${grid}</div>
+  </div>`;
+  content.scrollTop = preserveScroll ? scroll : 0;
+}
+
+// ---------- Anime hub (看番) ----------
+const ANIME_CATS = [
+  { id: 'anime', name: '全部番剧' },
+  { id: 'anime_jp', name: '日韩动漫' },
+  { id: 'anime_cn', name: '国产动漫' },
+  { id: 'anime_west', name: '欧美动漫' },
+  { id: 'anime_hk', name: '港台动漫' },
+  { id: 'anime_movie', name: '剧场版' },
+];
+
+function animeURL(source, cat) {
+  const q = new URLSearchParams();
+  if (source && source !== 'all') q.set('source', source);
+  if (cat && cat !== 'anime') q.set('cat', cat);
+  const qs = q.toString();
+  return '/anime' + (qs ? `?${qs}` : '');
+}
+
+function renderAnime() {
+  const content = $('#content'); if (!content) return;
+  const source = S.route.params.source || 'all';
+  const cat = ANIME_CATS.some(c => c.id === S.route.params.cat) ? S.route.params.cat : 'anime';
+  const key = `${source}|${cat}`;
+  if (!S.configs.length) refreshSourceConfigs().then(ok => { if (ok && S.route.name === 'anime') paintAnime(true); });
+  if (S.anime.key !== key || !S.anime.data) {
+    S.anime = { seq: (S.anime.seq || 0) + 1, key, source, cat, data: null, loading: true, loadingMore: false, error: '', page: '1', retried: false };
+    content.scrollTop = 0;
+    paintAnime(false);
+    fetchAnime(false);
+  } else {
+    paintAnime(false);
+  }
+}
+
+async function fetchAnime(append) {
+  const a = S.anime;
+  const seq = a.seq;
+  const page = append ? String(Number(a.page || '1') + 1) : '1';
+  if (append) { a.loadingMore = true; paintAnime(true); }
+  else { a.loading = true; a.error = ''; paintAnime(false); }
+  try {
+    const res = await api.browse({ source: a.source, cat: a.cat, page });
+    if (seq !== S.anime.seq) return;
+    registerItems(res.items || []);
+    if (append && a.data) {
+      const ids = new Set((a.data.items || []).map(i => i.id));
+      a.data.items = [...(a.data.items || []), ...(res.items || []).filter(i => !ids.has(i.id))];
+      a.data.hasMore = !!res.hasMore;
+    } else {
+      a.data = res;
+    }
+    a.page = page; a.loading = false; a.loadingMore = false; a.error = '';
+  } catch (e) {
+    if (seq !== S.anime.seq) return;
+    // A cold first visit can catch every source during its start-up burst;
+    // retry once quietly before showing the error card.
+    if (!append && !a.retried) {
+      a.retried = true;
+      setTimeout(() => {
+        if (a.seq !== S.anime.seq || S.route.name !== 'anime') return;
+        fetchAnime(false);
+      }, 900);
+      return;
+    }
+    a.loading = false; a.loadingMore = false; a.error = e.message || '加载失败';
+  }
+  paintAnime(true);
+}
+
+function paintAnime(preserveScroll) {
+  const content = $('#content'); if (!content || S.route.name !== 'anime') return;
+  const a = S.anime;
+  const scroll = content.scrollTop;
+  const cfgByKey = new Map((S.configs || []).map(c => [c.key, c]));
+  const cms = (S.sources || []).filter(s => s.kind === 'cms' && s.enabled !== false);
+  const animeSources = cms.filter(s => cfgByKey.get(s.key)?.anime);
+  const otherSources = cms.filter(s => !cfgByKey.get(s.key)?.anime);
+  const chip = (s, isAnime) => {
+    const state = S.sourceStatus[s.key] || s;
+    const dot = !state ? 'idle' : state.state === 'ready' ? 'ok' : state.state === 'slow' ? 'slow' : state.state === 'error' || state.state === 'down' ? 'err' : 'idle';
+    return `<button class="chip ${isAnime ? 'is-anime' : ''} ${s.key === a.source ? 'is-active' : ''}" data-action="anime-source" data-source="${esc(s.key)}" title="${isAnime ? '番剧专源' : '综合片源'}"><span class="dot ${dot}"></span>${esc(s.name || s.key)}${isAnime ? '<em class="chip-tag">番</em>' : ''}</button>`;
+  };
+  const sourceChips = [
+    `<button class="chip ${a.source === 'all' ? 'is-active' : ''}" data-action="anime-source" data-source="all">${icon('layers', 13)} 全部番源</button>`,
+    ...animeSources.map(s => chip(s, true)),
+    ...otherSources.map(s => chip(s, false)),
+  ].join('');
+  const catChips = ANIME_CATS.map(c => `<button class="chip ${a.cat === c.id ? 'is-active' : ''}" data-action="anime-cat" data-cat="${esc(c.id)}">${esc(c.name)}</button>`).join('');
+  const catName = ANIME_CATS.find(c => c.id === a.cat)?.name || '全部番剧';
+  const srcName = a.source === 'all' ? '全部番源' : (S.sources.find(s => s.key === a.source)?.name || '番剧源');
+
+  let grid = '';
+  if (a.loading && !a.data) {
+    grid = `<div class="poster-grid">${skeletonCards(18)}</div>`;
+  } else if (a.error && !a.data) {
+    grid = `<div class="empty-state"><div class="empty-icon">${icon('alert', 24)}</div><h3>番剧这次没有加载出来</h3><p>${esc(a.error)}</p><div style="display:flex;gap:8px;margin-top:8px"><button class="btn btn-primary btn-sm" data-action="anime-retry">${icon('refresh', 15)} 重试</button><button class="btn btn-ghost btn-sm" data-action="anime-source" data-source="all">看全部番源</button></div></div>`;
+  } else if (a.data) {
+    const items = a.data.items || [];
+    if (items.length) {
+      grid = `<div class="poster-grid anime-grid">${items.map(it => posterCard(it)).join('')}</div>`;
+      if (a.data.hasMore) grid += `<div class="load-more"><button class="btn btn-ghost" data-action="anime-more" ${a.loadingMore ? 'disabled' : ''}>${a.loadingMore ? '正在加载…' : '加载更多番剧'}</button></div>`;
+      else grid += `<div class="load-more"><span class="section-sub">已经到底了 · ${esc(srcName)} · ${esc(catName)} 共 ${items.length} 部</span></div>`;
+    } else {
+      grid = `<div class="empty-state"><div class="empty-icon">${icon('sparkle', 24)}</div><h3>这个分区暂时是空的</h3><p>「${esc(catName)}」在 ${esc(srcName)} 里没有收录，换一个分类或切换到全部番源看看。有些综合片源没有细分动漫子类，选「全部番剧」即可浏览它的全部动漫。</p><div style="display:flex;gap:8px;margin-top:8px"><button class="btn btn-primary btn-sm" data-action="anime-cat" data-cat="anime">看全部番剧</button></div></div>`;
+    }
+  }
+
+  content.innerHTML = `<div class="view anime-view">
+    <div class="page-head anime-head">
+      <div>
+        <div class="eyebrow">ANIME · 看番</div>
+        <div class="page-title">看番</div>
+        <div class="page-sub">番剧专源与全部点播源的动漫分区聚合；日韩新番、国产国创、剧场版一页直达，点开即播。</div>
+      </div>
+      <div class="page-actions">
+        <span class="anime-badge pill pill-accent" title="已启用的番剧专源数量">${icon('sparkle', 13)} 番剧源 ${animeSources.length}</span>
+        <button class="btn btn-ghost btn-sm" data-action="anime-refresh">${icon('refresh', 15)} 刷新</button>
+      </div>
+    </div>
+    <div class="filter-bar anime-filters">
+      <div class="filter-row"><span class="filter-label">番源</span><div class="filter-scroll">${sourceChips}</div></div>
+      <div class="filter-row"><span class="filter-label">类型</span><div class="filter-scroll">${catChips}</div></div>
+    </div>
+    <div id="anime-grid">${grid}</div>
   </div>`;
   content.scrollTop = preserveScroll ? scroll : 0;
 }
@@ -2296,6 +2516,14 @@ function renderSettings() {
         <div class="setting-control"><select class="p-input" style="width:100px;height:34px;background:var(--input-bg);border:1px solid var(--line);color:var(--ink)" data-setting="player.speed" data-num="1" aria-label="默认倍速">${speedOpts}</select></div></div>
       <div class="setting-row"><div><div class="setting-label">自动播放下一集</div><div class="setting-desc">当前剧集播完后自动切到同一线路的下一集。</div></div>
         <div class="setting-control">${switchRow('player.autoNext', st.player.autoNext !== false, '自动连播')}</div></div>
+      <div class="setting-row"><div><div class="setting-label">跳过片头片尾</div><div class="setting-desc">剧集、动漫、综艺播放时，在进度条上方显示「跳过片头 / 跳过片尾 · 下一集」按钮；电影与剧场版不启用。</div></div>
+        <div class="setting-control">${switchRow('skip.enabled', st.skip?.enabled !== false, '跳过片头片尾')}</div></div>
+      <div class="setting-row"><div><div class="setting-label">片头时长</div><div class="setting-desc">开播多少秒内显示「跳过片头」；设为 0 关闭片头跳过。</div></div>
+        <div class="setting-control"><input class="range" type="range" min="0" max="300" step="5" value="${clamp(Number(st.skip?.introSec ?? 90) || 0, 0, 300)}" data-range="skip.introSec" data-setting="skip.introSec" data-num="1" aria-label="片头时长"><span class="range-val" data-val-for="skip.introSec">${fmtSkipSec(st.skip?.introSec ?? 90)}</span></div></div>
+      <div class="setting-row"><div><div class="setting-label">片尾时长</div><div class="setting-desc">距离结束还剩多少秒时显示「跳过片尾 · 下一集」；设为 0 关闭片尾跳过。</div></div>
+        <div class="setting-control"><input class="range" type="range" min="0" max="300" step="5" value="${clamp(Number(st.skip?.outroSec ?? 60) || 0, 0, 300)}" data-range="skip.outroSec" data-setting="skip.outroSec" data-num="1" aria-label="片尾时长"><span class="range-val" data-val-for="skip.outroSec">${fmtSkipSec(st.skip?.outroSec ?? 60)}</span></div></div>
+      <div class="setting-row"><div><div class="setting-label">自动跳过（不询问）</div><div class="setting-desc">开启后进入片头区间会自动跳到片头结束，片尾剩余不足设定秒数时自动进入下一集；关闭时只显示按钮，由你点击跳过。</div></div>
+        <div class="setting-control">${switchRow('skip.auto', !!st.skip?.auto, '自动跳过')}</div></div>
     </section>
 
     <section class="settings-section" id="sec-subtitle">
@@ -2463,9 +2691,15 @@ async function saveSubtitleKey() {
   finally { if (btn) { btn.disabled = false; btn.textContent = '保存 Key'; } }
 }
 
+function fmtSkipSec(v) {
+  const n = Math.round(Number(v) || 0);
+  return n <= 0 ? '关闭' : `${n} 秒`;
+}
+
 function rangeText(path, v) {
   const n = Number(v);
   if (path === 'glass') return `${Math.round(n * 100)}%`;
+  if (path === 'skip.introSec' || path === 'skip.outroSec') return fmtSkipSec(n);
   if (path === 'adWarning.seconds') return `${Math.round(n)} 秒`;
   if (path === 'adWarning.intervalMin') return `${Math.round(n)} 分钟`;
   if (path === 'subtitle.threshold') return `${Math.round(n)} 分`;
@@ -2571,17 +2805,12 @@ async function handleAction(action, el, e) {
       break;
     }
     case 'hero-prev': case 'hero-next': {
-      const items = (featuredSection()?.items || []).slice(0, 6);
-      if (!items.length) break;
-      S.home.heroIndex = (S.home.heroIndex + (action === 'hero-next' ? 1 : -1) + items.length) % items.length;
-      const hero = $('#home-hero'); if (hero) hero.outerHTML = heroMarkup(items, S.home.heroTitle);
+      switchHero(S.home.heroIndex + (action === 'hero-next' ? 1 : -1), action === 'hero-next' ? 1 : -1);
       break;
     }
     case 'hero-dot': {
-      const items = (featuredSection()?.items || []).slice(0, 6);
-      if (!items.length) break;
-      S.home.heroIndex = clamp(Number(ds.idx) || 0, 0, items.length - 1);
-      const hero = $('#home-hero'); if (hero) hero.outerHTML = heroMarkup(items, S.home.heroTitle);
+      const idx = clamp(Number(ds.idx) || 0, 0, 5);
+      if (idx !== S.home.heroIndex) switchHero(idx, idx > S.home.heroIndex ? 1 : -1);
       break;
     }
     case 'play-item': await playItemById(ds.source, ds.id, null); break;
@@ -2650,6 +2879,11 @@ async function handleAction(action, el, e) {
     }
     case 'browse-more': if (!S.browse.loadingMore) fetchBrowse(true); break;
     case 'browse-retry': if (S.route.name === 'discover') fetchBrowse(false); break;
+    case 'anime-source': navigate(animeURL(ds.source || 'all', S.anime.cat || 'anime')); break;
+    case 'anime-cat': navigate(animeURL(S.anime.source || 'all', ds.cat || 'anime')); break;
+    case 'anime-more': if (S.route.name === 'anime') fetchAnime(true); break;
+    case 'anime-retry': if (S.route.name === 'anime') fetchAnime(false); break;
+    case 'anime-refresh': S.anime.key = ''; S.anime.data = null; renderAnime(); break;
     case 'rank-board': {
       const id = ds.board || 'hot';
       if (S.ranks.board === id) break;
@@ -2851,7 +3085,7 @@ function bindEvents() {
         value = Number(t.value);
         if (!Number.isFinite(value)) return;
       } else value = t.value;
-      if (['adWarning.seconds', 'adWarning.intervalMin', 'subtitle.threshold', 'concurrency', 'danmaku.fontSize'].includes(path)) {
+      if (['adWarning.seconds', 'adWarning.intervalMin', 'subtitle.threshold', 'concurrency', 'danmaku.fontSize', 'skip.introSec', 'skip.outroSec'].includes(path)) {
         value = Math.round(Number(value));
       }
       await setSettingPath(path, value);

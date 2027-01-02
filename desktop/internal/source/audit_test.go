@@ -70,3 +70,20 @@ func TestAuditSlowThresholdAndGroups(t *testing.T) {
 	}
 	_ = model.SourceConfig{}
 }
+
+func TestPickAuditReplacementKeepsSourceClass(t *testing.T) {
+	general := vodProbe{cand: vodCandidate{name: "综合", api: "https://a.example/api.php/provide/vod/", group: "a"}, ok: true, clean: true, latency: 300 * time.Millisecond}
+	anime := vodProbe{cand: vodCandidate{name: "番剧", api: "https://b.example/api.php/provide/vod/", group: "b", anime: true}, ok: true, latency: 400 * time.Millisecond}
+	pool := []vodProbe{general, anime}
+	got, ok := pickAuditReplacementFor(vodProbe{ok: false}, pool, map[string]bool{}, map[string]bool{}, true)
+	if !ok || got.cand.name != "番剧" {
+		t.Fatalf("anime slot picked %+v %v, want 番剧", got.cand, ok)
+	}
+	got2, ok2 := pickAuditReplacement(vodProbe{ok: false}, pool, map[string]bool{}, map[string]bool{})
+	if !ok2 || got2.cand.name != "综合" {
+		t.Fatalf("general slot picked %+v %v, want 综合", got2.cand, ok2)
+	}
+	if got3, ok3 := pickAuditReplacement(vodProbe{ok: false}, pool[:0], map[string]bool{}, map[string]bool{}); ok3 {
+		t.Fatalf("empty pool returned %+v", got3)
+	}
+}

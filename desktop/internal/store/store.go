@@ -53,6 +53,7 @@ func DefaultState() model.State {
 				Bilibili:   true,
 			},
 			Player: model.PlayerSettings{Speed: 1.0, AutoNext: true, Volume: 0.9},
+			Skip:   model.SkipSettings{Enabled: true, IntroSec: 90, OutroSec: 60},
 		},
 		Library: model.Library{
 			Favorites: []model.MediaItem{},
@@ -166,6 +167,13 @@ func (s *Store) migrate() {
 	if dm.FontSize < 14 || dm.FontSize > 44 {
 		dm.FontSize = 24
 	}
+	sk := &s.State.Settings.Skip
+	if sk.IntroSec == 0 && sk.OutroSec == 0 && !sk.Enabled {
+		// State files written before v1.0.9 have no skip block: start with
+		// the defaults (90 s intro / 60 s outro, click-to-skip).
+		sk.Enabled, sk.IntroSec, sk.OutroSec = true, 90, 60
+	}
+	clampSkip(sk)
 	if dm.Speed < 0.4 || dm.Speed > 3 {
 		dm.Speed = 1.0
 	}
@@ -265,6 +273,7 @@ func (s *Store) UpdateSettings(patch map[string]any) (model.Settings, error) {
 	if next.SearchTimeoutMs < 1500 || next.SearchTimeoutMs > 3000 {
 		next.SearchTimeoutMs = 2200
 	}
+	clampSkip(&next.Skip)
 	if next.Concurrency < 4 || next.Concurrency > 96 {
 		next.Concurrency = 40
 	}
@@ -442,4 +451,14 @@ func (s *Store) ClearSearches() error {
 	s.State.Library.Searches = []string{}
 	s.mu.Unlock()
 	return s.Save()
+}
+
+// clampSkip keeps the intro/outro skip window inside sane bounds (0…600 s).
+func clampSkip(sk *model.SkipSettings) {
+	if sk.IntroSec < 0 || sk.IntroSec > 600 {
+		sk.IntroSec = 90
+	}
+	if sk.OutroSec < 0 || sk.OutroSec > 600 {
+		sk.OutroSec = 60
+	}
 }

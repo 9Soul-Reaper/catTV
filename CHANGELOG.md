@@ -2,6 +2,28 @@
 
 All notable changes to catTV are documented here. The format loosely follows Keep a Changelog and the project uses semantic versioning.
 
+## [1.0.9] - 2027-01-02
+
+### Added
+- **看番 hub（侧栏「看番」/ `#/anime`）**: dedicated anime catalogue (魔都动漫 `caiji.moduapi.cc`, marked `anime:true`) plus every enabled source's anime section, aggregated through `/api/browse` with new unified ids `anime` / `anime_jp` / `anime_cn` / `anime_west` / `anime_hk` / `anime_movie`. Chips let users filter by 日韩 / 国产 / 欧美 / 港台 / 剧场版 or pick a single source (番剧专源 gets a 番 badge). Android `SourceEngine` maps the same aliases.
+- **跳过片头片尾**: player shows a glass pill above the bar — 「跳过片头 · 片头剩 m:ss」 inside the intro window and 「跳过片尾 · 下一集」 in the outro window (only when a next episode exists). Settings gains 开关 / 片头秒数 / 片尾秒数 / 自动跳过 (defaults on, 90 s / 60 s / click-to-skip). Movies and 剧场版 are excluded, live streams never show it. Backed by `model.SkipSettings` (`skip`), clamped to 0–600 s on desktop (`store.clampSkip`) and Android (`Store.sanitizeSettings`).
+- **More sources (verified 2027-01-02)**: VOD pool adds 暴风资源 `apibfzy.com` + `bfzy2.tv` (same-group mirror), 优质资源 `api.yyzy-tv.vip/inc/apijson.php`, iQIYI资源 `www.iqiyizyapi.com`; dead/query-ignoring entries removed (U酷 502, 最大资源 ignores `wd`, 樱花/NT动漫 unreachable). Live lists re-ordered and expanded to 12 enabled from a 19-list verified pool; GitHub-hosted lists switched to jsDelivr CDN after raw.githubusercontent.com dropped 8 of 10 connections in one sync (now 12/12), dead lists removed (月辰 0 channels, iptv-org 澳门 6, Kimentanm promo-heavy). `PresetVersion 12`.
+- **Anime-aware failover**: `AuditSources` and `healDownSource` only replace an anime slot with another anime catalogue (and a general slot with a general one), never reusing an already-enabled host/group, so the 看番 source cannot be swapped out by a general VOD mirror.
+
+### Fixed
+- **Seek preview froze on one frame / was slow**: `pumpSeekThumb` now debounces drags (70 ms settle, never seeks for intermediate positions), prewarms the muted decoder 1.5 s after playback starts, and only paints after `seeking===false` with `readyState>=2` and the decoder positioned at the requested time — previously `currentTime` flipped immediately to the target while the old frame was still displayed and `_thumbDrawnAt` then suppressed the real repaint, so the bubble never changed. Verified on a 180 s local video: hover at 30 % → frame at 0:54 in 608 ms (hash A), hover at 72 % → frame at 2:09 in 595 ms (hash B), shapes differ; loading shimmer while a frame is fetched; main HLS buffer tightened (back 15→10 s, forward 24→18 s max 36 s, max buffer 26→18 MB).
+- **Cold category pages were nearly empty**: `CMS.Browse` no longer waits for the class list (`ac=list`) inside the 2.6 s unified-browse window; it uses cached categories and refreshes them in the background through a per-source single-flight (`catMu/catsLoading`). Thin merged pages (<24 items) are cached 6 s instead of 45 s. `SyncPresets` also primes category lists in the background (`warmCats`). First 看番 request after warm-up: 20 items (`anime`)/20 (`anime_jp`) within the window; retest 31–42 items.
+- **All sources could stay 4 minutes in cooldown after a transient network blip**: `Home`, unified browse and search now reset open-circuit cooldowns when no usable source remains (`resetDownPreset`), and concurrent `Home` rounds share one in-flight fetch (`homeMu/homeRun`) so boot warm-up and the first screen no longer double the upstream burst.
+- **No-useless-source check**: 17 candidates → 17 healthy from 16 VOD + 1 anime; enabled 13 VOD + 1 anime + 3 backup + 12 live lists (verified by `TestLiveSyncPresetsDryRun`).
+
+### UI
+- **Hero pager redesign**: the two floating circles over the artwork were removed; prev / progress dots / next now live in a single frosted pill at the bottom-right (`.hero-pager`, 185×42 px, 22 px from edges), the active dot fills as a 7.5 s progress bar and pauses on hover. Slide changes cross-fade/slide with staggered copy reveal instead of replacing the whole section, and the next backdrop is preloaded.
+- **Smoother shell**: spring-eased button/chip/poster/continue-card transitions, modal pop-in, rail overflow handling (8 items now), bounded front-end caches (`S.items` 900, `detailCache` 36).
+- **看番 visual**: header badge, source chips with 番 tag, category chips, staggered card entrance.
+
+### Builds
+- Windows EXE 2,798,080 B; Android APK 305,311 B (`versionName 1.0.9`, `versionCode 10`); Linux tar.gz 2,641,649 B; deb 2,658,660 B.
+
 ## [1.0.8] - 2027-01-02
 
 ### Second pass — sources, responsiveness, preview reliability

@@ -93,7 +93,7 @@ func New(st *store.Store, mgr *source.Manager, px *proxy.Proxy, sub *subtitle.Se
 		}
 	}
 	if opt.Version == "" {
-		opt.Version = "1.0.8"
+		opt.Version = "1.0.9"
 	}
 	s := &Server{st: st, mgr: mgr, px: px, sub: sub, dm: dm, opt: opt, token: token, start: time.Now(), upd: selfupdate.New("")}
 	s.static = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

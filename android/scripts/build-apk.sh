@@ -10,8 +10,8 @@
 #   ANDROID_SDK_ROOT  Android SDK root (also accepts ANDROID_HOME)
 #   ANDROID_JAR       full path to android.jar (default: $ANDROID_SDK_ROOT/platforms/android-35/android.jar)
 #   BUILD_TOOLS       full path to a build-tools directory (default: newest under $ANDROID_SDK_ROOT/build-tools)
-#   VERSION_NAME      versionName written into the APK (default 1.0.8)
-#   VERSION_CODE      versionCode (default 9)
+#   VERSION_NAME      versionName written into the APK (default 1.0.9)
+#   VERSION_CODE      versionCode (default 10)
 #   KEYSTORE          signing keystore (default android/cattv.keystore, tracked in git)
 set -euo pipefail
 
@@ -21,8 +21,8 @@ ROOT="$(cd "$ANDROID_DIR/.." && pwd)"
 APP="$ANDROID_DIR/app/src/main"
 BUILD="$ANDROID_DIR/build"
 
-VERSION_NAME="${VERSION_NAME:-1.0.8}"
-VERSION_CODE="${VERSION_CODE:-9}"
+VERSION_NAME="${VERSION_NAME:-1.0.9}"
+VERSION_CODE="${VERSION_CODE:-10}"
 KEYSTORE="${KEYSTORE:-$ANDROID_DIR/cattv.keystore}"
 KEYSTORE_PASS="${KEYSTORE_PASS:-android}"
 KEY_ALIAS="${KEY_ALIAS:-mujian}"

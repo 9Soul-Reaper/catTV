@@ -225,3 +225,18 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 - 内置候选精简为 14 个（12 个唯一组）：非凡、红牛、虎牙、360zy.com / 360zyzz.com、金鹰、百度、光速、魔都、如意 cj.rytvapi.com / bycj.rytvapi.com、豪华、U酷、最大。实测启用 11 个（最大因搜索忽略关键词被剔除，仍留在候选中；360zyzz 与 bycj 作为同组备用）。
 - 已删除的失效候选：极速、新浪、索尼、暴风、电影天堂、速播、量子、1080、樱花、快车、茅台、iKun、天涯、魔爪、闪电、无尽（403）、天空、卧龙/黑木耳/快车（返回网页或跳转页）、小猫咪/快看/极光/鱼乐/豆瓣/好资源/快手（超时或 502）、海外看/快帆/乐视（TLS 中断或 502）。
 - 巡检策略：启用源无响应或搜索探测 >2 秒即替换/停用；替换候选必须通过同一套探测（搜索命中 + 成人占比 + 直链校验），慢源只接受快 300ms 以上者；没有可用替换时，失效源会被停用而不是留在列表里拖慢每次搜索。
+
+
+### v1.0.9 源仓（2027-01-02 实测）
+
+| 类型 | 变更 | 实测结果 |
+| --- | --- | --- |
+| 点播（删除） | U酷资源 `api.ukuapi88.com`、最大资源 `api.zuidapi.com` | U酷 Bad Gateway；最大资源忽略 `wd` 返回最新列表（`ignore` 判定）。两者已从桌面与 Android 候选清单移除。 |
+| 点播（新增） | 暴风资源 `apibfzy.com` / `bfzy2.tv`（同组镜像）、优质资源 `api.yyzy-tv.vip/inc/apijson.php`、iQIYI资源 `www.iqiyizyapi.com` | 17 个候选 17 个健康；最终启用 13 个点播源 + 3 个备用（360zyzz、bycj.rytvapi、bfzy2）。 |
+| 番剧专源（新增） | 魔都动漫 `caiji.moduapi.cc`（`anime:true`） | 动漫分类：国产/日韩/欧美/港台/动漫电影（里番分类由适配器屏蔽）；searchProbe「海贼王」7 条命中、直链可用；樱花 `m3u8.apiyhzy.com`（超时）与 NT动漫 `www.ntyou.com`（502）未纳入候选。 |
+| 直播（删除） | 月辰 IPTV（0 可用）、iptv-org 澳门（6 可用）、Kimentanm IPTV（推广 44/122） | 不满足 ≥20 可用频道或推广占比 ≤15% 规则，已从候选移除。 |
+| 直播（新增/改址） | itvlist 自动刷新、zbefine 综合、suxuang IPv4、BigBigGrandG 集合、Guovin 自动测速、epg.pw 大陆频道、iptv-org 娱乐/少儿/动漫/新闻、vamoschuck 茶客、xykt 国产直播、YanG 集合 | 全部改走 `cdn.jsdelivr.net/gh/<repo>@<branch>/...`；最终启用 12 个列表（708 个去重频道、44 个分组）。 |
+
+- **分类探针**：番剧专源使用 `animeProbeQueries = {"海贼王","火影忍者"}`，其余仍用 `{"庆余年","甄嬛传"}`；`probeCandidate` 的两条搜索、直链校验与目录审计规则不变。
+- **巡检/自动换源**：`pickAuditReplacementFor(wantAnime)` 与 `healDownSource` 仅在同类别候选中选择，且跳过已启用源占用的 host/group；番剧槽位不会旁落到综合源。
+- **冷却复位**：`resetDownPreset()` 在所有点播源处于熔断窗口时复位，避免瞬时网络抖动导致 4 分钟空页。

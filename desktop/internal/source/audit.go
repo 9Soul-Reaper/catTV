@@ -55,6 +55,11 @@ func presetGroupForAPI(api string) string {
 			return p.Group
 		}
 	}
+	for _, p := range presetAnimeSources {
+		if strings.ToLower(normalizeAPI(p.URL)) == norm {
+			return p.Group
+		}
+	}
 	if u, err := url.Parse(api); err == nil && u.Hostname() != "" {
 		return strings.ToLower(u.Hostname())
 	}
@@ -72,8 +77,15 @@ func apiHost(api string) string {
 // pool, skipping hosts/groups that are already in use. For a slow (but alive)
 // source only a meaningfully faster candidate counts.
 func pickAuditReplacement(cur vodProbe, pool []vodProbe, usedHost, usedGroup map[string]bool) (vodProbe, bool) {
+	return pickAuditReplacementFor(cur, pool, usedHost, usedGroup, false)
+}
+
+// pickAuditReplacementFor is pickAuditReplacement restricted to candidates of
+// the same class: a general VOD slot only accepts general catalogues and an
+// anime slot only accepts anime catalogues.
+func pickAuditReplacementFor(cur vodProbe, pool []vodProbe, usedHost, usedGroup map[string]bool, wantAnime bool) (vodProbe, bool) {
 	for _, p := range pool {
-		if !p.ok || p.cand.api == "" {
+		if !p.ok || p.cand.api == "" || p.cand.anime != wantAnime {
 			continue
 		}
 		h := apiHost(p.cand.api)
@@ -151,6 +163,7 @@ func (m *Manager) AuditSources(ctx context.Context) (AuditReport, error) {
 			active[i].pr = m.probeCandidate(pctx, vodCandidate{
 				name: active[i].cfg.Name, api: normalizeAPI(active[i].cfg.API),
 				format: active[i].cfg.Format, searchable: true, group: active[i].grp,
+				anime: active[i].cfg.Anime,
 			})
 		}(i)
 	}
@@ -192,7 +205,7 @@ func (m *Manager) AuditSources(ctx context.Context) (AuditReport, error) {
 	}
 	var pool []vodCandidate
 	seen := map[string]bool{}
-	addPool := func(name, api, group string) {
+	addPool := func(name, api, group string, anime bool) {
 		low := strings.ToLower(normalizeAPI(api))
 		if low == "" || seen[low] || present[low] {
 			return
@@ -201,12 +214,12 @@ func (m *Manager) AuditSources(ctx context.Context) (AuditReport, error) {
 		if group == "" {
 			group = presetGroupForAPI(api)
 		}
-		pool = append(pool, vodCandidate{name: name, api: normalizeAPI(api), format: "json", searchable: true, group: group})
+		pool = append(pool, vodCandidate{name: name, api: normalizeAPI(api), format: "json", searchable: true, group: group, anime: anime})
 	}
 	// 3a) standby preset entries already stored (probed in an earlier sync).
 	for _, c := range list {
 		if c.Preset && c.Kind == "cms" && !c.Enabled {
-			addPool(c.Name, c.API, presetGroupForAPI(c.API))
+			addPool(c.Name, c.API, presetGroupForAPI(c.API), c.Anime)
 		}
 	}
 	// 3b) whitelist catalogues not present in this install yet.
@@ -223,7 +236,21 @@ func (m *Manager) AuditSources(ctx context.Context) (AuditReport, error) {
 		if usedHost[h] || usedGroup[p.Group] {
 			continue
 		}
-		addPool(p.Name, p.URL, p.Group)
+		addPool(p.Name, p.URL, p.Group, false)
+	}
+	for _, p := range presetAnimeSources {
+		if !nameLooksClean(p.Name) {
+			continue
+		}
+		low := strings.ToLower(normalizeAPI(p.URL))
+		if present[low] || seen[low] {
+			continue
+		}
+		h := apiHost(p.URL)
+		if usedHost[h] || usedGroup[p.Group] {
+			continue
+		}
+		addPool(p.Name, p.URL, p.Group, true)
 	}
 
 	poolProbes := make([]vodProbe, 0, len(pool))
@@ -282,7 +309,7 @@ func (m *Manager) AuditSources(ctx context.Context) (AuditReport, error) {
 		if a.idx < 0 || a.idx >= len(next) {
 			continue
 		}
-		cand, ok := pickAuditReplacement(a.pr, poolProbes, usedHost, usedGroup)
+		cand, ok := pickAuditReplacementFor(a.pr, poolProbes, usedHost, usedGroup, a.cfg.Anime)
 		reason := "无响应"
 		if a.pr.ok {
 			reason = "响应过慢"
@@ -313,6 +340,7 @@ func (m *Manager) AuditSources(ctx context.Context) (AuditReport, error) {
 		if ri >= 0 {
 			next[ri].Enabled = true
 			next[ri].Preset = true
+			next[ri].Anime = next[ri].Anime || cand.cand.anime
 			if next[ri].Name == "" {
 				next[ri].Name = cand.cand.name
 			}
@@ -329,7 +357,7 @@ func (m *Manager) AuditSources(ctx context.Context) (AuditReport, error) {
 			}
 			next = append(next, model.SourceConfig{
 				Key: repKey, Name: cand.cand.name, Kind: "cms", API: api, Format: "json",
-				Enabled: true, Searchable: true, AddedAt: time.Now().Unix(), Preset: true,
+				Enabled: true, Searchable: true, AddedAt: time.Now().Unix(), Preset: true, Anime: cand.cand.anime,
 			})
 		}
 		h := apiHost(cand.cand.api)
@@ -365,27 +393,33 @@ func (m *Manager) AuditSources(ctx context.Context) (AuditReport, error) {
 
 	// ---------- 5) persist status ----------
 	st := m.PresetStatus()
-	enabledVOD, backupVOD, live := 0, 0, 0
+	enabledVOD, enabledAnime, backupVOD, live := 0, 0, 0, 0
 	for _, c := range m.st.Sources() {
 		if !c.Preset {
 			continue
 		}
 		if c.Kind == "m3u" {
 			live++
+		} else if c.Anime {
+			if c.Enabled {
+				enabledAnime++
+			} else {
+				backupVOD++
+			}
 		} else if c.Enabled {
 			enabledVOD++
 		} else {
 			backupVOD++
 		}
 	}
-	st.TotalPresetVOD, st.BackupVOD, st.TotalPresetLive = enabledVOD, backupVOD, live
+	st.TotalPresetVOD, st.TotalPresetAnime, st.BackupVOD, st.TotalPresetLive = enabledVOD, enabledAnime, backupVOD, live
 	st.AuditedAt = time.Now().Unix()
 	st.UpdatedAt = time.Now().UnixMilli()
 	if st.State == "" || st.State == "idle" {
 		st.State = "done"
 	}
-	line := fmt.Sprintf("自动巡检：检测 %d 个启用源，替换 %d 个、停用 %d 个，当前启用 %d 个点播源",
-		rep.Checked, len(rep.Replaced), len(rep.Disabled), enabledVOD)
+	line := fmt.Sprintf("自动巡检：检测 %d 个启用源，替换 %d 个、停用 %d 个，当前启用 %d 个点播源 + %d 个番剧源",
+		rep.Checked, len(rep.Replaced), len(rep.Disabled), enabledVOD, enabledAnime)
 	if len(rep.Replaced) > 0 {
 		pairs := make([]string, 0, len(rep.Replaced))
 		for _, rp := range rep.Replaced {

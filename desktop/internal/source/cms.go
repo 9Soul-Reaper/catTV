@@ -29,6 +29,11 @@ type CMS struct {
 	cats   []model.Category
 	catsAt time.Time
 
+	// catMu single-flights the class-list (ac=list) fetch so a cold start
+	// does not send a dozen duplicate category requests per catalogue.
+	catMu       sync.Mutex
+	catsLoading chan struct{}
+
 	// Adult category ids/names discovered from the catalogue's own class list.
 	// Any row or detail that belongs to one of these categories is dropped
 	// even when its title contains no obvious keyword at all.
@@ -562,6 +567,28 @@ func (c *CMS) ensureCats(ctx context.Context) []model.Category {
 	if cats := c.knownCats(); len(cats) > 0 {
 		return cats
 	}
+	c.catMu.Lock()
+	if c.catsLoading != nil {
+		ch := c.catsLoading
+		c.catMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil
+		}
+		return c.knownCats()
+	}
+	ch := make(chan struct{})
+	c.catsLoading = ch
+	c.catMu.Unlock()
+	defer func() {
+		c.catMu.Lock()
+		if c.catsLoading == ch {
+			c.catsLoading = nil
+		}
+		c.catMu.Unlock()
+		close(ch)
+	}()
 	ctx2, cancel := withTimeout(ctx, 6*time.Second)
 	defer cancel()
 	raw, _, base, err := c.get(ctx2, map[string]string{"ac": "list"})
@@ -636,7 +663,18 @@ func (c *CMS) Browse(ctx context.Context, category, page string) (model.BrowseRe
 	if page == "" {
 		page = "1"
 	}
-	cats := c.ensureCats(ctx)
+	// Never spend the browse budget on the class list: use the cached one and
+	// refresh it in the background. Waiting on ac=list here pushed the real
+	// content request past the 2.6 s collection window on a cold start, which
+	// is what left the first 看番 / Discover page nearly empty.
+	cats := c.knownCats()
+	if len(cats) == 0 {
+		go func() {
+			bctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			c.ensureCats(bctx)
+		}()
+	}
 	if c.isAdultCatID(category) {
 		return model.BrowseResult{}, errors.New("该分类已被安全过滤")
 	}

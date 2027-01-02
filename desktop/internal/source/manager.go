@@ -211,6 +211,11 @@ type Manager struct {
 	searchCache map[string]searchCacheEntry
 	flightMu    sync.Mutex
 	flights     map[string]*searchFlight
+
+	// home single-flight: Warm() and the first screen used to issue two
+	// parallel Home() rounds (2× upstream requests on boot).
+	homeMu  sync.Mutex
+	homeRun chan struct{}
 }
 
 type searchFlight struct{ done chan struct{} }
@@ -224,6 +229,42 @@ func NewManager(st *store.Store, client *http.Client) *Manager {
 	}
 	m.Reload()
 	return m
+}
+
+// resetDownPreset clears the open-circuit window on every preset CMS entry.
+// Used when an entire round would otherwise skip all sources (a transient
+// network blip): the next request gets a fresh attempt instead of an empty
+// screen for the full four-minute cooldown.
+func (m *Manager) resetDownPreset() int {
+	m.mu.RLock()
+	list := append([]*entry(nil), m.entries...)
+	m.mu.RUnlock()
+	n := 0
+	for _, e := range list {
+		if e.isDown() {
+			e.mu.Lock()
+			e.downUntil = time.Time{}
+			e.failures = 0
+			if e.cfg.Preset && e.cfg.Kind == "cms" {
+				e.status.State = "idle"
+				e.status.Failures = 0
+			}
+			e.mu.Unlock()
+			n++
+		}
+	}
+	return n
+}
+
+// anyUsableSource reports whether at least one enabled point-on-demand source
+// is outside its open-circuit window.
+func (m *Manager) anyUsableSource(entries []*entry) bool {
+	for _, e := range entries {
+		if e.cfg.Enabled && e.cfg.Kind != "m3u" && !e.isDown() {
+			return true
+		}
+	}
+	return false
 }
 
 // CastPhoto resolves a portrait URL for a cast/crew name (cached on disk).
@@ -442,12 +483,39 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 	if builtinOnly {
 		return []model.Section{}, m.Sources(), false
 	}
+	// Join an in-flight round instead of launching a duplicate set of requests.
+	if !refresh {
+		m.homeMu.Lock()
+		if m.homeRun != nil {
+			wait := m.homeRun
+			m.homeMu.Unlock()
+			select {
+			case <-wait:
+			case <-ctx.Done():
+			}
+		} else {
+			wait := make(chan struct{})
+			m.homeRun = wait
+			m.homeMu.Unlock()
+			defer func() {
+				m.homeMu.Lock()
+				if m.homeRun == wait {
+					m.homeRun = nil
+				}
+				m.homeMu.Unlock()
+				close(wait)
+			}()
+		}
+	}
 	m.ensureHomeCache()
 
 	m.mu.RLock()
 	entries := make([]*entry, len(m.entries))
 	copy(entries, m.entries)
 	m.mu.RUnlock()
+	if len(entries) > 0 && !m.anyUsableSource(entries) {
+		m.resetDownPreset()
+	}
 
 	ch := make(chan []model.Section, len(entries))
 	waitN := 0
@@ -716,6 +784,40 @@ func (m *Manager) saveHomeCache() {
 
 // Warm fills the home shelves (and the disk cache) right after launch so the
 // first page request is answered from memory instead of waiting on upstream.
+// warmCats primes the per-source class lists (ac=list) in the background so
+// the first Discover / 看番 request maps categories instead of falling back to
+// the slow local-filter path on a cold catalogue.
+func (m *Manager) warmCats(budget time.Duration) {
+	m.mu.RLock()
+	var list []*CMS
+	for _, e := range m.entries {
+		if e.cfg.Enabled && e.cfg.Kind == "cms" {
+			if c, ok := e.adapter.(*CMS); ok {
+				list = append(list, c)
+			}
+		}
+	}
+	m.mu.RUnlock()
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	for _, c := range list {
+		wg.Add(1)
+		go func(c *CMS) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			_ = c.ensureCats(ctx)
+		}(c)
+	}
+	wg.Wait()
+}
+
 func (m *Manager) Warm() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1237,6 +1339,9 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 			defer wg.Done()
 			m.personSearchBranch(wctx, q, func() bool { return titleHit.Load() }, record)
 		}()
+		if !m.anyUsableSource(entries) {
+			m.resetDownPreset()
+		}
 		for _, e := range entries {
 			if !e.cfg.Enabled || !e.cfg.Searchable || e.isDown() {
 				continue

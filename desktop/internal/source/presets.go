@@ -18,20 +18,23 @@ import (
 
 // PresetVersion bumps whenever the bundled pack list or selection policy
 // changes, so existing installs refresh their curated sources on next launch.
-const PresetVersion = 11
+const PresetVersion = 12
 
 // maxPresetVOD is the number of curated on-demand sources kept enabled after
 // probing. The pool is much larger than the cap; only the fastest healthy
 // entries are enabled so 15 sources stay responsive.
-const maxPresetVOD = 18
+const maxPresetVOD = 20
 
 // maxBackupVOD is how many extra healthy candidates are kept disabled as a
 // warm standby pool. When an active source trips the circuit breaker the
 // manager promotes one of these automatically (see healDownSource).
-const maxBackupVOD = 5
+const maxBackupVOD = 6
 
 // maxPresetLive is the number of public IPTV playlists kept enabled.
-const maxPresetLive = 10
+const maxPresetLive = 12
+
+// maxPresetAnime is how many dedicated anime catalogues (看番 hub) are enabled.
+const maxPresetAnime = 4
 
 type presetEntry struct {
 	Name  string
@@ -43,9 +46,10 @@ type presetEntry struct {
 // entry is re-probed on sync; dead ones fall out automatically and the fastest
 // healthy 15 are enabled (one per Group), the next 3 stay as disabled backup.
 var presetVODSources = []presetEntry{
-	// Verified live on 2026-01-02 (search + detail + direct stream probes).
-	// Dead catalogues from earlier packs were dropped so a sync no longer
-	// spends most of its window timing out on retired sites.
+	// All entries below passed a live probe on 2027-01-02 (search hit +
+	// detail + direct stream). Dead or query-ignoring catalogues (U酷返回502、
+	// 最大资源忽略搜索词、樱花/NT动漫不可达) were removed so a sync never
+	// wastes its window on them; mirrors share a Group and only one is enabled.
 	{Name: "非凡影视", URL: "https://api.ffzyapi.com/api.php/provide/vod/", Group: "ffzy"},
 	{Name: "红牛资源", URL: "https://www.hongniuzy2.com/api.php/provide/vod/", Group: "hongniu"},
 	{Name: "虎牙资源", URL: "https://www.huyaapi.com/api.php/provide/vod/from/hym3u8", Group: "huya"},
@@ -58,25 +62,56 @@ var presetVODSources = []presetEntry{
 	{Name: "如意资源", URL: "https://cj.rytvapi.com/api.php/provide/vod/", Group: "ruyi"},
 	{Name: "如意资源", URL: "https://bycj.rytvapi.com/api.php/provide/vod/", Group: "ruyi"},
 	{Name: "豪华资源", URL: "https://hhzyapi.com/api.php/provide/vod/", Group: "haohua"},
-	{Name: "U酷资源", URL: "https://api.ukuapi88.com/api.php/provide/vod/", Group: "uku"},
-	{Name: "最大资源", URL: "https://api.zuidapi.com/api.php/provide/vod/", Group: "zuida"},
+	{Name: "暴风资源", URL: "https://apibfzy.com/api.php/provide/vod/", Group: "baofeng"},
+	{Name: "暴风资源", URL: "https://bfzy2.tv/api.php/provide/vod/", Group: "baofeng"},
+	{Name: "优质资源", URL: "https://api.yyzy-tv.vip/inc/apijson.php", Group: "youzhi"},
+	{Name: "iQIYI资源", URL: "https://www.iqiyizyapi.com/api.php/provide/vod/", Group: "iqiyi"},
 }
 
-// presetLiveLists: public IPTV playlists. Up to maxPresetLive (10) healthy
-// lists are kept, in this priority order.
+// presetAnimeSources are catalogues dedicated to anime / 番剧. They are probed
+// with anime titles only, tagged Anime=true and surfaced first on the 看番 hub.
+// Unreachable entries are dropped by the same probe that filters VOD sources.
+var presetAnimeSources = []presetEntry{
+	// Dedicated anime catalogue. Other well-known anime-only stations tested
+	// on 2027-01-02 (樱花 m3u8.apiyhzy.com timeout、NT动漫 502) were dropped
+	// until they answer again; the 看番 hub still aggregates the anime
+	// sections of every enabled VOD source.
+	{Name: "魔都动漫", URL: "https://caiji.moduapi.cc/api.php/provide/vod/", Group: "modudongman"},
+}
+
+// presetLiveLists: public IPTV playlists. Up to maxPresetLive (12) healthy
+// lists are kept, in this priority order. The v1.0.9 block was fetched and
+// parsed successfully on 2027-01-02 (channel counts in docs/SOURCES.md).
 var presetLiveLists = []presetEntry{
+	// Fetched and parsed on 2027-01-02. Lists that returned zero usable
+	// channels (月辰 0、iptv-org 澳门 6) or were mostly promo blocks
+	// (Kimentanm 推广 44/122) were removed. GitHub-hosted lists use jsDelivr
+	// CDN URLs: raw.githubusercontent.com dropped connections when 20 lists
+	// were fetched at once (sync kept only 11 of 12 on that run), while the
+	// jsDelivr mirror stayed stable. The first twelve healthy lists fill the
+	// enabled slots; the rest stay as swap-in candidates.
 	{Name: "iptv-org 中国", URL: "https://iptv-org.github.io/iptv/countries/cn.m3u"},
 	{Name: "自动测速 IPv4", URL: "https://live.zbds.top/tv/iptv4.m3u"},
-	{Name: "光年 GNTV", URL: "https://raw.githubusercontent.com/YueChan/Live/refs/heads/main/GNTV.m3u"},
-	{Name: "vbskycn IPv4", URL: "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u"},
-	{Name: "Kimentanm IPTV", URL: "https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u"},
-	{Name: "月辰 IPTV", URL: "https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u"},
-	{Name: "BurningC4 IPTV", URL: "https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u"},
+	{Name: "光年 GNTV", URL: "https://cdn.jsdelivr.net/gh/YueChan/Live@main/GNTV.m3u"},
+	{Name: "vbskycn IPv4", URL: "https://cdn.jsdelivr.net/gh/vbskycn/iptv@master/tv/iptv4.m3u"},
+	{Name: "itvlist 自动刷新", URL: "https://cdn.jsdelivr.net/gh/mzky/checklist@master/itvlist.m3u"},
+	{Name: "zbefine 综合", URL: "https://cdn.jsdelivr.net/gh/zbefine/iptv@main/iptv.m3u"},
+	{Name: "suxuang IPv4", URL: "https://cdn.jsdelivr.net/gh/suxuang/myIPTV@main/ipv4.m3u"},
+	{Name: "BigBigGrandG 集合", URL: "https://cdn.jsdelivr.net/gh/BigBigGrandG/IPTV-URL@release/Gather.m3u"},
+	{Name: "Guovin 自动测速", URL: "https://cdn.jsdelivr.net/gh/Guovin/iptv-api@gd/output/result.m3u"},
+	{Name: "epg.pw 大陆频道", URL: "https://epg.pw/test_channels.m3u"},
+	{Name: "iptv-org 新闻", URL: "https://iptv-org.github.io/iptv/categories/news.m3u"},
+	{Name: "iptv-org 娱乐", URL: "https://iptv-org.github.io/iptv/categories/entertainment.m3u"},
+	{Name: "iptv-org 中文", URL: "https://iptv-org.github.io/iptv/languages/zho.m3u"},
+	{Name: "iptv-org 少儿", URL: "https://iptv-org.github.io/iptv/categories/kids.m3u"},
+	{Name: "iptv-org 动漫", URL: "https://iptv-org.github.io/iptv/categories/animation.m3u"},
+	{Name: "vamoschuck 茶客", URL: "https://cdn.jsdelivr.net/gh/vamoschuck/TV@main/M3U"},
 	{Name: "iptv-org 香港", URL: "https://iptv-org.github.io/iptv/countries/hk.m3u"},
 	{Name: "iptv-org 台湾", URL: "https://iptv-org.github.io/iptv/countries/tw.m3u"},
-	{Name: "iptv-org 澳门", URL: "https://iptv-org.github.io/iptv/countries/mo.m3u"},
-	{Name: "iptv-org 中文", URL: "https://iptv-org.github.io/iptv/languages/zho.m3u"},
-	{Name: "fanmingming IPv6", URL: "https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/ipv6.m3u"},
+	{Name: "BurningC4 IPTV", URL: "https://cdn.jsdelivr.net/gh/BurningC4/Chinese-IPTV@master/TV-IPV4.m3u"},
+	{Name: "xykt 国产直播", URL: "https://xykt-fix.github.io/unf.m3u"},
+	{Name: "YanG 集合", URL: "https://cdn.jsdelivr.net/gh/YanG-1989/m3u@main/Gather.m3u"},
+	{Name: "fanmingming IPv6", URL: "https://cdn.jsdelivr.net/gh/fanmingming/live@main/tv/m3u/ipv6.m3u"},
 }
 
 // PresetCatalog returns a human-readable listing for the Sources screen.
@@ -89,7 +124,11 @@ func PresetCatalog() map[string]any {
 	for _, p := range presetLiveLists {
 		lives = append(lives, map[string]string{"name": p.Name, "url": p.URL})
 	}
-	return map[string]any{"version": PresetVersion, "vodConfigs": vods, "liveLists": lives, "maxVod": maxPresetVOD, "maxBackup": maxBackupVOD, "maxLive": maxPresetLive}
+	animes := make([]map[string]string, 0, len(presetAnimeSources))
+	for _, p := range presetAnimeSources {
+		animes = append(animes, map[string]string{"name": p.Name, "url": p.URL})
+	}
+	return map[string]any{"version": PresetVersion, "vodConfigs": vods, "animeConfigs": animes, "liveLists": lives, "maxVod": maxPresetVOD, "maxBackup": maxBackupVOD, "maxLive": maxPresetLive, "maxAnime": maxPresetAnime}
 }
 
 // PresetStatus returns the last persisted sync status.
@@ -203,6 +242,7 @@ type vodCandidate struct {
 	format     string
 	searchable bool
 	group      string
+	anime      bool // dedicated anime catalogue: probed with anime titles
 }
 
 type vodProbe struct {
@@ -230,6 +270,9 @@ func nameLooksClean(name string) bool {
 // different titles catch sites that ignore the search term and simply return
 // their latest uploads (which used to slip past a single-title probe).
 var probeQueries = []string{"庆余年", "甄嬛传"}
+
+// animeProbeQueries are two evergreen anime titles used for anime-only sources.
+var animeProbeQueries = []string{"海贼王", "火影忍者"}
 
 func probeRelevance(items []model.MediaItem, q string) int {
 	n := 0
@@ -271,10 +314,14 @@ func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 		stats SearchAuditStats
 		err   error
 	}
-	results := make([]probeRes, len(probeQueries))
+	queries := probeQueries
+	if c.anime {
+		queries = animeProbeQueries
+	}
+	results := make([]probeRes, len(queries))
 	var audit CatalogAudit
 	var wg sync.WaitGroup
-	for i, q := range probeQueries {
+	for i, q := range queries {
 		wg.Add(1)
 		go func(i int, q string) {
 			defer wg.Done()
@@ -286,7 +333,7 @@ func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 	out.latency = time.Since(start)
 
 	var anchor *model.MediaItem
-	for i, q := range probeQueries {
+	for i, q := range queries {
 		r := results[i]
 		if r.err != nil {
 			// The primary show must answer. A flaky second lookup is skipped:
@@ -483,6 +530,46 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 	}
 	wg.Wait()
 
+	// ---------- 2b) probe dedicated anime catalogues (看番) ----------
+	var animeCandidates []vodCandidate
+	seenAnimeAPI := map[string]bool{}
+	for _, src := range presetAnimeSources {
+		api := normalizeAPI(src.URL)
+		low := strings.ToLower(api)
+		if api == "" || seenAPI[low] || seenAnimeAPI[low] || !nameLooksClean(src.Name) {
+			continue
+		}
+		seenAnimeAPI[low] = true
+		group := src.Group
+		if group == "" {
+			if u, err := url.Parse(api); err == nil {
+				group = strings.ToLower(u.Hostname())
+			} else {
+				group = low
+			}
+		}
+		animeCandidates = append(animeCandidates, vodCandidate{name: src.Name, api: api, format: "json", searchable: true, group: group, anime: true})
+	}
+	animeProbes := make([]vodProbe, len(animeCandidates))
+	if len(animeCandidates) > 0 {
+		asem := make(chan struct{}, 4)
+		var awg sync.WaitGroup
+		for i := range animeCandidates {
+			awg.Add(1)
+			go func(i int) {
+				defer awg.Done()
+				select {
+				case asem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				defer func() { <-asem }()
+				animeProbes[i] = m.probeCandidate(ctx, animeCandidates[i])
+			}(i)
+		}
+		awg.Wait()
+	}
+
 	// Rank: healthy sources first (fastest first), then the merely reachable.
 	sort.SliceStable(probes, func(i, j int) bool {
 		a, b := probes[i], probes[j]
@@ -586,6 +673,34 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 		}
 		backupHost[host] = true
 		backup = append(backup, pickedVod{cand: p.cand, latency: p.latency})
+	}
+	// Anime catalogues: accept any healthy one (host+group unique), up to
+	// maxPresetAnime enabled plus a couple of disabled standbys.
+	var pickedAnime, backupAnime []pickedVod
+	animeReachable := 0
+	for _, p := range animeProbes {
+		if !p.ok {
+			continue
+		}
+		animeReachable++
+		u, err := url.Parse(p.cand.api)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(u.Hostname())
+		grp := p.cand.group
+		if grp == "" {
+			grp = host
+		}
+		if host == "" || usedHost[host] || usedGroup[grp] {
+			continue
+		}
+		if len(pickedAnime) < maxPresetAnime {
+			usedHost[host], usedGroup[grp] = true, true
+			pickedAnime = append(pickedAnime, pickedVod{cand: p.cand, latency: p.latency})
+		} else if len(backupAnime) < 2 {
+			backupAnime = append(backupAnime, pickedVod{cand: p.cand, latency: p.latency})
+		}
 	}
 	status.Skipped += len(candidates) - len(picked) - len(backup)
 	if rejAdult > 0 || rejAds > 0 || taintedUsed > 0 {
@@ -784,6 +899,33 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 		})
 		status.Details = append(status.Details, fmt.Sprintf("备用源 %s（自动接管故障线路）", bv.cand.name))
 	}
+	animeNames := make([]string, 0, len(pickedAnime))
+	for _, av := range pickedAnime {
+		low := strings.ToLower(normalizeAPI(av.cand.api))
+		if userAPIs[low] {
+			continue
+		}
+		key := presetKey("preset-cms", av.cand.api)
+		next = append(next, model.SourceConfig{
+			Key: key, Name: av.cand.name, Kind: "cms", API: av.cand.api, Format: av.cand.format,
+			Enabled: true, Searchable: true, AddedAt: time.Now().Unix(), Preset: true, Anime: true,
+		})
+		animeNames = append(animeNames, av.cand.name)
+	}
+	for _, av := range backupAnime {
+		low := strings.ToLower(normalizeAPI(av.cand.api))
+		if userAPIs[low] {
+			continue
+		}
+		key := presetKey("preset-cms", av.cand.api)
+		next = append(next, model.SourceConfig{
+			Key: key, Name: av.cand.name, Kind: "cms", API: av.cand.api, Format: av.cand.format,
+			Enabled: false, Searchable: true, AddedAt: time.Now().Unix(), Preset: true, Anime: true,
+		})
+	}
+	if len(animeNames) > 0 {
+		status.Details = append(status.Details, "番剧源（看番栏目）："+strings.Join(animeNames, "、"))
+	}
 	if prunedLegacy > 0 {
 		status.Details = append(status.Details, fmt.Sprintf("已清理 %d 个旧版聚合残留源", prunedLegacy))
 	}
@@ -816,6 +958,9 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 	// Right after a (re)sync the home shelves are empty; warm them in the
 	// background so opening the app right away paints from cache.
 	m.Warm()
+	// Prime category lists too: the first 看番 / Discover visit then maps
+	// source tids immediately instead of filtering cold latest pages.
+	go m.warmCats(10 * time.Second)
 
 	// Seed health status for the freshly probed sources so the UI shows real
 	// latencies without waiting for another round of requests.
@@ -823,6 +968,12 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 		key := presetKey("preset-cms", pv.cand.api)
 		if e := m.find(key); e != nil {
 			e.setStatus(nil, pv.latency.Milliseconds())
+		}
+	}
+	for _, av := range pickedAnime {
+		key := presetKey("preset-cms", av.cand.api)
+		if e := m.find(key); e != nil {
+			e.setStatus(nil, av.latency.Milliseconds())
 		}
 	}
 	for key, lat := range liveLatency {
@@ -837,6 +988,12 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 		}
 		if c.Kind == "m3u" {
 			status.TotalPresetLive++
+		} else if c.Anime {
+			if c.Enabled {
+				status.TotalPresetAnime++
+			} else {
+				status.BackupVOD++
+			}
 		} else if c.Enabled {
 			status.TotalPresetVOD++
 		} else {
@@ -856,8 +1013,8 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 		enabledNames = append(enabledNames, pv.cand.name)
 	}
 	status.Details = append([]string{
-		fmt.Sprintf("实测 %d 个候选：%d 个健康，启用 %d 个点播源 + %d 个备用 + %d 个直播列表",
-			len(candidates), reachable, status.TotalPresetVOD, status.BackupVOD, status.TotalPresetLive),
+		fmt.Sprintf("实测 %d 个候选：%d 个健康，启用 %d 个点播源 + %d 个番剧源 + %d 个备用 + %d 个直播列表",
+			len(candidates)+len(animeCandidates), reachable+animeReachable, status.TotalPresetVOD, status.TotalPresetAnime, status.BackupVOD, status.TotalPresetLive),
 		"启用：" + strings.Join(enabledNames, "、"),
 	}, status.Details...)
 	if len(status.Details) > 24 {

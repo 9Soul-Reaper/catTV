@@ -114,6 +114,9 @@ type SourceConfig struct {
 	Searchable bool              `json:"searchable"`
 	AddedAt    int64             `json:"addedAt,omitempty"`
 	Preset     bool              `json:"preset,omitempty"`
+	// Anime marks a catalogue dedicated to anime / 番剧. It is only probed
+	// against anime titles and is highlighted on the 看番 hub.
+	Anime bool `json:"anime,omitempty"`
 }
 
 // DanmakuSettings controls the on-screen bullet-comment engine.
@@ -178,20 +181,21 @@ type DanmakuResult struct {
 
 // PresetSyncStatus tracks the bundled source-pack synchronization.
 type PresetSyncStatus struct {
-	Version         int      `json:"version"`
-	State           string   `json:"state"` // idle | running | done | error
-	SyncedAt        int64    `json:"syncedAt,omitempty"`
-	ImportedVOD     int      `json:"importedVod"`
-	ImportedLive    int      `json:"importedLive"`
-	Existing        int      `json:"existing"`
-	Skipped         int      `json:"skipped"`
-	TotalPresetVOD  int      `json:"totalPresetVod"`
-	TotalPresetLive int      `json:"totalPresetLive"`
-	BackupVOD       int      `json:"backupVod,omitempty"`
-	AuditedAt       int64    `json:"auditedAt,omitempty"`
-	LastError       string   `json:"lastError,omitempty"`
-	Details         []string `json:"details,omitempty"`
-	UpdatedAt       int64    `json:"updatedAt,omitempty"`
+	Version          int      `json:"version"`
+	State            string   `json:"state"` // idle | running | done | error
+	SyncedAt         int64    `json:"syncedAt,omitempty"`
+	ImportedVOD      int      `json:"importedVod"`
+	ImportedLive     int      `json:"importedLive"`
+	Existing         int      `json:"existing"`
+	Skipped          int      `json:"skipped"`
+	TotalPresetVOD   int      `json:"totalPresetVod"`
+	TotalPresetAnime int      `json:"totalPresetAnime,omitempty"`
+	TotalPresetLive  int      `json:"totalPresetLive"`
+	BackupVOD        int      `json:"backupVod,omitempty"`
+	AuditedAt        int64    `json:"auditedAt,omitempty"`
+	LastError        string   `json:"lastError,omitempty"`
+	Details          []string `json:"details,omitempty"`
+	UpdatedAt        int64    `json:"updatedAt,omitempty"`
 }
 
 // Group merges identical titles coming from different sources.
@@ -256,6 +260,15 @@ type PlayerSettings struct {
 	Volume   float64 `json:"volume"`
 }
 
+// SkipSettings controls the intro / outro skip button in the player.
+// IntroSec and OutroSec are seconds; 0 disables that button.
+type SkipSettings struct {
+	Enabled  bool `json:"enabled"`
+	IntroSec int  `json:"introSec"`
+	OutroSec int  `json:"outroSec"`
+	Auto     bool `json:"auto"` // jump without waiting for a click
+}
+
 // Settings is the persisted user preference document.
 type Settings struct {
 	Theme           string           `json:"theme"` // system | light | dark
@@ -265,6 +278,7 @@ type Settings struct {
 	Subtitle        SubtitleSettings `json:"subtitle"`
 	Danmaku         DanmakuSettings  `json:"danmaku"`
 	Player          PlayerSettings   `json:"player"`
+	Skip            SkipSettings     `json:"skip"`
 	SearchTimeoutMs int              `json:"searchTimeoutMs"`
 	Concurrency     int              `json:"concurrency"`
 	ReduceMotion    bool             `json:"reduceMotion"`

@@ -3,7 +3,7 @@
 # Optional: UPX compression (set UPX_BIN or put `upx` on PATH) shrinks the EXE by ~65%.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT="${1:-$ROOT/dist/catTV-1.0.8-windows-x64.exe}"
+OUT="${1:-$ROOT/dist/catTV-1.0.9-windows-x64.exe}"
 mkdir -p "$(dirname "$OUT")"
 (cd "$ROOT/desktop/webui" && go run pack_embed.go)
 cd "$ROOT/desktop"
