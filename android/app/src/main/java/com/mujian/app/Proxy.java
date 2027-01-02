@@ -189,7 +189,11 @@ public class Proxy {
     }
 
     public void handleImage(Exchange ex) {
-        String rawUrl = ex.q("url");
+        serveImageUrl(ex, ex.q("url"), ex.q("ref"));
+    }
+
+    /** Fetch a validated http(s) image through the local cache and relay it. */
+    public void serveImageUrl(Exchange ex, String rawUrl, String ref) {
         try {
             rawUrl = validTarget(rawUrl);
             File cache = new File(imgDir, Net.sha1Hex(rawUrl) + ".img");
@@ -201,8 +205,7 @@ public class Proxy {
                 Map<String, String> h = new LinkedHashMap<>();
                 h.put("User-Agent", Net.DESKTOP_UA);
                 h.put("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8");
-                String ref = ex.q("ref");
-                if (!ref.isEmpty()) h.put("Referer", ref);
+                if (ref != null && !ref.isEmpty()) h.put("Referer", ref);
                 Net.Resp r = Net.open("GET", rawUrl, h, null, 5000, 12000, 6);
                 data = Net.readAll(r, 8 << 20);
                 if (r.code < 200 || r.code >= 300 || data.length == 0) throw new IOException("image HTTP " + r.code);

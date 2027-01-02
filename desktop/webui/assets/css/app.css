@@ -2297,22 +2297,50 @@ html.platform-windows .titlebar-spacer { touch-action: none; }
 /* ==========================================================================
    Theme v13 — 演职员 / 相关推荐 / 多弹幕源
    ========================================================================== */
-.cast-row { display: flex; gap: 18px; overflow-x: auto; padding: 4px 2px 10px; scrollbar-width: thin; }
-.cast-card { display: flex; flex-direction: column; align-items: center; gap: 5px; width: 84px; flex: 0 0 auto; text-align: center; }
-.cast-avatar {
-  width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center;
-  font-family: var(--serif); font-size: 26px; font-weight: 700; color: #F7EFE3;
-  background: linear-gradient(150deg, rgba(230, 170, 105, .55), rgba(120, 92, 70, .45));
-  border: 1px solid rgba(245, 237, 225, .16); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .06);
+/* Cast grid: wraps into tidy rows on every viewport — no horizontal
+   scrollbar (the grey rail under the old cast-row was the #1 complaint). */
+.cast-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(88px, 1fr)); gap: 10px 6px; padding: 4px 0 2px; }
+.cast-card {
+  display: flex; flex-direction: column; align-items: center; gap: 7px; width: 100%; min-width: 0;
+  padding: 10px 4px 9px; border: 1px solid transparent; border-radius: 18px;
+  background: transparent; color: inherit; cursor: pointer; text-align: center;
+  -webkit-tap-highlight-color: transparent;
+  transition: background .18s ease, border-color .18s ease, transform .18s ease;
 }
-.cast-card b { font-size: 12.5px; font-weight: 600; color: var(--ink-2); max-width: 84px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cast-role { font-size: 11px; color: var(--faint); }
+.cast-card:hover { background: var(--surface-2, rgba(255, 255, 255, .045)); border-color: var(--line, rgba(255, 255, 255, .08)); transform: translateY(-2px); }
+.cast-card:active { transform: translateY(0) scale(.98); }
+.cast-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cast-avatar {
+  position: relative; width: 70px; height: 70px; border-radius: 50%; overflow: hidden;
+  display: grid; place-items: center; flex: 0 0 auto;
+  font-family: var(--serif); font-size: 27px; font-weight: 700; color: #FBF3E7;
+  background: linear-gradient(150deg, #C98A55 0%, #8E5B3C 52%, #4E3A31 100%);
+  box-shadow: 0 0 0 2px var(--surface, #1b1512), 0 0 0 3.5px var(--line-strong, rgba(255, 255, 255, .14)), 0 10px 22px rgba(0, 0, 0, .22);
+  transition: box-shadow .18s ease, transform .18s ease;
+}
+.cast-card:hover .cast-avatar { transform: scale(1.03); box-shadow: 0 0 0 2px var(--surface, #1b1512), 0 0 0 3.5px var(--accent-line, rgba(230, 170, 105, .55)), 0 12px 26px rgba(0, 0, 0, .28); }
+.cast-initial { line-height: 1; transform: translateY(-1px); user-select: none; }
+.cast-photo {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 22%;
+  display: block; background: var(--surface, #1b1512);
+}
+.cast-card b { font-size: 12.5px; font-weight: 600; line-height: 1.25; color: var(--ink-2); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cast-role { font-size: 11px; line-height: 1; color: var(--faint); }
 .related-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(144px, 1fr)); gap: 22px 16px; padding: 2px; }
+.poster-reason {
+  position: absolute; left: 8px; bottom: 8px; z-index: 4; max-width: calc(100% - 16px);
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 7px;
+  font-size: 10.5px; font-weight: 600; letter-spacing: .01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  color: #F7EFE3; background: rgba(18, 13, 10, .62); border: 1px solid rgba(255, 255, 255, .14);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+}
+.person-summary { display: inline-flex; align-items: center; gap: 6px; }
 @media (max-width: 760px) {
   .related-grid { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 16px 10px; }
-  .cast-row { gap: 12px; }
-  .cast-card { width: 72px; }
-  .cast-avatar { width: 54px; height: 54px; font-size: 22px; }
+  .cast-grid { grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 6px 4px; }
+  .cast-card { padding: 8px 2px; border-radius: 15px; gap: 6px; }
+  .cast-avatar { width: 58px; height: 58px; font-size: 23px; }
+  .cast-card b { font-size: 11.5px; }
 }
 .dm-sources { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 10px; }
 .dm-source {

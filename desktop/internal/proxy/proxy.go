@@ -13,9 +13,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -474,9 +477,14 @@ func (p *Proxy) fetchImage(ctx context.Context, rawurl, ref string) ([]byte, str
 	if err != nil {
 		return nil, "", err
 	}
-	if p.cachePath(rawurl) != "" {
-		if data, rerr := os.ReadFile(p.cachePath(rawurl)); rerr == nil && len(data) > 0 {
-			return data, detectImageType(rawurl, data), nil
+	if cp := p.cachePath(rawurl); cp != "" {
+		if data, rerr := os.ReadFile(cp); rerr == nil && len(data) > 0 {
+			if isChallengeResponse(detectImageType(rawurl, data), data) {
+				// A previously cached bot-challenge page: drop it and refetch.
+				_ = os.Remove(cp)
+			} else {
+				return data, detectImageType(rawurl, data), nil
+			}
 		}
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -506,6 +514,25 @@ func (p *Proxy) fetchImage(ctx context.Context, rawurl, ref string) ([]byte, str
 		return nil, "", errors.New("image too large or empty")
 	}
 	ctype := detectImageType(rawurl, data)
+	if isChallengeResponse(ctype, data) {
+		if !isDoubanHost(u.Hostname()) {
+			return nil, "", errors.New("image upstream returned a bot challenge")
+		}
+		// douban's portrait CDN challenges Go's TLS fingerprint while
+		// serving the same URL to curl; retry through the system curl.
+		cd, cerr := fetchImageViaCurl(cctx, rawurl, ref)
+		if cerr != nil {
+			return nil, "", cerr
+		}
+		data = cd
+		ctype = detectImageType(rawurl, data)
+		if isChallengeResponse(ctype, data) {
+			return nil, "", errors.New("image upstream still returned a bot challenge")
+		}
+	}
+	if len(data) == 0 || len(data) > maxImgBody {
+		return nil, "", errors.New("image too large or empty")
+	}
 	if p.cachePath(rawurl) != "" {
 		tmp := p.cachePath(rawurl) + ".tmp"
 		if os.WriteFile(tmp, data, 0o644) == nil {
@@ -524,11 +551,11 @@ func (p *Proxy) maybePruneImages() {
 	p.imgSeq++
 	seq := p.imgSeq
 	p.mu.Unlock()
-	if seq%25 != 0 {
+	if seq%20 != 0 {
 		return
 	}
 	ents, err := os.ReadDir(p.imgDir)
-	if err != nil || len(ents) < 80 {
+	if err != nil || len(ents) < 60 {
 		return
 	}
 	type fi struct {
@@ -545,7 +572,7 @@ func (p *Proxy) maybePruneImages() {
 		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
-	for i := 0; i < len(files)-48; i++ {
+	for i := 0; i < len(files)-36; i++ {
 		_ = os.Remove(filepath.Join(p.imgDir, files[i].name))
 	}
 }
@@ -596,4 +623,80 @@ func (p *Proxy) ServeImage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", c.ctype)
 	w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
 	_, _ = w.Write(c.data)
+}
+
+func isDoubanHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "doubanio.com" || strings.HasSuffix(h, ".doubanio.com") ||
+		h == "douban.com" || strings.HasSuffix(h, ".douban.com")
+}
+
+// isChallengeResponse recognises an anti-bot HTML/JS page masquerading as a
+// successful image response.
+func isChallengeResponse(ctype string, data []byte) bool {
+	if strings.HasPrefix(ctype, "image/") {
+		return false
+	}
+	if bytes.Contains(data, []byte("<svg")) {
+		return false
+	}
+	return strings.HasPrefix(ctype, "text/") ||
+		bytes.Contains(data, []byte("EO_Bot_Ssid")) ||
+		bytes.Contains(data, []byte("<script"))
+}
+
+func curlBinary() string {
+	if p, err := exec.LookPath("curl"); err == nil && p != "" {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		for _, c := range []string{`C:/Windows/System32/curl.exe`, `C:/Windows/Sysnative/curl.exe`} {
+			if st, err := os.Stat(c); err == nil && !st.IsDir() {
+				return c
+			}
+		}
+	}
+	return ""
+}
+
+// fetchImageViaCurl re-fetches an image through the system curl. It is only
+// called for douban hosts after a bot challenge, so the SSRF surface of the
+// image proxy stays the same. Arguments are passed without a shell.
+func fetchImageViaCurl(ctx context.Context, rawurl, ref string) ([]byte, error) {
+	bin := curlBinary()
+	if bin == "" {
+		return nil, errors.New("curl not available")
+	}
+	f, err := os.CreateTemp("", "cattv-img-*")
+	if err != nil {
+		return nil, err
+	}
+	name := f.Name()
+	_ = f.Close()
+	defer os.Remove(name)
+	cctx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	defer cancel()
+	args := []string{
+		"-sS", "--fail", "--max-time", "8",
+		"--max-filesize", strconv.Itoa(maxImgBody),
+		"--proto", "=https", "--proto-redir", "=https",
+		"-A", browserUA, "-o", name,
+	}
+	if ref != "" {
+		args = append(args, "-e", ref)
+	}
+	args = append(args, "--", rawurl)
+	out, cerr := exec.CommandContext(cctx, bin, args...).CombinedOutput()
+	if cerr != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 120 {
+			msg = msg[:120]
+		}
+		return nil, fmt.Errorf("curl image fetch: %v %s", cerr, msg)
+	}
+	data, rerr := os.ReadFile(name)
+	if rerr != nil || len(data) == 0 || len(data) > maxImgBody {
+		return nil, errors.New("curl image fetch: empty or oversized")
+	}
+	return data, nil
 }

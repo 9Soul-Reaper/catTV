@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -194,13 +195,45 @@ type Manager struct {
 	healRunning bool
 	healTried   map[string]time.Time
 	healLog     []string
+
+	// people index (person → known titles) and metadata helper (portraits,
+	// suggestion words). Both are optional: nil in bare unit tests.
+	people *PeopleIndex
+	douban *DoubanClient
 }
 
 // NewManager builds the adapter registry from persisted config.
 func NewManager(st *store.Store, client *http.Client) *Manager {
 	m := &Manager{st: st, client: client}
+	if st != nil {
+		m.people = loadPeopleIndex(filepath.Join(st.CacheDir("people"), "index.json"))
+		m.douban = newDoubanClient(st.CacheDir("meta"))
+	}
 	m.Reload()
 	return m
+}
+
+// CastPhoto resolves a portrait URL for a cast/crew name (cached on disk).
+func (m *Manager) CastPhoto(ctx context.Context, name string) (string, error) {
+	if m == nil || m.douban == nil {
+		return "", nil
+	}
+	return m.douban.CastPhotoURL(ctx, name)
+}
+
+// PeopleWorks returns the locally indexed titles for a person.
+func (m *Manager) PeopleWorks(name string) []model.MediaItem {
+	if m == nil || m.people == nil {
+		return nil
+	}
+	return m.people.Works(name)
+}
+
+// Close flushes debounced caches (called on graceful shutdown).
+func (m *Manager) Close() {
+	if m != nil && m.people != nil {
+		m.people.Flush()
+	}
 }
 
 // ensureHomeCache / ensureLiveCache defer reading the persisted shelf and
@@ -608,6 +641,11 @@ func (m *Manager) loadHomeCache() {
 		e.cachedAt = at
 		e.hasCache = true
 		e.mu.Unlock()
+		if m.people != nil {
+			for _, sec := range secs {
+				m.people.Remember(sec.Items)
+			}
+		}
 	}
 }
 
@@ -774,7 +812,7 @@ func (m *Manager) Detail(ctx context.Context, key, id string) (*model.Detail, er
 		return cached, nil
 	}
 	start := time.Now()
-	cctx, cancel := withTimeout(ctx, 10*time.Second)
+	cctx, cancel := withTimeout(ctx, 7*time.Second)
 	defer cancel()
 	d, err := e.adapter.Detail(cctx, id)
 	if err == nil && d != nil && !safeDetailItem(d) {
@@ -845,6 +883,9 @@ func (m *Manager) storeDetail(key string, d *model.Detail) {
 	}
 	m.detailCache[key] = detailCacheEntry{d: d, at: time.Now()}
 	m.detailMu.Unlock()
+	if m.people != nil {
+		m.people.Remember([]model.MediaItem{d.MediaItem})
+	}
 }
 
 // titleKey normalises a title for cross-source matching (case, spaces and
@@ -885,12 +926,12 @@ func (m *Manager) fallbackDetail(ctx context.Context, cur *model.Detail) *model.
 	if len(cands) == 0 {
 		return nil
 	}
-	fctx, cancel := context.WithTimeout(context.Background(), 6500*time.Millisecond)
+	fctx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
 	defer cancel()
 	ch := make(chan *model.Detail, len(cands))
 	for _, e := range cands {
 		go func(e *entry) {
-			cctx, c := context.WithTimeout(fctx, 5000*time.Millisecond)
+			cctx, c := context.WithTimeout(fctx, 3500*time.Millisecond)
 			defer c()
 			items, serr := e.adapter.Search(cctx, strings.TrimSpace(cur.Title))
 			if serr != nil {
@@ -953,6 +994,7 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 		m.mu.RUnlock()
 
 		var wg sync.WaitGroup
+		var titleHit atomic.Bool
 		timeout := time.Duration(m.st.Settings().SearchTimeoutMs) * time.Millisecond
 		if timeout < 1500*time.Millisecond {
 			timeout = 7 * time.Second
@@ -965,6 +1007,13 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 				return false
 			}
 		}
+		// Person branch: resolves "搜人名搜不到" and actor clicks. Runs even
+		// when a name also happens to match a title.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.personSearchBranch(ctx, q, func() bool { return titleHit.Load() }, send)
+		}()
 		for _, e := range entries {
 			if !e.cfg.Enabled || !e.cfg.Searchable || e.isDown() {
 				continue
@@ -983,6 +1032,9 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 				items = sanitizeItems(items)
 				lat := time.Since(start).Milliseconds()
 				e.setStatus(err, lat)
+				if err == nil && titleMentions(items, q) {
+					titleHit.Store(true)
+				}
 				if err != nil {
 					m.maybeHeal(e)
 				}
@@ -1049,6 +1101,21 @@ func errString(err error) string {
 		return ""
 	}
 	return truncateRunes(err.Error(), 140)
+}
+
+// titleMentions reports whether any result title contains the query, which
+// tells the person branch the user is searching a title, not a person.
+func titleMentions(items []model.MediaItem, q string) bool {
+	nq := normTitle(q)
+	if len([]rune(nq)) < 2 {
+		return false
+	}
+	for _, it := range items {
+		if strings.Contains(normTitle(it.Title), nq) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasCloseTitle reports whether the page already contains the title the user

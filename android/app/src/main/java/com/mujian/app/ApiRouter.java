@@ -7,16 +7,20 @@ import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Android implementation of the desktop's local HTTP API (same JSON shapes). */
 public class ApiRouter implements LocalServer.Handler {
-    public static final String VERSION = "1.0.7";
+    public static final String VERSION = "1.0.8";
 
     private final Store store;
     private final SourceEngine engine;
@@ -27,6 +31,7 @@ public class ApiRouter implements LocalServer.Handler {
     private final long started = System.currentTimeMillis();
     /** Resolved share pages (url -> direct stream URL, or "" when none). */
     private final Map<String, String> resolveCache = new ConcurrentHashMap<>();
+    private final CastResolver cast = new CastResolver();
     private static final Pattern[] RESOLVE_PATTERNS = {
             Pattern.compile("(https?://[^\\s\"'<>\\\\]+\\.m3u8(?:\\?[^\\s\"'<>\\\\]*)?)", Pattern.CASE_INSENSITIVE),
             Pattern.compile("(?i)(?:const|let|var)\\s+(?:url|playUrl|play_url|videoUrl|video_url|m3u8|streamUrl)\\s*=\\s*[\"']([^\"']+)[\"']"),
@@ -68,6 +73,8 @@ public class ApiRouter implements LocalServer.Handler {
                 case "search/stream": apiSearchStream(ex); break;
                 case "search": apiSearch(ex); break;
                 case "detail": apiDetail(ex); break;
+                case "related": apiRelated(ex); break;
+                case "cast/photo": apiCastPhoto(ex); break;
                 case "live": apiLive(ex); break;
                 case "sources": apiSources(ex); break;
                 case "sources/import": apiSourcesImport(ex); break;
@@ -398,17 +405,114 @@ public class ApiRouter implements LocalServer.Handler {
 
     private void apiSearchStream(Exchange ex) throws Exception {
         if (!isGet(ex)) { ex.sendErr(405, "method not allowed"); return; }
-        String q = ex.q("q").trim();
+        final String q = ex.q("q").trim();
         Map<String, String> extra = new LinkedHashMap<>();
         extra.put("Cache-Control", "no-store");
         extra.put("X-Accel-Buffering", "no");
-        OutputStream out = ex.beginStream(200, "application/x-ndjson; charset=utf-8", -1, extra);
+        final OutputStream out = ex.beginStream(200, "application/x-ndjson; charset=utf-8", -1, extra);
         if (q.isEmpty()) {
             out.write("{\"type\":\"done\"}\n".getBytes(StandardCharsets.UTF_8));
             out.flush();
             return;
         }
-        engine.streamSearch(q, out);
+        final java.util.concurrent.atomic.AtomicBoolean titleHit = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean searchDone = new java.util.concurrent.atomic.AtomicBoolean(false);
+        // Person branch (搜人名): resolves filmographies from Baike while the
+        // title search runs and streams them as source "person".
+        Thread person = new Thread(new Runnable() {
+            @Override public void run() {
+                try { personBranch(q, out, titleHit, searchDone); } catch (Throwable ignored) {}
+            }
+        }, "cattv-person-search");
+        person.setDaemon(true);
+        person.start();
+        engine.streamSearch(q, out, titleHit, searchDone, false);
+        try { person.join(4200); } catch (InterruptedException ignored) {}
+        synchronized (out) {
+            out.write("{\"type\":\"done\"}\n".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        }
+    }
+
+    private void personBranch(String q, OutputStream out, java.util.concurrent.atomic.AtomicBoolean titleHit,
+                              java.util.concurrent.atomic.AtomicBoolean searchDone) throws Exception {
+        if (!cast.looksLikePerson(q)) return;
+        long t0 = System.currentTimeMillis();
+        List<String> raw = cast.works(q);
+        if (raw == null || raw.isEmpty()) return;
+        String nq = normPersonText(q);
+        List<String> titles = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String t : raw) {
+            String x = t == null ? "" : t.trim();
+            String nx = normPersonText(x);
+            if (nx.isEmpty() || nx.equals(nq) || nx.contains(nq) || !seen.add(nx)) continue;
+            int n = x.codePointCount(0, x.length());
+            if (n < 2 || n > 24) continue;
+            titles.add(x);
+            if (titles.size() >= 5) break;
+        }
+        if (titles.isEmpty()) return;
+        // Let the title search prove this is a title query first: if any result
+        // title contains what was typed, do not probe filmography words.
+        long waitStart = System.currentTimeMillis();
+        while (System.currentTimeMillis() - waitStart < 1100) {
+            if (titleHit.get()) return;
+            if (searchDone.get()) break;
+            try { Thread.sleep(70); } catch (InterruptedException e) { return; }
+        }
+        if (titleHit.get()) return;
+        JSONArray items = engine.probePersonWorks(q, titles);
+        if (items == null || items.length() == 0) return;
+        JSONObject ev = new JSONObject();
+        ev.put("type", "result");
+        ev.put("phase", "person");
+        ev.put("source", "person");
+        ev.put("sourceName", "演员作品");
+        ev.put("items", items);
+        ev.put("latencyMs", System.currentTimeMillis() - t0);
+        ev.put("error", "");
+        byte[] line = (ev.toString() + "\n").getBytes(StandardCharsets.UTF_8);
+        synchronized (out) { out.write(line); out.flush(); }
+    }
+
+    private static String normPersonText(String s) {
+        if (s == null) return "";
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            i += Character.charCount(cp);
+            if (Character.isLetterOrDigit(cp)) b.appendCodePoint(Character.toLowerCase(cp));
+        }
+        return b.toString();
+    }
+
+    /** Cast portrait: serve through the local image cache when Baike knows the person. */
+    private void apiCastPhoto(Exchange ex) throws Exception {
+        if (!isGet(ex)) { ex.sendErr(405, "method not allowed"); return; }
+        String name = ex.q("name").trim();
+        int n = name.codePointCount(0, name.length());
+        if (n < 2 || n > 20) { ex.sendErr(404, "not found"); return; }
+        String img = cast.photo(name);
+        if (img == null || img.isEmpty()) { ex.sendErr(404, "not found"); return; }
+        proxy.serveImageUrl(ex, img, "");
+    }
+
+    /** Related titles ranked from the local aggregate pool with a short reason each. */
+    private void apiRelated(Exchange ex) throws Exception {
+        if (!isGet(ex)) { ex.sendErr(405, "method not allowed"); return; }
+        String key = ex.q("source").trim();
+        String id = ex.q("id").trim();
+        int colon = id.indexOf(':');
+        if (colon > 0 && key.isEmpty()) key = id.substring(0, colon);
+        if (key.isEmpty() || id.isEmpty()) { ex.sendErr(400, "缺少片源或影片 id"); return; }
+        long t0 = System.currentTimeMillis();
+        JSONArray items;
+        try { items = engine.related(key, id); } catch (Exception e) { items = new JSONArray(); }
+        JSONObject out = new JSONObject();
+        out.put("items", items == null ? new JSONArray() : items);
+        out.put("tookMs", System.currentTimeMillis() - t0);
+        ex.sendJson(200, out);
     }
 
     private void apiLive(Exchange ex) throws Exception {

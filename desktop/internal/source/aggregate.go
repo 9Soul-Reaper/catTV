@@ -280,6 +280,9 @@ func (m *Manager) rememberAgg(items []model.MediaItem) {
 	if len(items) == 0 {
 		return
 	}
+	if m.people != nil {
+		m.people.Remember(items)
+	}
 	m.aggMu.Lock()
 	defer m.aggMu.Unlock()
 	byKey := map[string]model.MediaItem{}
@@ -295,14 +298,14 @@ func (m *Manager) rememberAgg(items []model.MediaItem) {
 			byKey[k] = it
 		}
 	}
-	if len(byKey) > 1200 {
+	if len(byKey) > 1000 {
 		pool := make([]model.MediaItem, 0, len(byKey))
 		for _, it := range byKey {
 			pool = append(pool, it)
 		}
 		sort.SliceStable(pool, func(i, j int) bool { return qualityOf(pool[i]) > qualityOf(pool[j]) })
 		byKey = map[string]model.MediaItem{}
-		for _, it := range pool[:1200] {
+		for _, it := range pool[:1000] {
 			byKey[aggKey(it)] = it
 		}
 	}

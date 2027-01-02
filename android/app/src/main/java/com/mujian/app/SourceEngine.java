@@ -39,6 +39,8 @@ public class SourceEngine {
     private final Map<String, LiveCache> liveCache = new ConcurrentHashMap<>();
     private final Map<String, JSONObject> aggPool = new LinkedHashMap<>();
     private volatile long aggAt = 0;
+    private final Map<String, JSONObject> detailCache = new ConcurrentHashMap<>();
+    private final Map<String, Long> detailCacheAt = new ConcurrentHashMap<>();
     private final Map<String, JSONArray> catsCache = new ConcurrentHashMap<>();
     private final Map<String, Long> catsCacheAt = new ConcurrentHashMap<>();
 
@@ -670,9 +672,13 @@ public class SourceEngine {
 
     public JSONObject detail(String key, String id) throws Exception {
         if (key == null || key.isEmpty()) throw new IOException("未指定片源");
+        String vodId = id == null ? "" : id.replaceFirst("^" + Pattern.quote(key) + ":", "");
+        String ck = key + "|" + vodId;
+        JSONObject cached = detailCache.get(ck);
+        Long cat = detailCacheAt.get(ck);
+        if (cached != null && cat != null && System.currentTimeMillis() - cat < 600000L) return JsonUtil.copy(cached);
         JSONObject cfg = findConfig(key);
         if (cfg == null) throw new IOException("未找到该片源");
-        String vodId = id == null ? "" : id.replaceFirst("^" + Pattern.quote(key) + ":", "");
         long t0 = System.currentTimeMillis();
         try {
             JSONObject d = cmsDetail(cfg, vodId);
@@ -684,10 +690,137 @@ public class SourceEngine {
             JSONArray lines = d.optJSONArray("lines");
             if (lines == null || lines.length() == 0) {
                 JSONObject alt = fallbackDetail(key, d);
-                if (alt != null) return alt;
+                if (alt != null) { cacheDetail(alt); return alt; }
             }
+            cacheDetail(d);
             return d;
         } catch (Exception e) { setStatus(key, "error", System.currentTimeMillis() - t0, e.getMessage()); throw e; }
+    }
+
+    private void cacheDetail(JSONObject d) {
+        if (d == null) return;
+        String src = JsonUtil.str(d, "source");
+        String vid = JsonUtil.str(d, "vodId");
+        if (vid.isEmpty()) {
+            String full = JsonUtil.str(d, "id");
+            int i = full.indexOf(':');
+            if (i > 0 && i + 1 < full.length()) { if (src.isEmpty()) src = full.substring(0, i); vid = full.substring(i + 1); }
+        }
+        if (src.isEmpty() || vid.isEmpty()) return;
+        String ck = src + "|" + vid;
+        if (detailCache.size() > 48) { detailCache.clear(); detailCacheAt.clear(); }
+        try { detailCache.put(ck, JsonUtil.copy(d)); detailCacheAt.put(ck, System.currentTimeMillis()); } catch (Exception ignored) {}
+        JSONArray one = new JSONArray();
+        one.put(d);
+        rememberAgg(one);
+    }
+
+    /** Ranked related titles for a detail page (see {@link Related}). */
+    public JSONArray related(String key, String id) throws Exception {
+        JSONObject d = detail(key, id);
+        if (d == null) return new JSONArray();
+        JSONArray pool = new JSONArray();
+        synchronized (aggPool) {
+            for (JSONObject o : aggPool.values()) pool.put(o);
+        }
+        return Related.rank(d, pool, 12);
+    }
+
+    /** Probes candidate titles on up to three fast sources for a person search. */
+    public JSONArray probePersonWorks(String person, List<String> words) {
+        JSONArray out = new JSONArray();
+        if (person == null || person.trim().isEmpty() || words == null || words.isEmpty()) return out;
+        final String wantPerson = CastResolver.norm(person);
+        final List<JSONObject> srcs = new ArrayList<>();
+        JSONArray src = store.sources();
+        for (int i = 0; i < src.length(); i++) {
+            JSONObject c = src.optJSONObject(i);
+            if (c == null) continue;
+            if (!JsonUtil.b(c, "enabled", true) || !JsonUtil.b(c, "searchable", true)) continue;
+            if (!"cms".equals(JsonUtil.str(c, "kind"))) continue;
+            srcs.add(JsonUtil.copy(c));
+        }
+        Collections.sort(srcs, new Comparator<JSONObject>() {
+            @Override public int compare(JSONObject a, JSONObject b) {
+                return Long.compare(latencyOf(a), latencyOf(b));
+            }
+        });
+        int maxSrc = Math.min(3, srcs.size());
+        int maxWords = Math.min(5, words.size());
+        if (maxSrc == 0 || maxWords == 0) return out;
+        final List<JSONObject> results = Collections.synchronizedList(new ArrayList<JSONObject>());
+        final CountDownLatch latch = new CountDownLatch(maxSrc * maxWords);
+        for (int s = 0; s < maxSrc; s++) {
+            final JSONObject cfg = srcs.get(s);
+            for (int w = 0; w < maxWords; w++) {
+                final String word = words.get(w);
+                pool.submit(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            JSONArray items = cmsSearch(cfg, word, 2400);
+                            String nw = normKey(word);
+                            for (int i = 0; i < items.length(); i++) {
+                                JSONObject it = items.optJSONObject(i);
+                                if (it == null) continue;
+                                String title = JsonUtil.str(it, "title");
+                                if (title.isEmpty() || title.contains("解说") || title.contains("影评")) continue;
+                                String nt = normKey(title);
+                                boolean exact = nt.equals(nw);
+                                boolean near = exact || (nw.length() >= 2 && nt.contains(nw));
+                                if (!near) continue;
+                                boolean actor = personIn(JsonUtil.str(it, "actors"), wantPerson)
+                                        || personIn(JsonUtil.str(it, "director"), wantPerson);
+                                if (!actor && !exact) continue;
+                                JSONObject copy = JsonUtil.copy(it);
+                                try { copy.put("_weak", !actor); } catch (Exception ignored) {}
+                                results.add(copy);
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            latch.countDown();
+                        }
+                    }
+                });
+            }
+        }
+        try { latch.await(3200, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+        List<JSONObject> strong = new ArrayList<>();
+        List<JSONObject> weak = new ArrayList<>();
+        synchronized (results) {
+            for (JSONObject it : results) {
+                if (it.optBoolean("_weak", false)) weak.add(it); else strong.add(it);
+            }
+        }
+        List<JSONObject> use = strong.isEmpty() ? weak : strong;
+        Map<String, JSONObject> uniq = new LinkedHashMap<>();
+        for (JSONObject it : use) {
+            String ck = Related.canon(JsonUtil.str(it, "title"));
+            if (ck.isEmpty()) continue;
+            JSONObject prev = uniq.get(ck);
+            if (prev == null || qualityOf(it) > qualityOf(prev)) uniq.put(ck, it);
+        }
+        for (JSONObject it : uniq.values()) {
+            if (out.length() >= 24) break;
+            it.remove("_weak");
+            out.put(it);
+        }
+        return out;
+    }
+
+    private long latencyOf(JSONObject cfg) {
+        Status st = statuses.get(JsonUtil.str(cfg, "key"));
+        if (st == null || st.latencyMs <= 0 || "idle".equals(st.state)) return 4000;
+        if ("error".equals(st.state) || "down".equals(st.state)) return 8000;
+        return st.latencyMs;
+    }
+
+    private static boolean personIn(String raw, String wantNorm) {
+        if (raw == null || raw.isEmpty() || wantNorm == null || wantNorm.isEmpty()) return false;
+        String cleaned = raw.replaceAll("[（(\\[【][^）)\\]】]*[）)\\]】]", " ");
+        for (String part : cleaned.split("[/,，、;；|\\n\\r]+")) {
+            if (CastResolver.norm(part).equals(wantNorm)) return true;
+        }
+        return false;
     }
 
     // When a source returns metadata without any playable line, look the same
@@ -754,10 +887,20 @@ public class SourceEngine {
     }
 
     public void streamSearch(String rawQ, OutputStream out) throws IOException {
+        streamSearch(rawQ, out, null, null, true);
+    }
+
+    /**
+     * Streaming search with hooks for the person-search branch: titleHit flips
+     * true as soon as a result title matches the query; searchDone flips true
+     * once every source answered; done is written here only when emitDone is
+     * true (the caller may need to append person rows first).
+     */
+    public void streamSearch(String rawQ, OutputStream out, AtomicBoolean titleHit, AtomicBoolean searchDone, boolean emitDone) throws IOException {
         String q = rawQ == null ? "" : rawQ.trim();
         JSONObject done = new JSONObject();
         try { done.put("type", "done"); } catch (Exception ignored) {}
-        if (q.isEmpty()) { writeLine(out, done); return; }
+        if (q.isEmpty()) { if (emitDone) writeLine(out, done); if (searchDone != null) searchDone.set(true); return; }
         store.pushSearch(q);
         JSONObject s = store.rawSettings();
         int timeout = JsonUtil.i(s, "searchTimeoutMs", 4500);
@@ -791,6 +934,8 @@ public class SourceEngine {
                     JSONArray items = limited(dedupeItems(parsed.items), 36);
                     long lat = System.currentTimeMillis() - t0;
                     setStatus(key, lat > 2800 ? "slow" : "ready", lat, "");
+                    rememberAgg(items);
+                    if (titleHit != null && mentionsTitle(items, q)) titleHit.set(true);
                     JSONObject r = new JSONObject();
                     r.put("type", "result"); r.put("phase", "fast"); r.put("source", key); r.put("sourceName", name);
                     r.put("items", items); r.put("latencyMs", lat); r.put("error", "");
@@ -811,6 +956,8 @@ public class SourceEngine {
                         if (it != null && ids.add(JsonUtil.str(it, "id"))) delta.put(it);
                     }
                     if (delta.length() > 0 && !aborted.get()) {
+                        rememberAgg(delta);
+                        if (titleHit != null && mentionsTitle(delta, q)) titleHit.set(true);
                         JSONObject r2 = new JSONObject();
                         r2.put("type", "result"); r2.put("phase", "more"); r2.put("source", key); r2.put("sourceName", name);
                         r2.put("items", limited(delta, 60)); r2.put("latencyMs", lat + (System.currentTimeMillis() - tMore)); r2.put("error", "");
@@ -832,7 +979,18 @@ public class SourceEngine {
         }
         try { latch.await(perTimeout + 6000L, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
         aborted.set(true);
-        try { writeLine(out, done); } catch (IOException ignored) {}
+        if (searchDone != null) searchDone.set(true);
+        if (emitDone) { try { writeLine(out, done); } catch (IOException ignored) {} }
+    }
+
+    private static boolean mentionsTitle(JSONArray items, String q) {
+        String nq = normKey(q);
+        if (nq.length() < 2 || items == null) return false;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject it = items.optJSONObject(i);
+            if (it != null && normKey(JsonUtil.str(it, "title")).contains(nq)) return true;
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------ live / M3U

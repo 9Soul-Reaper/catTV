@@ -35,7 +35,7 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.7"
+const appVersion = "1.0.8"
 
 var (
 	user32               = windows.NewLazySystemDLL("user32.dll")

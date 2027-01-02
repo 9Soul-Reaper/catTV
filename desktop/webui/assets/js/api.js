@@ -52,6 +52,7 @@ export const api = {
   live(refresh = false) { return request(`/api/live?${qs({ refresh: refresh ? '1' : '' })}`); },
 
   relatedSearch(q) { return request('/api/search?' + qs({ q, related: 1 })); },
+  related(source, id) { return request(`/api/related?${qs({ source, id })}`); },
   async streamSearch(q, { onEvent, signal } = {}) {
     const res = await fetch(`/api/search/stream?${qs({ q })}`, { signal, headers: { Accept: 'application/x-ndjson' } });
     if (!res.ok || !res.body) throw new Error(`搜索服务返回 HTTP ${res.status}`);

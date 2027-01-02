@@ -402,3 +402,28 @@ WebView2 的鼠标捕获在浏览器进程，宿主线程 `ReleaseCapture()` 无
 - 运行参数（本版）：`SetMemoryLimit(24<<20)`、`GCPercent(35)`、`--disk-cache-size=33554432`、详情缓存 120/160、图片缓存 80/48、连接池 32/10/20s、HLS 缓冲 VOD 24s/26MB 直播 12s/14MB、首页 700ms/3000ms、直播 3800ms；Android 首页 1000ms、直播 3000ms、探针 3500/5000ms。
 - 体积结果：EXE 2,727,424 B；APK 284,831 B；tar.gz 2,567,073 B；deb 2,579,406 B。无窗口核心实测 27.1 MB（空闲）/ 28.1 MB（15 次首页请求后）。
 
+## 17. v1.0.8：人物头像、相关推荐、人名搜索、三端一致
+
+### 17.1 后端新增（Go，`desktop/internal/source`）
+- `people.go`：`PeopleIndex`（`cache/people/index.json`）——首页、搜索结果、详情带 `actors/director` 的条目自动 `Remember`；名字按 `[/,，、;；|]` 切分并去括号/噪声词；精简条目只留展示字段（无简介/背景图）；上限 800 人 × 24 部、总计 6000 部；2.5s 防抖落盘。`Works(name)` 按年份/质量排序，并过滤 `[电影解说]`。
+- `douban.go`：`DoubanClient` 统一处理外部元数据：`BaikePhoto`（百度百科 LemmCardApi，校验 `title==name` 且简介命中影视职业词，图片仅接受 `*.bcebos.com/*.baidu.com`，改写为 `resize,m_fill,w_240,h_240` 的 240px 缩略图）、`BaikeWorks`（摘要 `《…》` 提取最多 10 个作品名）、`Suggest/Words`（豆瓣，7 天磁盘缓存；CDN/JSON 对 Go TLS 返回挑战或空数组时通过系统 `curl` 重放，仅 https）；所有缓存 `v2` 键，空结果按 2 天过期。
+- `person_search.go`：`StreamSearch` 增加独立 goroutine 支线。命中索引时立即发送 `{source:"person", phase:"person"}`，作品数 < 4 时继续 `discoverWorks` 并追加 `phase:"person-more"`；未命中且查询像人名时等待 900ms 或 `titleHit`，随后 `BaikeWorks + Words → probePersonTitles`（3 个最快 CMS 源 × 最多 6 个词，2.4s 预算，要求标题匹配且演员/导演包含该人或标题精确相等）。`titleHit` 由各源结果标题包含查询词时置位，避免把片名查询误当人名。
+- `related.go`：`Related(ctx,key,id)` 取详情（缓存命中不发网络）→ `RelatedFor` 在聚合池 + 该片演员/导演的人物作品里评分（同主演 42+8(n-1) 上限 58、同导演 30、同系列 36、题材相近 18、具体题材 12(+2 宽类)、同年 8、同地区 4、同语言 2，阈值 18）；`canonTitleKey` 去掉括注与语言/画质后缀用于去重与排除自身；`isCommentaryTitle` 过滤解说/影评；同分优先有海报与高质量条目。
+- `server`：`GET /api/cast/photo?name=`（302 到 `/api/image?...`，豆瓣域带 `ref=movie.douban.com`，百科域不带；miss 404）；`GET /api/related?source=&id=` 返回 `{items:[{item,reason,score}], tookMs}`。
+- `proxy`：图片缓存命中时若内容是反爬 HTML 则删除重取；`fetchImage` 对百科/豆瓣域且响应为 text/html/挑战页时用系统 curl 重试（`--proto =https`、参数经 argv 不经过 shell）；图片磁盘保留 48→36。
+
+### 17.2 前端（`desktop/webui/assets`）
+- `app.js`：`cast` 列表合并导演+演员去重，卡片改为 `<button class="cast-card" data-action="cast-search">`，内部 `<img class="cast-photo" loading="lazy" src="/api/cast/photo?name=…">`，捕获阶段 `error` 事件移除失败图片露出渐变首字；`relatedForDetail` 本地评分作为即时占位（阈值 18），`fillRelatedFromAPI` 用 `/api/related` 结果整体替换并展示理由标签；`handleSearchEvent` 识别 `source==='person'`，加入 groups 并标 `g.personHit`，排序在标题相关性之后优先；`updateSearchBody` 输出演员作品口径的摘要与 chips。
+- `app.css`：`.cast-grid` 自适应网格（`auto-fill minmax(88px,1fr)`，手机 76px），`.cast-avatar` 70px 圆形渐变 + 双层描边、悬停放大，`.cast-photo` 绝对铺满 `object-fit:cover`，`.poster-reason` 海报左下角玻璃标签。
+
+### 17.3 Android（Java）
+- `CastResolver`：百科头像/作品/人名判断 + 内存缓存（命中 7 天、空 30 分钟），`Net.getText` 标准 TLS 即可。
+- `Related`：与 Go 同权重的静态评分器（同主演/导演/系列/题材/同年/地区/语言，解说过滤，语言版本归一，理由标签）。
+- `SourceEngine`：详情 10 分钟内存缓存；`streamSearch` 派生重载 `(q,out,titleHit,searchDone,emitDone)`，结果/分页记入 `aggPool`；`probePersonWorks` 3 源 × 5 词并发探测 + 演员过滤；`related(key,id)` 用 `aggPool` 快照调用 `Related.rank`。
+- `ApiRouter`：`/api/search/stream` 启人物线程（等 1.1s 且 `titleHit` 未命中则探测），引擎结束后 `join(4.2s)` 再写 `done`；`/api/cast/photo` 经 `Proxy.serveImageUrl` 复用图片缓存；`/api/related` 返回同形状 JSON；`VERSION=1.0.8`。
+- 构建：`VERSION_CODE` 默认 9；前端资源来自 `desktop/webui/min`。
+
+### 17.4 本版实测与体积
+- 体积：Windows 2,769,408 B；Android APK 297,119 B；Linux tar.gz 2,608,907 B；deb 2,622,546 B。
+- 实测：首页 0.11s、详情 0.19s、相关推荐 0.03s（11 条全同主演）、头像二次 < 0.01s；吴京搜索 0.06s 首事件 + 3.0s 补 9 部；余男 0.06s + 1.9s 补 7 部。
+- 占用上限：Go 堆 24 MB / GC 35%；聚合池 1000；人物索引 800 人/6000 部；图片磁盘 36 张；详情缓存 120/160。

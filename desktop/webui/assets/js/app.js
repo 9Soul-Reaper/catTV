@@ -8,7 +8,7 @@ import {
 import { api, imageURL, posterURL, backdropURL, playableURL } from './api.js';
 import { Player } from './player.js';
 
-const APP_VERSION = '1.0.7';
+const APP_VERSION = '1.0.8';
 const ACCENTS = ['cinnabar', 'pine', 'indigo', 'ochre'];
 const LANGS = [
   { id: 'zh-cn', label: '简体中文' },
@@ -550,6 +550,7 @@ function posterCard(item, opts = {}) {
       ${poster ? `<img loading="lazy" decoding="async" src="${esc(poster)}" alt="${esc(title)}">` : ''}
       ${item.remarks ? `<span class="poster-badge">${esc(item.remarks)}</span>` : ''}
       ${opts.count > 1 ? `<span class="poster-count">${opts.count} 个片源</span>` : ''}
+      ${opts.reason ? `<span class="poster-reason">${esc(opts.reason)}</span>` : ''}
       <div class="poster-play"><span>${icon('play', 18)}</span></div>
       ${opts.progress != null ? `<div class="poster-progress"><i style="width:${Math.round(clamp(opts.progress, 0, 1) * 100)}%"></i></div>` : ''}
     </div>
@@ -815,7 +816,7 @@ function renderSearchView() {
       <div>
         <div class="eyebrow">SEARCH</div>
         <div class="page-title" id="search-title">${q ? `“${esc(q)}” 的搜索结果` : '找一部片'}</div>
-        <div class="page-sub">${q ? '所有片源同时查询，先返回的结果先展示。' : '输入片名并按回车，catTV会并行查询全部已启用片源；先返回的结果会立刻出现。'}</div>
+        <div class="page-sub">${q ? '所有片源同时查询，先返回的结果先展示；输入演员名也能直接找到作品。' : '输入片名或演员名并按回车，catTV会并行查询全部已启用片源；先返回的结果会立刻出现。'}</div>
       </div>
     </div>
     <div id="search-body"></div>
@@ -912,6 +913,34 @@ function searchTitleRank(title, q) {
   return 0;
 }
 
+function addSearchItem(st, item, personHit = false) {
+  if (!item || !item.title) return;
+  registerItem(item);
+  const gkey = normTitle(item.title) || item.title;
+  let g = st.map.get(gkey);
+  if (!g) {
+    g = { key: gkey, title: item.title, year: item.year || '', type: item.type || '', posterItem: item, items: [], sources: [] };
+    st.map.set(gkey, g); st.groups.push(g);
+  }
+  if (personHit) g.personHit = true;
+  if (!g.items.some(x => x.id === item.id)) {
+    g.items.push(item);
+    if (!g.sources.some(x => x.source === item.source)) g.sources.push({ source: item.source, sourceName: item.sourceName || item.source, item });
+  }
+}
+
+function resortSearch(st) {
+  // Relevance first (exact / prefix / substring), then person credits
+  // (on a name query every title ranks 0, so its works come first), then
+  // cross-source coverage.
+  st.groups.sort((a, b) =>
+    (searchTitleRank(b.title, st.q) - searchTitleRank(a.title, st.q)) ||
+    (Number(!!b.personHit) - Number(!!a.personHit)) ||
+    (b.sources.length - a.sources.length) ||
+    (Number(b.sources.some(s => s.source === 'mujian')) - Number(a.sources.some(s => s.source === 'mujian'))) ||
+    String(a.title || '').localeCompare(String(b.title || ''), 'zh'));
+}
+
 function handleSearchEvent(st, evt) {
   if (!evt) return;
   if (evt.type === 'done') { finishSearch(st); return; }
@@ -920,6 +949,17 @@ function handleSearchEvent(st, evt) {
   if (!key) return;
   const items = Array.isArray(evt.items) ? evt.items : [];
   const phase = evt.phase || 'fast';
+  // Person credits stream on their own pseudo-source so they never pollute
+  // the per-source status chips.
+  if (key === 'person' || phase === 'person') {
+    if (!items.length) return;
+    if (!st.person) st.person = { count: 0 };
+    for (const item of items) addSearchItem(st, item, true);
+    st.person.count += items.length;
+    resortSearch(st);
+    updateSearchBody();
+    return;
+  }
   const prev = st.statuses[key];
   const more = phase === 'more' && prev && prev.state === 'done';
   st.statuses[key] = {
@@ -929,25 +969,8 @@ function handleSearchEvent(st, evt) {
     latency: evt.latencyMs || prev?.latency || 0,
     error: more ? '' : (evt.error || ''),
   };
-  for (const item of items) {
-    registerItem(item);
-    const gkey = normTitle(item.title) || item.title;
-    let g = st.map.get(gkey);
-    if (!g) {
-      g = { key: gkey, title: item.title, year: item.year || '', type: item.type || '', posterItem: item, items: [], sources: [] };
-      st.map.set(gkey, g); st.groups.push(g);
-    }
-    if (!g.items.some(x => x.id === item.id)) {
-      g.items.push(item);
-      if (!g.sources.some(x => x.source === item.source)) g.sources.push({ source: item.source, sourceName: item.sourceName || item.source, item });
-    }
-  }
-  // Relevance first (exact / prefix / substring), then cross-source coverage.
-  st.groups.sort((a, b) =>
-    (searchTitleRank(b.title, st.q) - searchTitleRank(a.title, st.q)) ||
-    (b.sources.length - a.sources.length) ||
-    (Number(b.sources.some(s => s.source === 'mujian')) - Number(a.sources.some(s => s.source === 'mujian'))) ||
-    String(a.title || '').localeCompare(String(b.title || ''), 'zh'));
+  for (const item of items) addSearchItem(st, item, false);
+  resortSearch(st);
   updateSearchBody();
 }
 
@@ -959,6 +982,8 @@ function updateSearchBody() {
   const scroll = content.scrollTop;
   const entries = Object.entries(st.statuses);
   const doneSources = entries.filter(([, s]) => s.state === 'done' && s.count > 0).length;
+  const personGroups = st.groups.filter(g => g.personHit);
+  const personMode = !!st.person && personGroups.length > 0;
   const chip = ([, s]) => {
     if (s.state === 'waiting') return `<span class="status-chip is-active"><span class="dot wait"></span>${esc(s.name)} <em>搜索中</em></span>`;
     if (s.state === 'error') return `<span class="status-chip is-error" title="${esc(s.error)}"><span class="dot err"></span>${esc(s.name)} <em>失败</em></span>`;
@@ -969,6 +994,7 @@ function updateSearchBody() {
   if (entries.length) {
     if (entries.length <= 8) {
       chips = entries.map(chip).join('');
+      if (personMode) chips += `<span class="status-chip"><span class="dot ok"></span>演员作品 <em>${personGroups.length} 部</em></span>`;
     } else {
       const weight = ([, s]) => s.state === 'done' && s.count > 0 ? 0 : s.state === 'waiting' ? 1 : s.state === 'done' ? 2 : s.state === 'timeout' ? 3 : 4;
       const sorted = entries.slice().sort((a, b) => weight(a) - weight(b) || (b[1].count || 0) - (a[1].count || 0) || ((b[1].builtin ? 1 : 0) - (a[1].builtin ? 1 : 0)));
@@ -976,7 +1002,8 @@ function updateSearchBody() {
       const waiting = entries.filter(([, s]) => s.state === 'waiting').length;
       const failed = entries.filter(([, s]) => s.state === 'error' || s.state === 'timeout').length;
       const zero = entries.filter(([, s]) => s.state === 'done' && !s.count).length;
-      chips = `<span class="status-chip ${st.loading ? 'is-active' : ''}">${st.loading ? '<span class="dot wait"></span>' : '<span class="dot ok"></span>'}并行搜索 ${entries.length} 个源 <em>有结果 ${doneSources}${zero ? ` · 无结果 ${zero}` : ''}${failed ? ` · 失败/超时 ${failed}` : ''}${waiting ? ` · 进行中 ${waiting}` : ''}</em></span>`
+      const lead = personMode ? `演员作品 ${personGroups.length} 部 · 片源命中 ${doneSources}` : `有结果 ${doneSources}`;
+      chips = `<span class="status-chip ${st.loading ? 'is-active' : ''}">${st.loading ? '<span class="dot wait"></span>' : '<span class="dot ok"></span>'}并行搜索 ${entries.length} 个源 <em>${lead}${zero ? ` · 无结果 ${zero}` : ''}${failed ? ` · 失败/超时 ${failed}` : ''}${waiting ? ` · 进行中 ${waiting}` : ''}</em></span>`
         + shown.map(chip).join('')
         + (entries.length > shown.length ? `<span class="status-chip" title="完整状态可在片源管理查看">… 另有 ${entries.length - shown.length} 个源</span>` : '');
     }
@@ -986,10 +1013,14 @@ function updateSearchBody() {
   if (st.error) html += `<div class="inline-error">${icon('alert', 16)} ${esc(st.error)} <span class="spacer"></span><button class="section-link" data-action="search-retry">重试</button></div>`;
 
   if (st.groups.length) {
-    html += `<div class="result-summary">找到 <b>${st.groups.length}</b> 部相关影片，来自 <b>${doneSources}</b> 个片源${st.loading ? ' · 仍在搜索其他片源…' : ''}</div>`;
+    if (personMode) {
+      html += `<div class="result-summary person-summary">${icon('user', 14)} 找到 <b>${personGroups.length}</b> 部与「<b>${esc(st.q)}</b>」相关的作品${st.loading ? ' · 仍在搜索其他片源…' : ''}</div>`;
+    } else {
+      html += `<div class="result-summary">找到 <b>${st.groups.length}</b> 部相关影片，来自 <b>${doneSources}</b> 个片源${st.loading ? ' · 仍在搜索其他片源…' : ''}</div>`;
+    }
     html += `<div class="poster-grid">${st.groups.map(g => {
       const primary = g.items[0];
-      return posterCard(primary, { count: g.sources.length });
+      return posterCard(primary, { count: g.sources.length, reason: g.personHit ? '出演作品' : '' });
     }).join('')}</div>`;
   } else if (st.loading) {
     html += `<div class="poster-grid">${skeletonCards(6)}</div>`;
@@ -1244,36 +1275,125 @@ function parsePeopleNames(raw, limit = 12) {
   return out;
 }
 
-// "相关推荐" reuses items already loaded on the home shelves: same franchise
-// (shared title prefix) first, then titles of the same genre. Unrelated
-// same-source rows are never used as filler.
-function relatedForDetail(d, limit = 10) {
-  const seen = new Set([String(d.title || '').trim()]);
-  const title = String(d.title || '').trim();
-  const core = title.split(/[\s:：·\-—(（]/)[0] || title;
-  const prefix = core.slice(0, 2);
-  const typeKey = String(d.type || '').split(/[\/,，、]/)[0].trim();
-  const franchise = [];
-  const sameType = [];
+// "相关推荐" is scored, not sampled: shared cast beats shared director,
+// which beats a franchise/series match, which beats same-type + same-year.
+// A candidate with no real link is dropped instead of padding the grid with
+// random rows from the same source.
+function personKeySet(raw) {
+  const set = new Set();
+  const cleaned = String(raw || '').replace(/[（(\[【][^）)\]】]*[）)\]】]/g, ' ');
+  for (const part of cleaned.split(/[\/,，、;；|\n\r]+/)) {
+    const k = normTitle(part);
+    if (k && Array.from(k).length >= 2) set.add(k);
+  }
+  return set;
+}
+
+function titleCoreKey(title) {
+  let t = String(title || '').trim();
+  const m = t.match(/^[^:：·—(（\[【_]+/);
+  if (m && m[0]) t = m[0];
+  const r = Array.from(normTitle(t));
+  while (r.length > 3) {
+    const c = r[r.length - 1];
+    if (/\d/.test(c) || '季部集篇章下上'.includes(c)) { r.pop(); continue; }
+    if ('一二三四五六七八九十'.includes(c) && (r[r.length - 2] === '第' || r[r.length - 2] === '之')) { r.pop(); continue; }
+    if (c === '第') { r.pop(); continue; }
+    break;
+  }
+  return r.join('');
+}
+
+function typeTokenSet(raw) {
+  const set = new Set();
+  for (const t of String(raw || '').split(/[\/,，、;；|\s]+/)) {
+    const x = t.trim();
+    if (x) set.add(x.toLowerCase());
+  }
+  return set;
+}
+
+const BROAD_TYPES = new Set(['电影','电视剧','动漫','综艺','纪录片','短剧','动画','剧集','连续剧','国产剧','港剧','台剧','日剧','韩剧','美剧','英剧','泰剧','欧美剧','海外剧','微电影','movie','tv','anime','variety','documentary']);
+
+function relatedForDetail(d, limit = 8) {
+  if (!d || !d.title) return [];
+  const selfKey = normTitle(d.title);
+  const actors = personKeySet(d.actors);
+  const dirs = personKeySet(d.director);
+  const core = titleCoreKey(d.title);
+  const types = typeTokenSet(d.type);
+  const seen = new Set([selfKey]);
+  const out = [];
   for (const sec of (S.home?.sections || [])) {
     for (const it of (sec.items || [])) {
-      if (!it || !it.id || !it.title || it.id === d.id) continue;
-      const t = String(it.title || '').trim();
-      if (prefix.length >= 2 && t.startsWith(prefix) && t !== title) franchise.push(it);
-      else if (typeKey && String(it.type || '').includes(typeKey)) sameType.push(it);
+      if (!it || !it.title || it.id === d.id) continue;
+      const tk = normTitle(it.title);
+      if (!tk || seen.has(tk)) continue;
+      seen.add(tk);
+      if (/解说|影评/.test(String(it.title || ''))) continue;
+      let score = 0;
+      let reason = '';
+      let actorHit = '';
+      for (const a of personKeySet(it.actors)) { if (actors.has(a)) { actorHit = a; break; } }
+      if (actorHit) { score += 45; reason = '同主演'; }
+      else {
+        for (const x of personKeySet(it.director)) { if (dirs.has(x)) { reason = '同导演'; score += 30; break; } }
+      }
+      if (actorHit && core && titleCoreKey(it.title) === core) score += 36;
+      else if (!actorHit && !reason && core && titleCoreKey(it.title) === core) { score += 36; reason = '同系列'; }
+      let sharedExtra = '', sharedBroad = false;
+      for (const t of typeTokenSet(it.type)) {
+        if (!types.has(t)) continue;
+        if (BROAD_TYPES.has(t)) sharedBroad = true;
+        else if (!sharedExtra) sharedExtra = t;
+      }
+      if (sharedExtra) { score += 12; if (!reason) reason = '同题材 · ' + sharedExtra; if (sharedBroad) score += 2; }
+      else if (sharedBroad) score += 2;
+      if (d.year && it.year && String(d.year) === String(it.year)) score += 8;
+      if (d.area && it.area && d.area === it.area) score += 4;
+      if (score < 18) continue;
+      out.push({ item: it, score, reason: reason || '相关' });
     }
   }
-  const out = [];
-  for (const list of [franchise, sameType]) {
-    for (const it of list) {
-      if (out.length >= limit) return out;
-      const k = String(it.title || '').trim();
-      if (!k || seen.has(k)) continue;
-      seen.add(k);
-      out.push(it);
-    }
+  out.sort((a, b) => b.score - a.score || (Number(b.item.year) || 0) - (Number(a.item.year) || 0));
+  return out.slice(0, limit);
+}
+
+// The server ranks related titles against the full aggregate pool and the
+// people index (including titles not on the current home shelves). The local
+// list paints immediately; the API answer replaces it when it arrives.
+const _relatedCache = new Map();
+async function fillRelatedFromAPI(d) {
+  const ck = `${d.source}|${d.id}`;
+  let list = _relatedCache.get(ck);
+  if (!list) {
+    try {
+      const res = await api.related(d.source, d.vodId || d.id);
+      list = Array.isArray(res?.items) ? res.items.filter(r => r && r.item && r.item.title) : [];
+      if (_relatedCache.size > 60) _relatedCache.clear();
+      _relatedCache.set(ck, list);
+    } catch { return; }
   }
-  return out;
+  if (!list || !list.length) return;
+  if (S.route.name !== 'detail' || !S.detail.data || S.detail.data.id !== d.id) return;
+  const sec = $('#detail-related');
+  const grid = $('#detail-related-grid');
+  if (!sec || !grid) return;
+  const selfKey = normTitle(d.title || '');
+  const seen = new Set([selfKey]);
+  const rows = [];
+  for (const r of list) {
+    const k = normTitle(r.item.title || '');
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    rows.push(r);
+    if (rows.length >= 12) break;
+  }
+  if (!rows.length) return;
+  grid.innerHTML = rows.map(r => posterCard(r.item, { reason: r.reason || '相关' })).join('');
+  sec.hidden = false;
+  const sub = sec.querySelector('[data-related-sub]');
+  if (sub) sub.textContent = `相关影片 · ${rows.length} 部`;
 }
 
 function renderDetail(preserveScroll = false) {
@@ -1306,10 +1426,20 @@ function renderDetail(preserveScroll = false) {
   const playLabel = hist && histLine >= 0 && hist.position > 3 ? `继续播放 · ${hist.episodeName || '上次进度'} ${fmtTime(hist.position)}` : '立即播放';
   const bg = backdropURL(d);
   const poster = posterURL(d);
-  const castList = [
-    ...parsePeopleNames(d.director, 2).map(n => ({ n, role: '导演' })),
-    ...parsePeopleNames(d.actors, 12).map(n => ({ n, role: '演员' })),
-  ];
+  const castList = [];
+  {
+    const seenCast = new Set();
+    for (const n of parsePeopleNames(d.director, 4)) {
+      const k = normTitle(n);
+      if (!k || seenCast.has(k)) continue;
+      seenCast.add(k); castList.push({ n, role: '导演' });
+    }
+    for (const n of parsePeopleNames(d.actors, 16)) {
+      const k = normTitle(n);
+      if (!k || seenCast.has(k)) continue;
+      seenCast.add(k); castList.push({ n, role: '演员' });
+    }
+  }
   const related = relatedForDetail(d);
   const metaParts = [];
   if (d.year) metaParts.push(`<span>${esc(d.year)}</span>`);
@@ -1372,10 +1502,13 @@ function renderDetail(preserveScroll = false) {
         ${lines.length ? `<div class="line-tabs" id="detail-lines">${lineTabs}</div><div class="episode-grid" id="detail-episodes">${episodesMarkup(d, st.lineIndex, hist)}</div>` : `<div class="empty-state no-lines"><div class="empty-icon">${icon('film', 22)}</div><h3>「${esc(d.sourceName || '这个片源')}」暂时没有可播放的地址</h3><p>上游片源还没有上传这一部的正片，或只返回了网页播放页。可以重试一次，也会自动帮你到别的片源找同名影片。</p><div class="no-lines-actions"><button class="btn btn-primary btn-sm" data-action="detail-retry">${icon('refresh', 15)} 重新获取</button><button class="btn btn-ghost btn-sm" data-action="detail-research">${icon('search', 15)} 换片源搜索</button></div></div>`}
       </section>
       ${castList.length ? `<section class="detail-section cast-section">
-        <div class="detail-section-head"><div class="detail-section-title">演职员</div><span class="section-sub">${castList.length} 人</span></div>
-        <div class="cast-row">${castList.map(c => {
+        <div class="detail-section-head"><div class="detail-section-title">演职员</div><span class="section-sub">${castList.length} 人 · 点按查看作品</span></div>
+        <div class="cast-grid">${castList.map(c => {
           const initial = Array.from(c.n)[0] || '?';
-          return `<div class="cast-card" title="${esc(c.n)} · ${esc(c.role)}"><span class="cast-avatar" aria-hidden="true">${esc(initial)}</span><b>${esc(c.n)}</b><span class="cast-role">${esc(c.role)}</span></div>`;
+          return `<button type="button" class="cast-card" data-action="cast-search" data-name="${esc(c.n)}" title="查看 ${esc(c.n)} 的作品">
+            <span class="cast-avatar"><span class="cast-initial" aria-hidden="true">${esc(initial)}</span><img class="cast-photo" loading="lazy" decoding="async" alt="${esc(c.n)}" src="/api/cast/photo?name=${encodeURIComponent(c.n)}"></span>
+            <b>${esc(c.n)}</b><span class="cast-role">${esc(c.role)}</span>
+          </button>`;
         }).join('')}</div>
       </section>` : ''}
       <section class="detail-section">
@@ -1390,53 +1523,14 @@ function renderDetail(preserveScroll = false) {
         </div>
       </section>
       <section class="detail-section related-section" id="detail-related" ${related.length ? '' : 'hidden'}>
-        <div class="detail-section-head"><div class="detail-section-title">相关推荐</div><span class="section-sub" data-related-sub>${related.length ? `同类影片 · ${related.length} 部` : ''}</span></div>
-        <div class="related-grid" id="detail-related-grid">${related.map(it => posterCard(it)).join('')}</div>
+        <div class="detail-section-head"><div class="detail-section-title">相关推荐</div><span class="section-sub" data-related-sub>${related.length ? `相关影片 · ${related.length} 部` : ''}</span></div>
+        <div class="related-grid" id="detail-related-grid">${related.map(r => posterCard(r.item, { reason: r.reason })).join('')}</div>
       </section>
     </div>
   </div>`;
   content.innerHTML = html;
   content.scrollTop = preserveScroll ? scroll : 0;
-  if (related.length < 4) fillRelatedFromSearch(d);
-}
-
-// When the loaded home shelves do not carry enough related titles, refine
-// with one background title search (franchise matches such as 猫和老鼠 系列).
-const _relatedCache = new Map();
-async function fillRelatedFromSearch(d) {
-  const core = String(d.title || '').split(/[\s:：·\-—(（]/)[0].trim();
-  if (core.length < 2) return;
-  const ck = core + '|' + d.id;
-  let items = _relatedCache.get(ck);
-  if (!items) {
-    try {
-      const res = await api.relatedSearch(core);
-      const seen = new Set([String(d.title || '').trim()]);
-      items = [];
-      for (const g of (res.groups || [])) {
-        for (const it of (g.items || [])) {
-          const t = String(it.title || '').trim();
-          if (!t || seen.has(t) || !(t.includes(core) || core.includes(t))) continue;
-          seen.add(t);
-          items.push(it);
-        }
-      }
-      items = items.slice(0, 10);
-      _relatedCache.set(ck, items);
-    } catch { return; }
-  }
-  if (!items.length) return;
-  if (S.route.name !== 'detail' || !S.detail.data || S.detail.data.id !== d.id) return;
-  const sec = $('#detail-related');
-  const grid = $('#detail-related-grid');
-  if (!sec || !grid) return;
-  const existing = new Set(Array.from(grid.querySelectorAll('.poster-name')).map(e => e.textContent.trim()));
-  const fresh = items.filter(it => it.title && !existing.has(String(it.title).trim()) && it.title !== d.title).slice(0, 10);
-  if (!fresh.length) return;
-  grid.insertAdjacentHTML('beforeend', fresh.map(it => posterCard(it)).join(''));
-  sec.hidden = false;
-  const sub = sec.querySelector('[data-related-sub]');
-  if (sub) sub.textContent = `同类影片 · ${grid.children.length} 部`;
+  fillRelatedFromAPI(d);
 }
 
 function episodesMarkup(d, lineIndex, hist) {
@@ -2341,6 +2435,11 @@ async function handleAction(action, el, e) {
       if (q) startSearch(q);
       break;
     }
+    case 'cast-search': {
+      const name = (ds.name || '').trim(); if (!name) break;
+      navigate(`/search?q=${encodeURIComponent(name)}`);
+      break;
+    }
     case 'search-result': {
       const g = S.search?.groups?.find(x => x.key === ds.key);
       const first = g?.items?.[0];
@@ -2539,6 +2638,12 @@ async function handleAction(action, el, e) {
 
 // ---------- Event wiring ----------
 function bindEvents() {
+  // Portrait images that 404 (unknown person / offline) are removed so the
+  // designed gradient initial underneath shows instead of a broken icon.
+  document.addEventListener('error', e => {
+    const t = e.target;
+    if (t && t.classList && t.classList.contains('cast-photo')) t.remove();
+  }, true);
   document.addEventListener('click', e => {
     const el = e.target.closest('[data-action]');
     if (!el) return;

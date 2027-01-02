@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -155,4 +157,66 @@ func (s *Server) apiPresetCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"catalog": source.PresetCatalog(), "status": s.mgr.PresetStatus()})
+}
+
+// apiCastPhoto redirects to the cached image proxy for an actor/director
+// portrait. A miss (404) is cheap and tells the UI to keep the initial avatar.
+func (s *Server) apiCastPhoto(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if n := len([]rune(name)); n < 2 || n > 20 {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2800*time.Millisecond)
+	defer cancel()
+	img, err := s.mgr.CastPhoto(ctx, name)
+	if err != nil || img == "" {
+		w.Header().Set("Cache-Control", "public, max-age=1800")
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	q := url.Values{}
+	q.Set("url", img)
+	// douban's CDN requires its own referer; Baidu's image CDN rejects foreign
+	// referers, so only attach one for douban hosts.
+	if u, perr := url.Parse(img); perr == nil && strings.HasSuffix(strings.ToLower(u.Hostname()), "doubanio.com") {
+		q.Set("ref", "https://movie.douban.com/")
+	}
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	http.Redirect(w, r, "/api/image?"+q.Encode(), http.StatusFound)
+}
+
+// apiRelated returns locally ranked related titles with a short reason each
+// (同主演 / 同导演 / 同系列 / 同类型 · 同年 ...). Fast: no extra source search.
+func (s *Server) apiRelated(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	q := r.URL.Query()
+	key := strings.TrimSpace(q.Get("source"))
+	id := strings.TrimSpace(q.Get("id"))
+	if i := strings.Index(id, ":"); i > 0 && key == "" {
+		key = id[:i]
+	}
+	if key == "" || id == "" {
+		writeErr(w, http.StatusBadRequest, "缺少片源或影片 id")
+		return
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), 3500*time.Millisecond)
+	defer cancel()
+	items, err := s.mgr.Related(ctx, key, id)
+	if err != nil || items == nil {
+		items = nil
+	}
+	resp := map[string]any{"items": items, "tookMs": time.Since(start).Milliseconds()}
+	if items == nil {
+		resp["items"] = []any{}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

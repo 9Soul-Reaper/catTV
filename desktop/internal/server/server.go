@@ -93,7 +93,7 @@ func New(st *store.Store, mgr *source.Manager, px *proxy.Proxy, sub *subtitle.Se
 		}
 	}
 	if opt.Version == "" {
-		opt.Version = "1.0.7"
+		opt.Version = "1.0.8"
 	}
 	s := &Server{st: st, mgr: mgr, px: px, sub: sub, dm: dm, opt: opt, token: token, start: time.Now(), upd: selfupdate.New("")}
 	s.static = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -338,6 +338,10 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 			s.apiSearchStream(w, r)
 		case "detail":
 			s.apiDetail(w, r)
+		case "related":
+			s.apiRelated(w, r)
+		case "cast/photo":
+			s.apiCastPhoto(w, r)
 		case "live":
 			s.apiLive(w, r)
 		case "sources":

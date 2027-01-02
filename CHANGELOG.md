@@ -2,6 +2,32 @@
 
 All notable changes to catTV are documented here. The format loosely follows Keep a Changelog and the project uses semantic versioning.
 
+## [1.0.8] - 2027-01-02
+
+### Fixed
+- **Cast cards had no photos and looked plain**: 演职员 showed only a first-character circle and a native grey horizontal scrollbar. Cards are now a responsive grid (no scrollbar at all) with real portraits and a designed gradient-initial fallback; the whole card is a button.
+- **相关推荐 was random filler**: it sampled same-genre rows from the loaded home shelves. It is now scored (`同主演 45 > 同导演 30 > 同系列 36 > 具体题材 12 > 同年 8 > 同地区 4`), drops anything under the threshold, hides `[电影解说]`/影评 rows, collapses language/edition variants (国语版/粤语版) into one title, prefers entries that carry a poster, and labels each card with its reason (`同主演 · 吴京`, `同系列`, `同题材 · 动作`).
+- **搜人名搜不到**: catalogues only index titles. A persisted person→works index plus Baike-abstract title probing now resolves name queries; actors/directors in cast cards are clickable and jump to that person's works.
+
+### Added
+- `GET /api/cast/photo?name=` — portrait resolver: Baidu Baike lemma card API first (validated as a film/TV person, 240px CDN thumbnail), douban `subject_suggest` as fallback, then served through the cached image proxy. When douban's CDN challenges Go's TLS fingerprint (returns a bot page/empty array), the request is replayed through the system `curl` (restricted to baike/douban hosts) and cached challenge pages are dropped.
+- `GET /api/related?source=&id=` — server-side ranking over the aggregate pool + people index; returns `{item, reason, score}` (≈30 ms measured, no network round-trip when the detail is cached).
+- `source/people.go` — bounded on-disk people index (800 people × 24 works, 6000 works total, slim items), fed by home shelves, search results and detail loads (`index.json` under `cache/people/`).
+- `source/douban.go` — Baike portrait/filmography + douban suggestion client with 7-day disk cache and 2-day negative/empty cache.
+- `source/person_search.go` — person branch of `/api/search/stream`: known works stream immediately as `source:"person"`; sparse/unknown names are expanded by probing Baike-abstract titles on up to 3 fast CMS sources and keeping rows whose cast credits the person.
+- `source/related.go` — scoring engine, franchise keys (`流浪地球2`≈`流浪地球`), commentary filter, canonical title de-duplication.
+- Android (`CastResolver.java`, `Related.java`, `SourceEngine`, `Proxy.serveImageUrl`, `ApiRouter`): same three capabilities with identical JSON shapes; detail responses now cached for 10 min; search results/detail feed an aggregate pool used by `/api/related`; `versionCode` 9.
+
+### Changed
+- **Faster**: detail timeout 10s→7s; cross-source fallback budget 6.5s→4.5s (per-lookup 5s→3.5s); related ranking is local (0.03s); portraits lazy-load and are disk-cached after the first fetch.
+- **Lighter**: aggregate pool 1200→1000; people index capped at 800/6000 slim entries; on-disk image cache keeps 36 (was 48); Go heap limit stays 24 MB / GC 35%.
+- **Sizes** (new features cost a little): Windows EXE 2,727,424 → **2,769,408 B**; Android APK 284,831 → **297,119 B**; Linux tar.gz 2,567,073 → **2,608,907 B**; deb 2,579,406 → **2,622,546 B**.
+
+### Verified
+- `go test ./...` green (new tests for people parsing/index, Baike parsing & film-person filtering, probe-word filtering, related scoring/series keys).
+- End-to-end (headless server + headless Edge): `战狼2` cast grid 16 cards (12–16 real portraits depending on CDN/douban throttle), no horizontal overflow; related returned 11 titles (`战狼/狼牙/杀破狼2/敢死队2/男儿本色/杀破狼/智取威虎山/图雅的婚事/小李飞刀/月蚀/功夫小子闯情关`), zero commentary/edition duplicates; search stream 吴京: person event at 0.06s + expanded rows at ~3.0s; 余男: 0.06s + 1.9s; click cast → `#/search?q=吴京` 8–11 cards labelled 出演作品.
+- Android: APK builds, v2+v3 signatures verify, `resources.arsc` STORED, shared new web UI embedded; not GUI-tested on a device (no emulator in this environment).
+
 ## [1.0.7] - 2027-01-02
 
 ### Fixed
