@@ -516,6 +516,7 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 	if len(entries) > 0 && !m.anyUsableSource(entries) {
 		m.resetDownPreset()
 	}
+	entries = dedupPresetGroups(entries)
 
 	ch := make(chan []model.Section, len(entries))
 	waitN := 0
@@ -789,15 +790,17 @@ func (m *Manager) saveHomeCache() {
 // the slow local-filter path on a cold catalogue.
 func (m *Manager) warmCats(budget time.Duration) {
 	m.mu.RLock()
+	entries := append([]*entry(nil), m.entries...)
+	m.mu.RUnlock()
+	entries = dedupPresetGroups(entries)
 	var list []*CMS
-	for _, e := range m.entries {
+	for _, e := range entries {
 		if e.cfg.Enabled && e.cfg.Kind == "cms" {
 			if c, ok := e.adapter.(*CMS); ok {
 				list = append(list, c)
 			}
 		}
 	}
-	m.mu.RUnlock()
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
@@ -1195,6 +1198,13 @@ func (m *Manager) cachedSearch(key string) ([]model.SearchSourceResult, bool) {
 	return ce.evs, true
 }
 
+// entryHasCache reports whether the entry already holds warm home shelves.
+func entryHasCache(e *entry) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.hasCache && len(e.sections) > 0
+}
+
 func entrySearchLatency(e *entry) int64 {
 	st := e.getStatus()
 	if st.LatencyMs <= 0 || st.State == "idle" {
@@ -1204,6 +1214,70 @@ func entrySearchLatency(e *entry) int64 {
 		return 9000
 	}
 	return st.LatencyMs
+}
+
+// dedupPresetGroups collapses enabled preset CMS entries that belong to the
+// same catalogue group into a single request target. Mirror hosts share one
+// library, so querying all of them only multiplies fan-out and tail latency;
+// the lowest-latency healthy host serves the group, and the next healthy
+// mirror takes over automatically as soon as it goes open-circuit. Non-preset
+// entries, custom catalogue APIs and non-CMS sources are returned untouched.
+func dedupPresetGroups(entries []*entry) []*entry {
+	if len(entries) < 2 {
+		return entries
+	}
+	best := map[string]*entry{}
+	bestLat := map[string]int64{}
+	grouped := false
+	for _, e := range entries {
+		if e == nil || !e.cfg.Enabled || e.cfg.Kind != "cms" || !e.cfg.Preset {
+			continue
+		}
+		g := presetGroupForAPI(e.cfg.API)
+		if g == "" {
+			continue
+		}
+		grouped = true
+		if e.isDown() {
+			continue
+		}
+		lat := entrySearchLatency(e)
+		// Cold start (no measured latency yet): prefer the mirror that already
+		// has warm shelves so the first Home paint needs no upstream wait.
+		if lat >= 3500 && entryHasCache(e) {
+			lat = 1200
+		}
+		if _, ok := best[g]; !ok || lat < bestLat[g] {
+			best[g], bestLat[g] = e, lat
+		}
+	}
+	if !grouped {
+		return entries
+	}
+	out := make([]*entry, 0, len(entries))
+	emitted := map[string]bool{}
+	for _, e := range entries {
+		if e == nil {
+			continue
+		}
+		if !e.cfg.Enabled || e.cfg.Kind != "cms" || !e.cfg.Preset {
+			out = append(out, e)
+			continue
+		}
+		g := presetGroupForAPI(e.cfg.API)
+		if g == "" {
+			out = append(out, e)
+			continue
+		}
+		if emitted[g] {
+			continue
+		}
+		emitted[g] = true
+		if pick := best[g]; pick != nil {
+			out = append(out, pick)
+		}
+	}
+	return out
 }
 
 // StreamSearch launches all searchable sources concurrently and emits one
@@ -1327,6 +1401,7 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 		entries := make([]*entry, len(m.entries))
 		copy(entries, m.entries)
 		m.mu.RUnlock()
+		entries = dedupPresetGroups(entries)
 		sort.SliceStable(entries, func(i, j int) bool { return entrySearchLatency(entries[i]) < entrySearchLatency(entries[j]) })
 
 		var wg sync.WaitGroup
@@ -1647,7 +1722,7 @@ func (m *Manager) liveBuild(ctx context.Context) (model.LiveResult, []model.Sour
 	if n > 0 {
 		// Return what is ready quickly; slow/dead playlists keep warming their
 		// cache in the background and appear on the next refresh.
-		timer := time.NewTimer(3800 * time.Millisecond)
+		timer := time.NewTimer(2600 * time.Millisecond)
 		defer timer.Stop()
 		for i := 0; i < n; i++ {
 			select {

@@ -53,7 +53,7 @@ func DefaultState() model.State {
 				Bilibili:   true,
 			},
 			Player: model.PlayerSettings{Speed: 1.0, AutoNext: true, Volume: 0.9},
-			Skip:   model.SkipSettings{Enabled: true, IntroSec: 90, OutroSec: 60},
+			Skip:   model.SkipSettings{Enabled: true, IntroSec: 90, OutroSec: 60, Smart: true},
 		},
 		Library: model.Library{
 			Favorites: []model.MediaItem{},
@@ -170,8 +170,9 @@ func (s *Store) migrate() {
 	sk := &s.State.Settings.Skip
 	if sk.IntroSec == 0 && sk.OutroSec == 0 && !sk.Enabled {
 		// State files written before v1.0.9 have no skip block: start with
-		// the defaults (90 s intro / 60 s outro, click-to-skip).
-		sk.Enabled, sk.IntroSec, sk.OutroSec = true, 90, 60
+		// the defaults (90 s intro / 60 s outro, click-to-skip). Version 1
+		// state also lacks the smart flag: enable it by default.
+		sk.Enabled, sk.IntroSec, sk.OutroSec, sk.Smart = true, 90, 60, true
 	}
 	clampSkip(sk)
 	if dm.Speed < 0.4 || dm.Speed > 3 {

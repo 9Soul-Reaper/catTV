@@ -408,6 +408,7 @@ func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.Bro
 			targets = append(targets, e)
 		}
 	}
+	targets = dedupPresetGroups(targets)
 	if len(targets) == 0 {
 		return model.BrowseResult{}, errors.New("所有片源暂时都在冷却，请稍后重试")
 	}
@@ -799,15 +800,12 @@ func (m *Manager) healDownSource(ctx context.Context, failedKey string) {
 			usedGroup[g] = true
 		}
 	}
+	// A same-group mirror on another host is allowed: requests are
+	// de-duplicated per group at query time, so it replaces the failed host
+	// without doubling fan-out.
 	conflict := func(api, group string) bool {
 		h := apiHost(api)
-		if h == "" || usedHost[h] {
-			return true
-		}
-		if group == "" {
-			group = presetGroupForAPI(api)
-		}
-		return group != "" && usedGroup[group]
+		return h == "" || usedHost[h]
 	}
 	// 1) already-probed standby sources first (fastest path, no network wait).
 	var candidates []vodCandidate

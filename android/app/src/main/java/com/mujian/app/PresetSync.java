@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit;
 public final class PresetSync {
     private PresetSync() {}
 
-    public static final int VERSION = 12;
+    public static final int VERSION = 13;
     private static final int MAX_VOD = 20;
     private static final int MAX_BACKUP = 6;
     private static final int MAX_LIVE = 12;

@@ -2,6 +2,23 @@
 
 All notable changes to catTV are documented here. The format loosely follows Keep a Changelog and the project uses semantic versioning.
 
+## [2.0.0] - 2027-01-02
+
+### Added
+- **智能跳过片头片尾（Smart Skip）**: on the first play of a multi-episode title the player samples 8x8 difference-hash frames of the current episode and a neighbouring episode in a muted off-screen HLS decoder (16× speed, lowest bitrate, ~15–20 s, Wi-Fi only), then finds the shared opening run from 0 s (`源码 skip-scan.js: detectIntroOutro`) and the shared ending run measured from the end. Results are cached per title in `localStorage` (`cattv.skip.titles.v2`), the reference episode sample in `cattv.skip.ref.v2` (24-title cap, 30-day expiry). Verified on two synthetic 248 s HLS episodes with 35 s intro + 28 s outro: detected **36 s / 27 s** in ~18 s and the skip buttons used those values.
+- **自定义跳过（per-title override + panel）**: new sliders button in the player control bar opens the 跳过片头片尾 panel — intro/outro sliders (0–300 s), 「片头结束点 = 当前进度」/「片尾起点 = 当前进度」 buttons, 重新识别, 恢复默认. Overrides are stored in `cattv.skip.manual.v2` and take precedence over smart results and the global defaults, so every episode of that title reuses them. Skip button text now shows its source (「智能识别 · 片头剩…」/「自定义 · 片头剩…」).
+- **Settings 智能识别开关**: `skip.smart` (default on) in desktop `model.SkipSettings` (with custom `UnmarshalJSON` so pre-2.0 state files enable it) and Android `Store`.
+- **Live relay racing**: clicking a live channel now probes every relay URL concurrently through `/api/proxy` (`raceLiveURLs` / `probeLiveURL`); the quickest manifest that returns `#EXTM3U` opens immediately, dead relays are skipped, and a channel with only dead relays shows a toast after ~3 s instead of spinning. Live HLS uses fast-fail config (manifest 3.5 s / 0 retry, level 4 s / 0 retry, frag 6 s / 1 retry), fatal network errors switch lines directly (120 ms), no `startLoad()` loop on non-fatal errors, one quick rotation retry instead of two long ones.
+- **Default-enable every healthy source**: `SyncPresets` no longer caps groups to one host (`take` drops the group-uniqueness check), so same-catalogue mirrors (360zy.com + 360zyzz.com, ruyi cj + bycj, baofeng bfzy2 + apibfzy) are all enabled. Query-time `dedupPresetGroups` (Home, StreamSearch, unified browse, warmCats) picks one healthy host per catalogue group (lowest latency, prefers warm cache on cold start, skips open-circuit entries) so fan-out stays at one request per library and the next mirror takes over automatically. `PresetVersion 13`; live probe on 2027-01-02: 17 candidates → 16 healthy → **15 VOD + 1 anime + 12 live lists enabled, 0 backup** (百度资源 timed out during the probe).
+
+### Fixed
+- **Seek preview stuck on the poster**: real HLS playback never produced frames because the preview decoder was paused and a paused hls.js instance stayed in `seeking` for 20–30 s. It now plays muted while the bubble is open (paused 1.2 s after it closes), is locked to the lowest bitrate level, and paints only a frame whose `requestVideoFrameCallback` `mediaTime` is within 1.25 s of the requested time (stale frames presented right after a seek are rejected and retried). Verified on a fast local HLS: 25 % → 62 s frame, 75 % → 186 s, opening and body frames hash differently, ~0.8–2.3 s wait; also verified on a real 2925 s CDN stream (frame drawn ~2.1 s after metadata instead of never).
+- **「全是 1:30」fixed**: the 90 s / 60 s values are now only the fallback before detection or when smart skip is off; detected or user-defined per-title values replace them.
+- **Search/Home/Browse fan-out**: mirrors no longer double requests; `warmCats` follows the same group de-duplication; audit replacement and `healDownSource` allow same-group mirrors on another host to take over.
+
+### Builds
+- Windows EXE 2,807,808 B; Android APK 313,582 B (`versionName 2.0.0`, `versionCode 20`); Linux tar.gz 2,648,683 B; deb 2,666,562 B.
+
 ## [1.0.9] - 2027-01-02
 
 ### Added

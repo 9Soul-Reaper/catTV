@@ -18,12 +18,12 @@ import (
 
 // PresetVersion bumps whenever the bundled pack list or selection policy
 // changes, so existing installs refresh their curated sources on next launch.
-const PresetVersion = 12
+const PresetVersion = 13
 
 // maxPresetVOD is the number of curated on-demand sources kept enabled after
 // probing. The pool is much larger than the cap; only the fastest healthy
 // entries are enabled so 15 sources stay responsive.
-const maxPresetVOD = 20
+const maxPresetVOD = 24
 
 // maxBackupVOD is how many extra healthy candidates are kept disabled as a
 // warm standby pool. When an active source trips the circuit breaker the
@@ -591,7 +591,6 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 	}
 	var picked, backup []pickedVod
 	usedHost := map[string]bool{}
-	usedGroup := map[string]bool{}
 	reachable, cleanOK, taintedUsed := 0, 0, 0
 	rejAdult, rejAds := 0, 0
 	for _, p := range probes {
@@ -608,30 +607,26 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 			}
 		}
 	}
-	// Keep host+group uniqueness and only enable "clean" (fully audited, no
-	// adult category) sources unless too few clean ones survive the network
-	// test — then audited mixed sources fill in, still filtered row by row.
+	// Enable every healthy catalogue on its own host — including same-group
+	// mirrors (360zy.com + 360zyzz.com, ruyi cj + bycj, baofeng bfzy2 + apibfzy).
+	// Requests are de-duplicated per catalogue group at query time
+	// (dedupPresetGroups), so mirror hosts cost nothing on the hot path but
+	// become instant stand-ins when the primary fails. Only "clean" (fully
+	// audited, no adult category) sources fill first; audited mixed sources
+	// fill the remaining slots, still filtered row by row.
 	take := func(p vodProbe, dst *[]pickedVod, capN int) bool {
 		u, err := url.Parse(p.cand.api)
 		if err != nil {
 			return false
 		}
 		host := strings.ToLower(u.Hostname())
-		if usedHost[host] {
-			return false
-		}
-		group := p.cand.group
-		if group == "" {
-			group = host
-		}
-		if usedGroup[group] {
+		if host == "" || usedHost[host] {
 			return false
 		}
 		if len(*dst) >= capN {
 			return false
 		}
 		usedHost[host] = true
-		usedGroup[group] = true
 		*dst = append(*dst, pickedVod{cand: p.cand, latency: p.latency})
 		return true
 	}
@@ -688,15 +683,11 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 			continue
 		}
 		host := strings.ToLower(u.Hostname())
-		grp := p.cand.group
-		if grp == "" {
-			grp = host
-		}
-		if host == "" || usedHost[host] || usedGroup[grp] {
+		if host == "" || usedHost[host] {
 			continue
 		}
 		if len(pickedAnime) < maxPresetAnime {
-			usedHost[host], usedGroup[grp] = true, true
+			usedHost[host] = true
 			pickedAnime = append(pickedAnime, pickedVod{cand: p.cand, latency: p.latency})
 		} else if len(backupAnime) < 2 {
 			backupAnime = append(backupAnime, pickedVod{cand: p.cand, latency: p.latency})
@@ -1012,9 +1003,14 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 	for _, pv := range picked {
 		enabledNames = append(enabledNames, pv.cand.name)
 	}
+	headline := fmt.Sprintf("实测 %d 个候选：%d 个健康，启用 %d 个点播源 + %d 个番剧源 + %d 个直播列表",
+		len(candidates)+len(animeCandidates), reachable+animeReachable, status.TotalPresetVOD, status.TotalPresetAnime, status.TotalPresetLive)
+	if status.BackupVOD > 0 {
+		headline = fmt.Sprintf("实测 %d 个候选：%d 个健康，启用 %d 个点播源 + %d 个番剧源 + %d 个备用 + %d 个直播列表",
+			len(candidates)+len(animeCandidates), reachable+animeReachable, status.TotalPresetVOD, status.TotalPresetAnime, status.BackupVOD, status.TotalPresetLive)
+	}
 	status.Details = append([]string{
-		fmt.Sprintf("实测 %d 个候选：%d 个健康，启用 %d 个点播源 + %d 个番剧源 + %d 个备用 + %d 个直播列表",
-			len(candidates)+len(animeCandidates), reachable+animeReachable, status.TotalPresetVOD, status.TotalPresetAnime, status.BackupVOD, status.TotalPresetLive),
+		headline,
 		"启用：" + strings.Join(enabledNames, "、"),
 	}, status.Details...)
 	if len(status.Details) > 24 {

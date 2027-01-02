@@ -1,5 +1,7 @@
 package model
 
+import "encoding/json"
+
 // MediaItem is the normalized shape every source adapter returns.
 type MediaItem struct {
 	ID            string `json:"id"`
@@ -267,6 +269,29 @@ type SkipSettings struct {
 	IntroSec int  `json:"introSec"`
 	OutroSec int  `json:"outroSec"`
 	Auto     bool `json:"auto"` // jump without waiting for a click
+	// Smart enables automatic intro/outro detection by comparing sampled
+	// frames of two episodes of the current title (see skip-scan.js).
+	Smart bool `json:"smart"`
+}
+
+// UnmarshalJSON keeps Smart enabled for state files written before the flag
+// existed: a plain bool would decode the missing field as false and silently
+// turn smart detection off after an upgrade.
+func (s *SkipSettings) UnmarshalJSON(b []byte) error {
+	type alias SkipSettings
+	aux := struct {
+		*alias
+		Smart *bool `json:"smart"`
+	}{alias: (*alias)(s)}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	if aux.Smart != nil {
+		s.Smart = *aux.Smart
+	} else if s.Enabled || s.IntroSec > 0 || s.OutroSec > 0 {
+		s.Smart = true
+	}
+	return nil
 }
 
 // Settings is the persisted user preference document.

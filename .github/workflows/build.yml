@@ -18,7 +18,7 @@ permissions:
 env:
   # Single place for the artifact file names; bump together with the
   # per-platform defaults when releasing.
-  VERSION: "1.0.9"
+  VERSION: "2.0.0"
 
 jobs:
   windows:

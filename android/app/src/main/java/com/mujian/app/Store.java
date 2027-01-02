@@ -66,7 +66,7 @@ public class Store {
             pl.put("speed", 1.0); pl.put("autoNext", true); pl.put("volume", 0.9);
             s.put("player", pl);
             JSONObject sk = new JSONObject();
-            sk.put("enabled", true); sk.put("introSec", 90); sk.put("outroSec", 60); sk.put("auto", false);
+            sk.put("enabled", true); sk.put("introSec", 90); sk.put("outroSec", 60); sk.put("auto", false); sk.put("smart", true);
             s.put("skip", sk);
             return s;
         } catch (Exception e) { return new JSONObject(); }
@@ -138,6 +138,7 @@ public class Store {
             clampInt(sk, "introSec", 90, 0, 600);
             clampInt(sk, "outroSec", 60, 0, 600);
             if (!sk.has("auto")) sk.put("auto", false);
+            if (!sk.has("smart")) sk.put("smart", true);
             clampInt(settings, "searchTimeoutMs", 2200, 1500, 3000);
             clampInt(settings, "concurrency", 40, 4, 96);
             clampDouble(settings, "glass", 1.0, 0.0, 1.6);

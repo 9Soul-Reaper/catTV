@@ -24,7 +24,7 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.9"
+const appVersion = "2.0.0"
 
 // Linux build: the same local server and embedded web UI as the Windows
 // build, hosted in the user's default browser. Opening the URL makes catTV

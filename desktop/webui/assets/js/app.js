@@ -8,7 +8,7 @@ import {
 import { api, imageURL, posterURL, backdropURL, playableURL } from './api.js';
 import { Player } from './player.js';
 
-const APP_VERSION = '1.0.9';
+const APP_VERSION = '2.0.0';
 const ACCENTS = ['cinnabar', 'pine', 'indigo', 'ochre'];
 const LANGS = [
   { id: 'zh-cn', label: '简体中文' },
@@ -79,7 +79,7 @@ function normalizeSettings(s) {
       blockWords: [], bilibili: true, dandanAppId: '', dandanAppSecret: '', customUrl: '',
     },
     player: { speed: 1, autoNext: true, volume: 0.9 },
-    skip: { enabled: true, introSec: 90, outroSec: 60, auto: false },
+    skip: { enabled: true, introSec: 90, outroSec: 60, auto: false, smart: true },
   };
   const out = deepMerge(def, s || {});
   // The whole search stream is bounded by 1.5–3 s. Migrate old 4.5 s+ values
@@ -92,6 +92,7 @@ function normalizeSettings(s) {
     introSec: clamp(Math.round(Number(sk.introSec) || 0), 0, 600),
     outroSec: clamp(Math.round(Number(sk.outroSec) || 0), 0, 600),
     auto: !!sk.auto,
+    smart: sk.smart !== false,
   };
   return out;
 }
@@ -449,7 +450,7 @@ function watchPresetSync(manual = false) {
         if (S.route.name === 'live') { S.live.data = null; S.live.error = ''; S.live.limit = 300; renderLive(); }
         if (S.route.name === 'discover') { S.browse.key = ''; S.browse.data = null; renderDiscover(); }
         if (S.route.name === 'anime') { S.anime.key = ''; S.anime.data = null; renderAnime(); }
-        if (!manual) toast(`源仓已实测更新：${S.preset.totalPresetVod || 0} 个点播源、${S.preset.totalPresetAnime || 0} 个番剧源、${S.preset.backupVod || 0} 个备用、${S.preset.totalPresetLive || 0} 个直播源`, 'ok', 4200);
+        if (!manual) toast(`源仓已实测更新：${S.preset.totalPresetVod || 0} 个点播源、${S.preset.totalPresetAnime || 0} 个番剧源、${S.preset.totalPresetLive || 0} 个直播源 ${S.preset.backupVod ? `· ${S.preset.backupVod} 个备用` : ''}`.trim(), 'ok', 4200);
       }
       if (S.route.name === 'sources') { paintPresetCard(); paintSourceList(); }
     } else {
@@ -519,10 +520,10 @@ function paintPresetCard() {
   let meta = '', details = '', badge = '';
   if (running) {
     badge = '<span class="pill pill-accent"><span class="spin-dot"></span> 实测中</span>';
-    meta = `正在逐个实测候选片源（搜索命中 + 直链校验）并筛选直播列表…<br>失效候选会被自动淘汰，其余健康源留作备用。`;
+    meta = `正在逐个实测候选片源（搜索命中 + 直链校验）并筛选直播列表…<br>失效候选会被自动淘汰，健康源全部默认启用（同一资源库的镜像线路只在故障时接管，不重复请求）。`;
   } else if (done) {
     badge = '<span class="pill pill-accent">已就绪</span>';
-    meta = `已启用 <b>${st.totalPresetVod || 0}</b> 个点播源 · <b>${st.totalPresetAnime || 0}</b> 个番剧源 · <b>${st.backupVod || 0}</b> 个备用 · <b>${st.totalPresetLive || 0}</b> 个直播源${st.syncedAt ? ` · 上次实测 ${esc(fmtRelative(st.syncedAt * 1000))}` : ''}${st.auditedAt ? ` · 最近巡检 ${esc(fmtRelative(st.auditedAt * 1000))}` : ''}<br>只收录实测可用且含直链的站点；失效或过慢的源会被自动停用并换成健康源（启动后 12 小时自动巡检一次，也可手动巡检）。`;
+    meta = `已启用 <b>${st.totalPresetVod || 0}</b> 个点播源 · <b>${st.totalPresetAnime || 0}</b> 个番剧源${st.backupVod ? ` · <b>${st.backupVod}</b> 个备用` : ''} · <b>${st.totalPresetLive || 0}</b> 个直播源${st.syncedAt ? ` · 上次实测 ${esc(fmtRelative(st.syncedAt * 1000))}` : ''}${st.auditedAt ? ` · 最近巡检 ${esc(fmtRelative(st.auditedAt * 1000))}` : ''}<br>只收录实测可用且含直链的站点；失效或过慢的源会被自动停用并换成健康源（启动后 12 小时自动巡检一次，也可手动巡检）。`;
   } else if (err) {
     badge = '<span class="pill" style="color:var(--err)">本次未通过</span>';
     meta = `本轮实测没有完成：${esc(st.lastError || '网络不可用')}。现有片源保持不变，随时可以重试。`;
@@ -2202,7 +2203,44 @@ function liveURLScore(u, health) {
   return h.okAt ? 1 : 0;
 }
 
-function playLiveChannel(idx) {
+// Probe one live relay URL through the local proxy: resolves true when the
+// playlist answers 2xx with M3U text. Never rejects.
+function probeLiveURL(u, timeoutMs = 3400) {
+  return new Promise(resolve => {
+    let done = false;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { if (!done) { done = true; try { ctrl.abort(); } catch {} resolve(false); } }, timeoutMs);
+    fetch(playableURL(u), { signal: ctrl.signal, cache: 'no-store' }).then(async r => {
+      if (done) return;
+      if (!r.ok) { done = true; clearTimeout(timer); resolve(false); return; }
+      const text = await r.text();
+      if (done) return;
+      done = true; clearTimeout(timer);
+      resolve(/#EXTM3U/i.test(text) || /#EXTINF/i.test(text) || /<playlist/i.test(text));
+    }).catch(() => { if (!done) { done = true; clearTimeout(timer); resolve(false); } });
+  });
+}
+
+// Races the channel's relays and returns the first index whose manifest
+// answers, or -1 when every line is dead. This is what keeps a channel with a
+// dozen dead IPTV links from spinning on the player for minutes: the winner
+// opens immediately and the failures are skipped up front.
+function raceLiveURLs(urls, timeoutMs = 3400) {
+  return new Promise(resolve => {
+    let left = urls.length, done = false;
+    urls.forEach((u, i) => {
+      probeLiveURL(u, timeoutMs).then(ok => {
+        left--;
+        if (done) return;
+        if (ok) { done = true; resolve(i); return; }
+        if (left <= 0) { done = true; resolve(-1); }
+      });
+    });
+    if (!urls.length) resolve(-1);
+  });
+}
+
+async function playLiveChannel(idx) {
   const c = S.live.visible?.[idx]; if (!c || !c.URL && !c.url) return;
   const url = c.url || c.URL;
   const srcName = S.configs.find(cfg => cfg.key === c.source)?.name || '直播源';
@@ -2213,8 +2251,18 @@ function playLiveChannel(idx) {
     .map((u, i) => ({ u, i, s: liveURLScore(u, health) }))
     .sort((a, b) => (b.s - a.s) || (a.i - b.i))
     .map(x => x.u);
-  const lines = urls.map((u, i) => ({
-    from: urls.length > 1 ? `线路 ${i + 1}` : (c.group || '直播线路'),
+  let ordered = urls;
+  if (urls.length > 1) {
+    toast(`「${c.name || '直播'}」正在选择可用线路…`, 'info', 1400);
+    const best = await raceLiveURLs(urls, 3400);
+    if (best < 0) {
+      toast(`「${c.name || '频道'}」暂时没有可用信号（已试 ${urls.length} 条线路），换一个频道试试`, 'warn', 3400);
+      return;
+    }
+    ordered = [urls[best], ...urls.filter((_, i) => i !== best)];
+  }
+  const lines = ordered.map((u, i) => ({
+    from: ordered.length > 1 ? `线路 ${i + 1}` : (c.group || '直播线路'),
     episodes: [{ name: '直播', url: u, index: 0 }],
   }));
   const detail = {
@@ -2516,11 +2564,13 @@ function renderSettings() {
         <div class="setting-control"><select class="p-input" style="width:100px;height:34px;background:var(--input-bg);border:1px solid var(--line);color:var(--ink)" data-setting="player.speed" data-num="1" aria-label="默认倍速">${speedOpts}</select></div></div>
       <div class="setting-row"><div><div class="setting-label">自动播放下一集</div><div class="setting-desc">当前剧集播完后自动切到同一线路的下一集。</div></div>
         <div class="setting-control">${switchRow('player.autoNext', st.player.autoNext !== false, '自动连播')}</div></div>
-      <div class="setting-row"><div><div class="setting-label">跳过片头片尾</div><div class="setting-desc">剧集、动漫、综艺播放时，在进度条上方显示「跳过片头 / 跳过片尾 · 下一集」按钮；电影与剧场版不启用。</div></div>
+      <div class="setting-row"><div><div class="setting-label">跳过片头片尾</div><div class="setting-desc">剧集、动漫、综艺播放时，在进度条上方显示「跳过片头 / 跳过片尾 · 下一集」按钮；电影与剧场版不启用。播放器控制栏的「滑块」按钮可按剧单独自定义并记住。</div></div>
         <div class="setting-control">${switchRow('skip.enabled', st.skip?.enabled !== false, '跳过片头片尾')}</div></div>
-      <div class="setting-row"><div><div class="setting-label">片头时长</div><div class="setting-desc">开播多少秒内显示「跳过片头」；设为 0 关闭片头跳过。</div></div>
+      <div class="setting-row"><div><div class="setting-label">智能识别片头片尾</div><div class="setting-desc">首次播放一部剧时，后台用低码率抽取两集的开头与结尾画面对比，自动识别本剧固定的片头 / 片尾时长并记住；不固定时可随时在播放器里手动设定。仅 Wi-Fi 下进行，短片与单集不扫描。</div></div>
+        <div class="setting-control">${switchRow('skip.smart', st.skip?.smart !== false, '智能识别')}</div></div>
+      <div class="setting-row"><div><div class="setting-label">默认片头时长</div><div class="setting-desc">尚未识别、也未自定义时使用的片头时长；设为 0 关闭默认片头跳过。</div></div>
         <div class="setting-control"><input class="range" type="range" min="0" max="300" step="5" value="${clamp(Number(st.skip?.introSec ?? 90) || 0, 0, 300)}" data-range="skip.introSec" data-setting="skip.introSec" data-num="1" aria-label="片头时长"><span class="range-val" data-val-for="skip.introSec">${fmtSkipSec(st.skip?.introSec ?? 90)}</span></div></div>
-      <div class="setting-row"><div><div class="setting-label">片尾时长</div><div class="setting-desc">距离结束还剩多少秒时显示「跳过片尾 · 下一集」；设为 0 关闭片尾跳过。</div></div>
+      <div class="setting-row"><div><div class="setting-label">默认片尾时长</div><div class="setting-desc">尚未识别、也未自定义时，距离结束还剩多少秒显示「跳过片尾 · 下一集」；设为 0 关闭默认片尾跳过。</div></div>
         <div class="setting-control"><input class="range" type="range" min="0" max="300" step="5" value="${clamp(Number(st.skip?.outroSec ?? 60) || 0, 0, 300)}" data-range="skip.outroSec" data-setting="skip.outroSec" data-num="1" aria-label="片尾时长"><span class="range-val" data-val-for="skip.outroSec">${fmtSkipSec(st.skip?.outroSec ?? 60)}</span></div></div>
       <div class="setting-row"><div><div class="setting-label">自动跳过（不询问）</div><div class="setting-desc">开启后进入片头区间会自动跳到片头结束，片尾剩余不足设定秒数时自动进入下一集；关闭时只显示按钮，由你点击跳过。</div></div>
         <div class="setting-control">${switchRow('skip.auto', !!st.skip?.auto, '自动跳过')}</div></div>

@@ -11,7 +11,7 @@ func candProbe(name, api string, ok bool, lat time.Duration) vodProbe {
 	return vodProbe{cand: vodCandidate{name: name, api: api, group: presetGroupForAPI(api)}, ok: ok, clean: ok, latency: lat}
 }
 
-func TestPickAuditReplacementSkipsUsedHostAndGroup(t *testing.T) {
+func TestPickAuditReplacementSkipsUsedHostAllowsGroupMirror(t *testing.T) {
 	cur := vodProbe{ok: false}
 	pool := []vodProbe{
 		candProbe("已启用", "https://api.ffzyapi.com/api.php/provide/vod/", true, 100*time.Millisecond),
@@ -20,9 +20,12 @@ func TestPickAuditReplacementSkipsUsedHostAndGroup(t *testing.T) {
 	}
 	usedHost := map[string]bool{"api.ffzyapi.com": true}
 	usedGroup := map[string]bool{"ffzy": true, "360": true}
+	// A host already enabled is never picked twice, but a same-group mirror on
+	// another host is a valid stand-in (query-time group de-duplication keeps
+	// fan-out at one request per group).
 	got, ok := pickAuditReplacement(cur, pool, usedHost, usedGroup)
-	if !ok || got.cand.name != "可用" {
-		t.Fatalf("pick = %+v, %v; want 可用", got.cand, ok)
+	if !ok || got.cand.name != "同组" {
+		t.Fatalf("pick = %+v, %v; want 同组", got.cand, ok)
 	}
 }
 

@@ -89,11 +89,7 @@ func pickAuditReplacementFor(cur vodProbe, pool []vodProbe, usedHost, usedGroup 
 			continue
 		}
 		h := apiHost(p.cand.api)
-		g := p.cand.group
-		if g == "" {
-			g = h
-		}
-		if h == "" || usedHost[h] || (g != "" && usedGroup[g]) {
+		if h == "" || usedHost[h] {
 			continue
 		}
 		// Slow sources: only accept a candidate that is at least 300 ms faster.
@@ -233,7 +229,7 @@ func (m *Manager) AuditSources(ctx context.Context) (AuditReport, error) {
 		}
 		// Skip candidates whose host/group is already served by a kept source.
 		h := apiHost(p.URL)
-		if usedHost[h] || usedGroup[p.Group] {
+		if usedHost[h] {
 			continue
 		}
 		addPool(p.Name, p.URL, p.Group, false)
@@ -247,7 +243,7 @@ func (m *Manager) AuditSources(ctx context.Context) (AuditReport, error) {
 			continue
 		}
 		h := apiHost(p.URL)
-		if usedHost[h] || usedGroup[p.Group] {
+		if usedHost[h] {
 			continue
 		}
 		addPool(p.Name, p.URL, p.Group, true)

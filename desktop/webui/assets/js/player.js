@@ -20,8 +20,27 @@ function isWebLanding(raw) {
 }
 function subProviderName(p) { return SUB_PROVIDERS[p] || p; }
 import { DanmakuEngine } from './danmaku.js';
+import { SkipSampler, detectIntroOutro } from './skip-scan.js';
 
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2, 2.5, 3];
+
+// Per-title skip memory (kept in localStorage so it survives restarts and is
+// shared by desktop WebView2 and the Android WebView):
+//   manual: { [titleKey]: { intro, outro, at } }  user-defined override
+//   titles: { [titleKey]: { intro, outro, at, none } } smart-detected result
+//   ref:    { [titleKey]: { d, s: {intro,outro}, at, ep } } reference episode sample
+const SKIP_TITLES_KEY = 'cattv.skip.titles.v2';
+const SKIP_MANUAL_KEY = 'cattv.skip.manual.v2';
+const SKIP_REF_KEY = 'cattv.skip.ref.v2';
+function readLS(key) {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) || '{}');
+    return v && typeof v === 'object' ? v : {};
+  } catch { return {}; }
+}
+function writeLS(key, obj) {
+  try { localStorage.setItem(key, JSON.stringify(obj)); return true; } catch { return false; }
+}
 
 function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }
 function looksHls(url) { return /\.m3u8(\?|#|$)/i.test(url || '') || /\.m3u8/i.test(decodeURIComponent(url || '')); }
@@ -194,6 +213,8 @@ export class Player {
     window.__catFsChanged = (on) => { this.androidFs = !!on; this.syncFsIcon(!!on); };
     this.isLive = !!(detail.isLive || detail.source === 'live');
     this._liveRetries = 0;
+    this._skipPanel = false;
+    this._skipNoSmart = new Set();
     this.closed = false;
     this.isOpen = true;
     this._mediaUrl = '';
@@ -265,6 +286,7 @@ export class Player {
     this.androidFs = false;
     try { delete window.__catFsChanged; } catch {}
     if (this.dm) { try { this.dm.destroy(); } catch {} this.dm = null; }
+    this.cancelSmartSkip();
     this.destroySeekThumb();
     this.destroyHls();
     this.destroySubtitle();
@@ -377,6 +399,7 @@ export class Player {
           <div class="p-divider p-hide-sm"></div>
           <button class="p-btn" data-p="sheet-danmaku" id="mj-dmbtn" title="弹幕 (D)">${icon('message', 19)}</button>
           <button class="p-btn" data-p="sheet-subs" id="mj-subbtn" title="智能字幕 (S)">${icon('captions', 19)}</button>
+          <button class="p-btn" data-p="skip-config" id="mj-skipcfg" title="跳过片头片尾 · 智能识别 / 自定义">${icon('sliders', 19)}</button>
           <button class="p-btn" data-p="sheet-eps" title="选集">${icon('list', 19)}</button>
           <button class="p-btn" data-p="sheet-sources" title="切换片源">${icon('layers', 19)}</button>
           <div class="p-volume">
@@ -388,6 +411,30 @@ export class Player {
           <button class="p-btn" data-p="lock" id="mj-lock" title="锁定操作 (L)">${icon('lock', 18)}</button>
           <button class="p-btn" data-p="mini" id="mj-mini" title="小窗播放 (P)">${icon('pip', 18)}</button>
           <button class="p-btn" data-p="fullscreen" id="mj-fs" title="全屏 (F)">${icon('maximize', 18)}</button>
+        </div>
+      </div>
+      <div class="p-skip-panel" id="mj-skip-panel" hidden role="dialog" aria-label="跳过片头片尾设置">
+        <div class="sp-head">
+          <span class="sp-title">${icon('skip-forward', 15)} 跳过片头片尾</span>
+          <em class="sp-src" id="mj-sp-src">默认时长</em>
+          <button class="sp-close" data-p="skip-close" aria-label="关闭">${icon('x', 15)}</button>
+        </div>
+        <div class="sp-row">
+          <label for="mj-sp-intro-r">片头</label>
+          <input class="sp-range" id="mj-sp-intro-r" type="range" min="0" max="300" step="1" data-skip="intro" aria-label="片头时长">
+          <b class="sp-val" id="mj-sp-intro">1:30</b>
+        </div>
+        <div class="sp-quick"><button class="sp-chip" data-p="skip-at-intro">${icon('skip-forward', 13)} 片头结束点 = 当前进度</button></div>
+        <div class="sp-row">
+          <label for="mj-sp-outro-r">片尾</label>
+          <input class="sp-range" id="mj-sp-outro-r" type="range" min="0" max="300" step="1" data-skip="outro" aria-label="片尾时长">
+          <b class="sp-val" id="mj-sp-outro">1:00</b>
+        </div>
+        <div class="sp-quick"><button class="sp-chip" data-p="skip-at-outro">${icon('skip-back', 13)} 片尾起点 = 当前进度</button></div>
+        <div class="sp-foot">
+          <span class="sp-hint" id="mj-sp-hint"></span>
+          <button class="sp-link" data-p="skip-redetect">重新识别</button>
+          <button class="sp-link" data-p="skip-reset">恢复默认</button>
         </div>
       </div>
       <div class="p-pop quality-menu" id="mj-quality-menu" hidden></div>
@@ -422,7 +469,7 @@ export class Player {
       // Clicks inside the control bar / popovers / sheets are never a
       // play-pause tap. Without this guard, releasing a seek-bar drag
       // bubbled to the overlay and paused the video right after seeking.
-      if (e.target.closest('.player-bar, .player-top, .p-pop, .p-sheet')) return;
+      if (e.target.closest('.player-bar, .player-top, .p-pop, .p-sheet, .p-skip-panel')) return;
       if (e.target.closest('.player-center') && e.target.closest('.p-error-card')) return;
       if (!this.sheet) {
         const ae = document.activeElement;
@@ -432,8 +479,16 @@ export class Player {
     });
     o.addEventListener('dblclick', e => {
       if (this.locked) return;
-      if (e.target.closest('.p-sheet') || e.target.closest('.player-bar') || e.target.closest('.player-top')) return;
+      if (e.target.closest('.p-sheet') || e.target.closest('.player-bar') || e.target.closest('.player-top') || e.target.closest('.p-skip-panel')) return;
       this.toggleFullscreen();
+    });
+    o.addEventListener('input', e => {
+      const r = e.target && e.target.closest ? e.target.closest('#mj-skip-panel [data-skip]') : null;
+      if (r) this.onSkipRangeInput(r.dataset.skip, Number(r.value));
+    });
+    o.addEventListener('change', e => {
+      const r = e.target && e.target.closest ? e.target.closest('#mj-skip-panel [data-skip]') : null;
+      if (r) { try { r.blur(); } catch {} }
     });
     const v = this.video;
     v.addEventListener('loadedmetadata', () => this.onMetadata());
@@ -515,7 +570,9 @@ export class Player {
     };
     const hideSeekPreviewSoon = () => {
       clearTimeout(this._previewHideTimer);
-      this._previewHideTimer = setTimeout(() => { if (!this._seeking && seekPreview) seekPreview.hidden = true; }, 160);
+      this._previewHideTimer = setTimeout(() => {
+        if (!this._seeking && seekPreview) { seekPreview.hidden = true; this.sleepThumbSoon(); }
+      }, 160);
     };
     seek.addEventListener('pointermove', e => {
       if (this.isLive) return;
@@ -615,6 +672,12 @@ export class Player {
       case 'unlock': this.setLocked(false); break;
       case 'mini': this.toggleMini(); break;
       case 'skip-now': this.skipNow(); break;
+      case 'skip-config': { const p = this.overlay?.querySelector('#mj-skip-panel'); this.toggleSkipPanel(p ? p.hidden : false); break; }
+      case 'skip-close': this.toggleSkipPanel(false); break;
+      case 'skip-at-intro': this.skipSetAt('intro'); break;
+      case 'skip-at-outro': this.skipSetAt('outro'); break;
+      case 'skip-redetect': this.redetectSkip(); break;
+      case 'skip-reset': this.resetSkipForTitle(); break;
       case 'ad': this.showAd(); break;
       case 'ad-dismiss': this.hideAd(); break;
       case 'retry': this.retry(); break;
@@ -708,19 +771,49 @@ export class Player {
     this.updateSkipUI();
   }
 
-  // ---------- skip intro / outro ----------
+  // ---------- smart skip intro / outro + per-title customization ----------
   isMovieLike() {
     if (this.isLive) return true;
     const t = String(this.item?.type || '');
     return /电影|剧场版|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|犯罪片|奇幻片|惊悚片|悬疑片|灾难片|武侠片|古装片|冒险片|歌舞片|家庭片|历史片|传记片|动画片/.test(t);
   }
 
+  skipTitleKey() {
+    return normTitle(this.item?.title || '') || String(this.item?.id || '').replace(/[^\w]+/g, '');
+  }
+
+  // Effective intro/outro for the title being played, by precedence:
+  //   manual override > smart-detected result (or "none") > global defaults
+  skipOverride() {
+    const sk = this.settings()?.skip || {};
+    const gIntro = clamp(Math.round(Number(sk.introSec) || 0), 0, 600);
+    const gOutro = clamp(Math.round(Number(sk.outroSec) || 0), 0, 600);
+    const key = this.skipTitleKey();
+    if (key) {
+      const manual = readLS(SKIP_MANUAL_KEY)[key];
+      if (manual && (manual.intro != null || manual.outro != null)) {
+        const mi = manual.intro != null ? Number(manual.intro) : gIntro;
+        const mo = manual.outro != null ? Number(manual.outro) : gOutro;
+        return { intro: clamp(Math.round(mi), 0, 600), outro: clamp(Math.round(mo), 0, 600), source: 'manual' };
+      }
+      const smart = readLS(SKIP_TITLES_KEY)[key];
+      if (smart && smart.at) {
+        if (smart.none) return { intro: 0, outro: 0, source: 'none' };
+        return { intro: clamp(Math.round(Number(smart.intro) || 0), 0, 600), outro: clamp(Math.round(Number(smart.outro) || 0), 0, 600), source: 'smart' };
+      }
+    }
+    return { intro: gIntro, outro: gOutro, source: 'default' };
+  }
+
   skipSettings() {
     const sk = this.settings()?.skip || {};
     if (sk.enabled === false) return null;
-    const intro = clamp(Math.round(Number(sk.introSec) || 0), 0, 600);
-    const outro = clamp(Math.round(Number(sk.outroSec) || 0), 0, 600);
-    return { intro, outro, auto: !!sk.auto };
+    return { ...this.skipOverride(), auto: !!sk.auto };
+  }
+
+  smartSkipEnabled() {
+    const sk = this.settings()?.skip || {};
+    return sk.enabled !== false && sk.smart !== false;
   }
 
   hasNextEpisode() {
@@ -777,7 +870,7 @@ export class Player {
     }
     if (mode === 'intro') {
       const em = btn.querySelector('em');
-      if (em) em.textContent = `片头剩 ${fmtTime(Math.max(0, sk.intro - t))}`;
+      if (em) em.textContent = `${sk.source === 'smart' ? '智能识别 · ' : sk.source === 'manual' ? '自定义 · ' : ''}片头剩 ${fmtTime(Math.max(0, sk.intro - t))}`;
       if (sk?.auto && t >= 1.5) this.skipNow(true);
     } else if (mode === 'outro' && sk?.auto) {
       this.skipNow(true);
@@ -795,11 +888,276 @@ export class Player {
       if (target - (v.currentTime || 0) <= 0.5) return;
       this._skipIntroDone = true;
       try { v.currentTime = target; } catch {}
-      this.setStatus(`已跳过片头 · ${fmtTime(target)}${auto ? '' : ''}`, 1800);
+      this.setStatus(`已跳过片头 · ${fmtTime(target)}`, 1800);
     } else if (mode === 'outro') {
       this._skipOutroDone = true;
       this.setStatus('已跳过片尾，播放下一集', 1600);
       this.stepEpisode(1);
+    }
+  }
+
+  // ---- skip panel (smart / custom) ----
+  toggleSkipPanel(open) {
+    const p = this.overlay?.querySelector('#mj-skip-panel');
+    if (!p) return;
+    const on = open != null ? !!open : p.hidden;
+    this._skipPanel = on;
+    p.hidden = !on;
+    this.overlay?.querySelector('#mj-skipcfg')?.classList.toggle('is-on', on);
+    if (on) {
+      this.showControls();
+      this.paintSkipPanel();
+    }
+  }
+
+  paintSkipPanel() {
+    const p = this.overlay?.querySelector('#mj-skip-panel');
+    if (!p || p.hidden) return;
+    const ov = this.skipOverride();
+    const si = p.querySelector('[data-skip="intro"]'), so = p.querySelector('[data-skip="outro"]');
+    if (si) si.value = String(clamp(ov.intro, 0, 300));
+    if (so) so.value = String(clamp(ov.outro, 0, 300));
+    const vi = p.querySelector('#mj-sp-intro'); if (vi) vi.textContent = ov.intro > 0 ? fmtTime(ov.intro) : '关闭';
+    const vo = p.querySelector('#mj-sp-outro'); if (vo) vo.textContent = ov.outro > 0 ? fmtTime(ov.outro) : '关闭';
+    const src = { manual: '自定义', smart: '智能识别', none: '未识别到固定片头片尾', default: '默认时长' }[ov.source] || '默认时长';
+    const se = p.querySelector('#mj-sp-src');
+    if (se) { se.textContent = src; se.dataset.src = ov.source; }
+    const hint = p.querySelector('#mj-sp-hint');
+    if (hint) {
+      hint.textContent = ov.source === 'manual'
+        ? '已记住，本剧所有剧集沿用'
+        : ov.source === 'smart'
+          ? '由两集画面对比自动识别'
+          : ov.source === 'none'
+            ? '两集画面没有相同的片头/片尾，可手动设定'
+            : this._skipSmartRunning
+              ? '正在智能识别本剧片头片尾…'
+              : '默认值在此剧单独修改后长期记住';
+    }
+    const rd = p.querySelector('[data-p="skip-redetect"]');
+    if (rd) rd.disabled = !!this._skipSmartRunning;
+  }
+
+  onSkipRangeInput(kind, val) {
+    if (kind !== 'intro' && kind !== 'outro') return;
+    const n = clamp(Math.round(Number(val) || 0), 0, 300);
+    this.saveSkipManual({ [kind]: n });
+  }
+
+  saveSkipManual(patch) {
+    const key = this.skipTitleKey();
+    if (!key) return;
+    const all = readLS(SKIP_MANUAL_KEY);
+    const cur = this.skipOverride();
+    const base = { intro: all[key]?.intro != null ? all[key].intro : cur.intro, outro: all[key]?.outro != null ? all[key].outro : cur.outro };
+    const next = { ...base, ...patch, at: Date.now() };
+    next.intro = clamp(Math.round(Number(next.intro) || 0), 0, 300);
+    next.outro = clamp(Math.round(Number(next.outro) || 0), 0, 300);
+    all[key] = next;
+    writeLS(SKIP_MANUAL_KEY, all);
+    // A manual value takes over from the smart result; forget the in-session
+    // "never scan" marker so the title behaves predictably again.
+    this._skipNoSmart?.delete(key);
+    this._skipMode = '';
+    this._skipIntroDone = false;
+    this._skipOutroDone = false;
+    this.updateSkipUI();
+    this.paintSkipPanel();
+  }
+
+  skipSetAt(kind) {
+    const v = this.video;
+    if (!v || !Number.isFinite(v.duration) || v.duration <= 0) return;
+    const t = v.currentTime || 0, d = v.duration;
+    if (kind === 'intro') {
+      if (t < 2) { this.setStatus('先把进度拖到片头结束的位置，再点这里', 2400); return; }
+      const sec = clamp(Math.round(t), 1, 300);
+      this.saveSkipManual({ intro: sec });
+      this.setStatus(`已把本剧片头结束点设为 ${fmtTime(sec)}`, 2400);
+    } else {
+      const sec = clamp(Math.round(d - t), 1, 300);
+      if (sec >= 300) { this.setStatus('先把进度拖到片尾开始的位置，再点这里', 2400); return; }
+      this.saveSkipManual({ outro: sec });
+      this.setStatus(`已把本剧片尾设为最后 ${fmtTime(sec)}`, 2400);
+    }
+  }
+
+  resetSkipForTitle() {
+    const key = this.skipTitleKey();
+    if (!key) return;
+    for (const k of [SKIP_MANUAL_KEY, SKIP_TITLES_KEY, SKIP_REF_KEY]) {
+      const all = readLS(k);
+      if (all[key] !== undefined) { delete all[key]; writeLS(k, all); }
+    }
+    if (!this._skipNoSmart) this._skipNoSmart = new Set();
+    this._skipNoSmart.add(key);
+    this._skipMode = '';
+    this._skipIntroDone = false;
+    this._skipOutroDone = false;
+    this.updateSkipUI();
+    this.paintSkipPanel();
+    this.setStatus('已恢复默认（本剧不再自动识别，可点「重新识别」）', 2800);
+  }
+
+  redetectSkip() {
+    const key = this.skipTitleKey();
+    if (!key) return;
+    for (const k of [SKIP_MANUAL_KEY, SKIP_TITLES_KEY, SKIP_REF_KEY]) {
+      const all = readLS(k);
+      if (all[key] !== undefined) { delete all[key]; writeLS(k, all); }
+    }
+    this._skipNoSmart?.delete(key);
+    this._skipMode = '';
+    this._skipIntroDone = false;
+    this._skipOutroDone = false;
+    this.updateSkipUI();
+    this.paintSkipPanel();
+    this.runSmartSkip(true).catch(() => {});
+  }
+
+  // ---- smart scan ----
+  cancelSmartSkip() {
+    if (this._skipSmartTimer) { clearTimeout(this._skipSmartTimer); this._skipSmartTimer = 0; }
+    for (const smp of (this._skipSamplers || [])) { try { smp.destroy(); } catch {} }
+    this._skipSamplers = null;
+    this._skipSmartRunning = false;
+    this._skipSmartRunId = (this._skipSmartRunId || 0) + 1;
+  }
+
+  scheduleSmartSkip() {
+    if (this.closed || this.isLive || this.isMovieLike() || !this._mediaUrl) return;
+    if (!this.smartSkipEnabled()) return;
+    const key = this.skipTitleKey();
+    if (!key || this._skipNoSmart?.has(key)) return;
+    const manual = readLS(SKIP_MANUAL_KEY)[key];
+    const known = readLS(SKIP_TITLES_KEY)[key];
+    if ((manual && (manual.intro != null || manual.outro != null)) || (known && known.at)) return;
+    if (this._skipSmartRunning || this._skipSmartTimer) return;
+    this._skipSmartTimer = setTimeout(() => {
+      this._skipSmartTimer = 0;
+      this.runSmartSkip(false).catch(() => {});
+    }, 4500);
+  }
+
+  // Another episode to compare against: a direct-stream neighbour on the same
+  // line, else any other direct episode. Share-landing URLs are skipped.
+  findAltEpisode() {
+    const usable = (raw) => !!raw && typeof raw === 'string' && (
+      looksHls(raw) || /\.(m3u8|mp4|flv|mkv)(\?|#|$)/i.test(raw) || /\/api\/(?:proxy|stream|media)/i.test(raw)
+    );
+    const line = this.lines?.[this.lineIndex];
+    const curRaw = line?.episodes?.[this.epIndex]?.url || '';
+    const tryEp = (ep) => {
+      if (!ep || !ep.url || ep.url === curRaw || !usable(ep.url)) return null;
+      return {
+        raw: ep.url,
+        url: playableURL(ep.url, this.item?.ref || ''),
+        isHls: looksHls(ep.url) || /\/api\/(?:proxy|stream|media)/i.test(ep.url),
+        name: ep.name || '',
+      };
+    };
+    if (line?.episodes?.length > 1) {
+      const n = line.episodes.length, idx = this.epIndex;
+      const order = [idx + 1, idx - 1, idx + 2, idx - 2].filter(i => i >= 0 && i < n);
+      for (const i of order) { const alt = tryEp(line.episodes[i]); if (alt) return alt; }
+    }
+    for (let li = 0; li < this.lines.length; li++) {
+      if (li === this.lineIndex) continue;
+      for (const ep of (this.lines[li].episodes || [])) { const alt = tryEp(ep); if (alt) return alt; }
+    }
+    return null;
+  }
+
+  async runSmartSkip(force = false) {
+    if (this._skipSmartRunning || this.closed || this.isLive || this.isMovieLike() || !this._mediaUrl) return;
+    if (!force && !this.smartSkipEnabled()) return;
+    const key = this.skipTitleKey();
+    if (!key) return;
+    const titles = readLS(SKIP_TITLES_KEY);
+    if (!force && titles[key] && titles[key].at) return;
+    const manual = readLS(SKIP_MANUAL_KEY)[key];
+    if (!force && manual && (manual.intro != null || manual.outro != null)) return;
+    try {
+      const conn = navigator.connection || {};
+      if (conn.saveData || conn.type === 'cellular') return; // don't burn mobile data
+    } catch {}
+    const dur = Number(this.video?.duration) || 0;
+    if (dur && dur < 240) return; // short clips have no fixed intro/outro worth scanning
+    const alt = this.findAltEpisode();
+    const refs = readLS(SKIP_REF_KEY);
+    let ref = refs[key] && refs[key].s && (Date.now() - (refs[key].at || 0) < 30 * 86400000) ? refs[key] : null;
+    if (!alt && !ref) return; // single-episode title: nothing to compare against
+
+    const myRun = (this._skipSmartRunId = (this._skipSmartRunId || 0) + 1);
+    this._skipSmartRunning = true;
+    this.paintSkipPanel();
+    this.setStatus('正在智能识别本剧片头片尾…', 2600);
+    const Hls = window.Hls;
+    const samplers = [];
+    const raceTimeout = (p, ms) => Promise.race([
+      p,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms)),
+    ]);
+    try {
+      const curS = new SkipSampler({ url: this._mediaUrl, isHls: this._mediaIsHls, hlsCtor: Hls, nativeHls: androidNativeHls() });
+      samplers.push(curS);
+      let altJob = null;
+      if (!ref) {
+        altJob = new SkipSampler({ url: alt.url, isHls: alt.isHls, hlsCtor: Hls, nativeHls: androidNativeHls() });
+        samplers.push(altJob);
+      }
+      this._skipSamplers = samplers;
+      const [rCur, rAlt] = await Promise.allSettled([
+        raceTimeout(curS.sample(), 80000),
+        altJob ? raceTimeout(altJob.sample(), 80000) : Promise.resolve(null),
+      ]);
+      if (myRun !== this._skipSmartRunId || this.closed) return;
+      const cur = rCur.status === 'fulfilled' ? rCur.value : null;
+      if (rAlt.status === 'fulfilled' && rAlt.value && rAlt.value.dur && (rAlt.value.intro?.length || 0) >= 8) {
+        const altS = rAlt.value;
+        ref = { d: altS.dur, s: { intro: altS.intro, outro: altS.outro }, at: Date.now(), ep: alt.name || '' };
+        const allRefs = readLS(SKIP_REF_KEY);
+        const ks = Object.keys(allRefs);
+        if (ks.length >= 24) ks.sort((x, y) => (allRefs[x].at || 0) - (allRefs[y].at || 0)).slice(0, ks.length - 20).forEach(k => delete allRefs[k]);
+        allRefs[key] = ref;
+        writeLS(SKIP_REF_KEY, allRefs);
+      }
+      if (!cur || cur.error || (cur.intro?.length || 0) < 8) {
+        this.setStatus('这次没识别成功（视频未加载完成），可在跳过设置里手动设定', 3200);
+        return;
+      }
+      if (!ref || !ref.s || (ref.s.intro?.length || 0) < 8) {
+        this.setStatus('已记住本集画面，下一集播放时完成片头片尾识别', 3000);
+        return;
+      }
+      const det = detectIntroOutro(cur, { dur: ref.d, intro: ref.s.intro, outro: ref.s.outro });
+      if (!det) { this.setStatus('片头片尾没识别出来，可在自定义里手动设定', 3000); return; }
+      const rec = { intro: det.intro, outro: det.outro, at: Date.now(), none: det.intro <= 0 && det.outro <= 0 };
+      const all = readLS(SKIP_TITLES_KEY);
+      all[key] = rec;
+      if (Object.keys(all).length > 200) {
+        const ks = Object.keys(all).sort((x, y) => (all[x].at || 0) - (all[y].at || 0));
+        ks.slice(0, ks.length - 150).forEach(k => delete all[k]);
+      }
+      writeLS(SKIP_TITLES_KEY, all);
+      if (key === this.skipTitleKey()) {
+        this._skipMode = '';
+        this.updateSkipUI();
+        this.paintSkipPanel();
+        const bits = [];
+        if (det.intro > 0) bits.push(`片头 ${fmtTime(det.intro)}`);
+        if (det.outro > 0) bits.push(`片尾 ${fmtTime(det.outro)}`);
+        this.setStatus(bits.length ? `智能识别完成：${bits.join(' · ')}` : '本剧没有检测到固定片头片尾，可在跳过设置里自定义', 3600);
+      }
+    } catch {
+      if (myRun === this._skipSmartRunId) this.setStatus('片头片尾识别超时，可在跳过设置里手动设定', 3000);
+    } finally {
+      if (myRun === this._skipSmartRunId || this.closed) {
+        for (const smp of samplers) { try { smp.destroy(); } catch {} }
+        if (this._skipSamplers === samplers) this._skipSamplers = null;
+        this._skipSmartRunning = false;
+        this.paintSkipPanel();
+      }
     }
   }
 
@@ -816,6 +1174,7 @@ export class Player {
       const v = this.video;
       if (!v || this.closed || v.paused || this.sheet || this.isError || this.isLoading) return;
       if (this.overlay.querySelector('.ad-warning.is-show')) { this.scheduleIdle(2200); return; }
+      if (this._skipPanel) { this.scheduleIdle(2400); return; }
       this.isIdle = true;
       this.overlay.classList.add('is-idle');
     }, ms);
@@ -1029,6 +1388,8 @@ export class Player {
     this.loaded = false;
     this.autoSwitching = false;
     this._recoveredNet = false;
+    this.cancelSmartSkip();
+    this.toggleSkipPanel(false);
     this.resetSkipState();
     this.isLive = !!(this.item && (this.item.isLive || this.item.source === 'live'));
     this.overlay?.classList.toggle('is-live', this.isLive);
@@ -1109,13 +1470,15 @@ export class Player {
         testBandwidth: false,
         startLevel: 0,
         startFragPrefetch: true,
-        manifestLoadingTimeOut: 6000,
-        manifestLoadingMaxRetry: 2,
-        levelLoadingTimeOut: 6000,
-        levelLoadingMaxRetry: 2,
-        fragLoadingTimeOut: 9000,
-        fragLoadingMaxRetry: 3,
-        fragLoadingRetryDelay: 400,
+        // IPTV relays die without closing the socket: fail fast and let the
+        // player move to the next probed line instead of spinning on retries.
+        manifestLoadingTimeOut: 3500,
+        manifestLoadingMaxRetry: 0,
+        levelLoadingTimeOut: 4000,
+        levelLoadingMaxRetry: 0,
+        fragLoadingTimeOut: 6000,
+        fragLoadingMaxRetry: 1,
+        fragLoadingRetryDelay: 250,
       } : {
         enableWorker: true,
         lowLatencyMode: false,
@@ -1159,20 +1522,18 @@ export class Player {
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (this.tokens.play !== token || !data) return;
         if (!data.fatal) {
-          if (this.isLive && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            try { hls.startLoad(); } catch {}
-          }
+          // Live non-fatal network hiccups are retried by hls.js itself; a
+          // manual startLoad() here reset the retry counters and could loop
+          // forever on a dead relay.
           return;
         }
-        // One attempt at in-place media / network recovery before failing over.
+        // One attempt at in-place media recovery before failing over.
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !this._recoveredMedia) {
           this._recoveredMedia = true;
           try { hls.recoverMediaError(); return; } catch {}
         }
-        if (this.isLive && data.type === Hls.ErrorTypes.NETWORK_ERROR && !this._recoveredNet) {
-          this._recoveredNet = true;
-          try { hls.startLoad(); return; } catch {}
-        }
+        // Live: a fatal network error means this relay is gone — switch lines
+        // right away (the next line was already probed before playback).
         this.handleError(`HLS ${data.type || '错误'}：${data.details || ''}`.trim());
       });
       hls.attachMedia(v);
@@ -1240,6 +1601,7 @@ export class Player {
     this.maybeAutoSubtitle();
     this.maybeFetchDanmaku();
     this.warmSeekThumb();
+    this.scheduleSmartSkip();
   }
 
   // Bring up the muted preview decoder 1.5 s after playback starts so the
@@ -1386,21 +1748,21 @@ export class Player {
         setTimeout(() => {
           if (this.closed || this.tokens.play !== myToken) return;
           this.loadEpisode({ lineIndex: nextLine, episodeIndex: sameName >= 0 ? sameName : nextIdx, autoplay: true });
-        }, 420);
+        }, this.isLive ? 120 : 420);
         return;
       }
     }
-    // Live streams: retry the rotation a couple of times before giving up —
-    // IPTV links often come back within a few seconds.
-    if (this.isLive && (this._liveRetries || 0) < 2) {
+    // Live streams: one quick rotation retry, then show the error card with
+    // the other channels still one tap away instead of spinning for minutes.
+    if (this.isLive && (this._liveRetries || 0) < 1) {
       this._liveRetries = (this._liveRetries || 0) + 1;
-      this.setLoading(true, `直播线路中断，正在重连（${this._liveRetries}/2）…`);
+      this.setLoading(true, '直播信号中断，正在重连…');
       this.triedLines = new Set();
       this.autoSwitching = false;
       setTimeout(() => {
         if (this.closed || this.tokens.play !== myToken) return;
         this.loadEpisode({ lineIndex: this.lineIndex, episodeIndex: this.epIndex, autoplay: true });
-      }, 1800);
+      }, 900);
       return;
     }
     this.setLoading(false);
@@ -2332,6 +2694,30 @@ export class Player {
     return this.lines?.[this.lineIndex]?.episodes?.[this.epIndex]?.name || '正片';
   }
 
+  // Keep the preview decoder *playing* (muted, lowest bitrate) while the
+  // bubble is open. A paused hls.js instance left currentTime pending in
+  // "seeking" for tens of seconds on real CDN streams, so the bubble only ever
+  // showed the poster fallback; a playing instance fetches the target
+  // fragment immediately.
+  keepThumbAwake() {
+    const tv = this._thumb;
+    if (!tv) return;
+    clearTimeout(this._thumbPauseTimer);
+    this._thumbPauseTimer = 0;
+    if (tv.paused) { try { const p = tv.play(); if (p && p.catch) p.catch(() => {}); } catch {} }
+  }
+
+  // Pause the decoder 1.2 s after the bubble closes so it stops pulling the
+  // stream in the background.
+  sleepThumbSoon() {
+    clearTimeout(this._thumbPauseTimer);
+    this._thumbPauseTimer = setTimeout(() => {
+      this._thumbPauseTimer = 0;
+      const pv = this.overlay?.querySelector('#mj-seek-preview');
+      if ((!pv || pv.hidden) && !this._seeking) { try { this._thumb?.pause(); } catch {} }
+    }, 1200);
+  }
+
   requestSeekThumb(t) {
     if (this.isLive || !this._mediaUrl || !this.overlay) return;
     this._thumbWanted = t;
@@ -2343,10 +2729,11 @@ export class Player {
       }
       return;
     }
-    // If the wanted time is not where the decoder currently sits, show the
-    // loading veil right away so the stale frame is never mistaken for the
-    // target position.
-    if (pv && (tv.seeking || Math.abs((tv.currentTime || 0) - t) > 0.6)) pv.classList.add('is-loading');
+    this.keepThumbAwake();
+    // Show the loading veil whenever the frame in hand is not the requested
+    // one, so a stale frame is never mistaken for the target position.
+    const drawn = this._thumbDrawnAt;
+    if (pv && !(drawn != null && Math.abs(drawn - t) <= 1.25)) pv.classList.add('is-loading');
     // Debounce: seeking the decoder for every intermediate drag position kept
     // aborting its fragment load, so the bubble froze on the first frame.
     // Only settle on the final position, then seek once.
@@ -2385,10 +2772,10 @@ export class Player {
           startLevel: 0,
           capLevelToPlayerSize: false,
           lowLatencyMode: false,
-          maxBufferLength: 8,
+          maxBufferLength: 4,
           backBufferLength: 0,
-          maxMaxBufferLength: 12,
-          maxBufferSize: 18 * 1000 * 1000,
+          maxMaxBufferLength: 8,
+          maxBufferSize: 10 * 1000 * 1000,
           testBandwidth: false,
           startFragPrefetch: true,
           manifestLoadingTimeOut: 6000,
@@ -2401,7 +2788,20 @@ export class Player {
         });
         this._thumbHls = th;
         th.on(window.Hls.Events.MEDIA_ATTACHED, () => { try { th.loadSource(url); } catch {} });
-        th.on(window.Hls.Events.MANIFEST_PARSED, () => { this._thumbReady = true; this.pumpSeekThumb(); });
+        th.on(window.Hls.Events.MANIFEST_PARSED, () => {
+          // Lock the preview decoder to the lowest bitrate renditions: only
+          // a handful of fragments are fetched per hover, so quality does not
+          // matter but bandwidth and decode time do.
+          try {
+            const lv = th.levels || [];
+            let idx = 0, min = Infinity;
+            lv.forEach((l, i) => { const b = l.bandwidth || l.bitrate || 0; if (b > 0 && b < min) { min = b; idx = i; } });
+            if (lv.length > 1) th.currentLevel = idx;
+          } catch {}
+          this._thumbReady = true;
+          this.keepThumbAwake();
+          this.pumpSeekThumb();
+        });
         th.on(window.Hls.Events.ERROR, (_e, d) => { if (d && d.fatal) this._thumbFailed = true; });
         th.attachMedia(tv);
       } catch { this._thumbFailed = true; }
@@ -2411,6 +2811,7 @@ export class Player {
     }
     if (this._thumbPoll) clearInterval(this._thumbPoll);
     this._thumbPoll = setInterval(() => this.pumpSeekThumb(), 170);
+    this.keepThumbAwake();
     if (this._thumbWanted != null) this.pumpSeekThumb();
   }
 
@@ -2422,48 +2823,82 @@ export class Player {
     const d = tv.duration;
     if (!Number.isFinite(d) || d <= 0) return;
     const target = Math.min(Math.max(wanted, 0), Math.max(0, d - 0.2));
+    // The frame for this target is already on the canvas: let the decoder play
+    // on instead of dragging its playhead back to the target each tick.
+    if (this._thumbDrawnAt != null && Math.abs(this._thumbDrawnAt - target) <= 1.25) return;
     const cur = tv.currentTime || 0;
-    if (Math.abs(cur - target) > 0.45) {
+    if (Math.abs(cur - target) > 0.5) {
       if (paintOnly) return;
       const now = performance.now();
       if (now - (this._thumbLastSeek || 0) < 130) return;
       this._thumbLastSeek = now;
       this._thumbDrawnAt = null;
       try { tv.currentTime = target; } catch {}
+      this.keepThumbAwake();
       return;
     }
     if (tv.seeking || tv.readyState < 2 || !tv.videoWidth) return;
-    if (this._thumbDrawnAt != null && Math.abs(this._thumbDrawnAt - target) < 0.3) return;
     this.paintSeekFrame();
   }
 
   // Draw on the next presented frame when supported (most accurate after a
   // seek); the short timeout covers browsers that never deliver the callback
-  // while paused. The draw only runs when the decoder has finished seeking.
+  // while paused. rVFC reports the media time of the frame actually on screen:
+  // right after a seek Chromium can present the previous frame once more, so a
+  // frame whose mediaTime is not near the target is rejected and we wait for
+  // the next presented one instead of painting a stale picture.
   paintSeekFrame() {
     const tv = this._thumb;
-    if (!tv || tv.seeking || tv.readyState < 2) return;
-    const finish = () => {
+    const target = this._thumbWanted;
+    if (!tv || tv.seeking || tv.readyState < 2 || target == null) return;
+    const retry = () => {
+      clearTimeout(this._thumbRetryTimer);
+      this._thumbRetryTimer = setTimeout(() => {
+        this._thumbRetryTimer = 0;
+        if (this.closed || !this._thumb || this._thumb !== tv) return;
+        this.paintSeekFrame();
+      }, 70);
+    };
+    const finish = (mediaTime) => {
       if (!this._thumb || this._thumb !== tv || this.closed) return;
       if (tv.seeking || tv.readyState < 2) return;
-      this.drawSeekThumb();
+      const pos = tv.currentTime || 0;
+      if (Number.isFinite(mediaTime)) {
+        if (Math.abs(mediaTime - target) > 1.25) {
+          if (!tv.paused) retry(); // keep polling presented frames until the new one arrives
+          return;
+        }
+        this.drawSeekThumb(mediaTime);
+        return;
+      }
+      if (Math.abs(pos - target) > 1.25) { if (!tv.paused) retry(); return; }
+      this.drawSeekThumb(pos);
     };
     if (typeof tv.requestVideoFrameCallback === 'function') {
       let done = false;
-      const once = () => { if (done) return; done = true; clearTimeout(timer); finish(); };
-      const timer = setTimeout(() => { if (done) return; done = true; finish(); }, 240);
-      try { tv.requestVideoFrameCallback(once); } catch { once(); }
+      const once = (_now, meta) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        finish(meta && Number.isFinite(meta.mediaTime) ? meta.mediaTime : NaN);
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        finish(NaN);
+      }, 320);
+      try { tv.requestVideoFrameCallback(once); } catch { once(0, null); }
     } else {
-      finish();
+      finish(NaN);
     }
   }
 
-  drawSeekThumb() {
+  drawSeekThumb(posOverride) {
     const tv = this._thumb;
     const canvas = this.overlay?.querySelector('#mj-seek-canvas');
     if (!tv || !canvas || tv.seeking || tv.readyState < 2 || !tv.videoWidth) return;
-    const pos = tv.currentTime || 0;
-    if (this._thumbWanted != null && Math.abs(pos - this._thumbWanted) > 0.9) return;
+    const pos = Number.isFinite(posOverride) ? posOverride : (tv.currentTime || 0);
+    if (this._thumbWanted != null && Math.abs(pos - this._thumbWanted) > 1.25) return;
     try {
       const ctx = canvas.getContext('2d');
       ctx.drawImage(tv, 0, 0, canvas.width, canvas.height);
@@ -2479,6 +2914,8 @@ export class Player {
     if (this._thumbSettleTimer) { clearTimeout(this._thumbSettleTimer); this._thumbSettleTimer = 0; }
     if (this._thumbPoll) { clearInterval(this._thumbPoll); this._thumbPoll = 0; }
     if (this._thumbTimer) { clearTimeout(this._thumbTimer); this._thumbTimer = 0; }
+    if (this._thumbPauseTimer) { clearTimeout(this._thumbPauseTimer); this._thumbPauseTimer = 0; }
+    if (this._thumbRetryTimer) { clearTimeout(this._thumbRetryTimer); this._thumbRetryTimer = 0; }
     if (this._previewHideTimer) { clearTimeout(this._previewHideTimer); this._previewHideTimer = 0; }
     if (this._thumbHls) { try { this._thumbHls.destroy(); } catch {} this._thumbHls = null; }
     if (this._thumb) {

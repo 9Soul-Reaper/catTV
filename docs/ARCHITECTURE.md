@@ -483,3 +483,40 @@ WebView2 的鼠标捕获在浏览器进程，宿主线程 `ReleaseCapture()` 无
 
 ### 18.6 v1.0.9 最终构建
 - `dist/catTV-1.0.9-windows-x64.exe` 2,798,080 B；`dist/catTV-1.0.9-android.apk` 305,311 B（versionCode 10）；`dist/catTV-1.0.9-linux-x64.tar.gz` 2,641,649 B；`dist/catTV-1.0.9-linux-amd64.deb` 2,658,660 B。
+
+
+## 19. v2.0.0：智能跳过、预览出帧、源池去重、直播选路
+
+### 19.1 智能跳过片头片尾
+- 新增前端模块 `desktop/webui/assets/js/skip-scan.js`：
+  - 纯函数 `hashRGBA`（9×8 灰度→64 位 dHash）、`hammingHex`、`nearestSample`、`detectIntroOutro(a, b)`（从 0 秒起与从片尾起各按 0.5 秒网格匹配，连续相同≥8 秒才认定，允许 1.5 秒抖动）。
+  - `SkipSampler`：在页面角落 2×2 像素静音 `<video>` 上用 hls.js（最低码率、`maxBufferLength 4`）以 16× 播放采样，先 0…min(140, dur/2) 秒，再 seek 到 `dur - min(100, dur×0.45)` 播放到结尾；返回 `{dur, intro: [[t,hash]], outro: [[t,hash]], complete}`。
+- `player.js`：
+  - `skipTitleKey()`（`normTitle(title)`）、`skipOverride()`（优先级 manual → smart → 默认）、`skipSettings()` 合并 `auto`；`updateSkipUI()` 用生效值并在按钮 `<em>` 标注来源。
+  - `scheduleSmartSkip()`（起播 4.5 秒后，仅 VOD 剧集、多集、时长 ≥240 秒、非蜂窝网络与节省流量模式、未禁用/未手动覆盖/未缓存时）→ `runSmartSkip()`：并行采样当前集与相邻集（`SkipSampler`），比对、写入 `cattv.skip.titles.v2`（每 200 条裁剪到 150），参考集样本写 `cattv.skip.ref.v2`（24 条上限、30 天过期）；状态栏汇报结果。`findAltEpisode()` 优先同线路相邻集。
+  - 自定义面板：`#mj-skip-panel`（滑杆 `data-skip="intro|outro"`、`skip-at-intro`/`skip-at-outro` 取当前进度、`skip-redetect`、`skip-reset`）；`toggleSkipPanel/paintSkipPanel/onSkipRangeInput/saveSkipManual/skipSetAt/resetSkipForTitle/redetectSkip`；手动值存 `cattv.skip.manual.v2`，优先级最高；点击守卫与 `scheduleIdle` 避免面板被当成播放点击或提前隐身。
+  - 清理：`cancelSmartSkip()` 在 `loadEpisode` 与 `close` 调用，销毁采样器与定时器。
+- 设置：`model.SkipSettings.Smart`（`json:"smart"`）+ 自定义 `UnmarshalJSON` 给旧状态补 `true`；`store.DefaultState` `Smart:true`；`app.js` 默认/规范化与「智能识别片头片尾」开关。
+- Android：`Store.defaultSettings/sanitizeSettings` 补 `smart:true`（扫描逻辑在 WebView 内复用同一前端代码）。
+
+### 19.2 预览解码器出帧修复
+- `initSeekThumb`：HLS 配置收紧（`maxBufferLength 4 / maxBufferSize 10MB`）；`MANIFEST_PARSED` 后选最低 `bandwidth` 档为 `currentLevel`；创建即 `keepThumbAwake()`（`tv.play()`）。
+- `requestSeekThumb`：在每次请求时唤醒解码器；以 `_thumbDrawnAt` 与目标差 ≤1.25 秒判定是否显示加载遮罩。
+- `sleepThumbSoon()`：气泡隐藏 1.2 秒后暂停解码器（不常驻流量）。
+- `pumpSeekThumb`：若当前目标帧已绘制（差 ≤1.25 秒）直接返回，避免播放推进导致反复回拉；否则在 `|cur-target|>0.5` 时 130ms 节流 seek。
+- `paintSeekFrame`：通过 `requestVideoFrameCallback` 的 `meta.mediaTime` 校验目标帧，不符（seek 后偶发旧帧）则 70ms 后重试；`drawSeekThumb(posOverride)` 使用 `mediaTime`，通过才写 `_thumbDrawnAt` 与移除加载层。
+
+### 19.3 源池全启用与按组去重
+- `presets.go`：`take` 去掉 `usedGroup` 限制，仅保留 `usedHost` 去重；镜像可全部进入 `picked`；`maxPresetVOD=24`；`PresetVersion=13`；状态首行按是否有备用动态生成。
+- `manager.go`：`dedupPresetGroups(entries)`——对 enabled 且 preset 的 CMS 源按 `presetGroupForAPI(API)` 分组，取延迟最低的非熔断主机（冷启动无延迟时优先已有首页缓存的条目），输出保持原顺序并跳过整组熔断的分组；非 preset / 非 CMS / 自定义 API 原样保留。调用点：`Home`、`StreamSearch`、`browseAll`、`warmCats`。
+- `audit.go`：`pickAuditReplacementFor` 与白名单池构建不再把 `usedGroup` 当冲突（同组异主机可接管）。`aggregate.go`：`healDownSource` 的 `conflict` 只检查 host。
+- 测试：`dedup_test.go`（最快镜像、熔断回退、全组熔断剔除）；`audit_test.go` 更新为「跳过已用主机、允许同组镜像」。
+- Android `PresetSync` 保持按组唯一（Android 引擎未做查询期组去重），`VERSION=13`。
+
+### 19.4 直播快速选路
+- `app.js`：`probeLiveURL(u, 3400)` 经 `playableURL`（本地 `/api/proxy`）fetch 并校验 `#EXTM3U/#EXTINF/<playlist`；`raceLiveURLs(urls)` 返回最先成功的下标；`playLiveChannel(idx)` 变 async：多线路时先竞速，胜者排第一，全部失败 toast 提示并返回（不打开播放器）。单线路直接交给播放器。
+- `player.js`：直播 HLS 清单 3500ms/0 重试、level 4000ms/0 重试、frag 6000ms/1 重试；ERROR 回调移除 live 的 `startLoad()` 循环与 `_recoveredNet` 原地重试，致命错误直接 `handleError`；handleError 直播换线延迟 120ms，`_liveRetries` 上限 1、间隔 900ms。
+- `manager.go`：`liveBuild` 首次等待窗口 3800→2600ms。
+
+### 19.5 v2.0.0 构建
+- `dist/catTV-2.0.0-windows-x64.exe` 2,807,808 B；`catTV-2.0.0-android.apk` 313,582 B（versionCode 20）；`catTV-2.0.0-linux-x64.tar.gz` 2,648,683 B；`catTV-2.0.0-linux-amd64.deb` 2,666,562 B。
