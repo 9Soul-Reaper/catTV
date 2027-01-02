@@ -45,7 +45,7 @@ public class Store {
             s.put("accent", "cinnabar");
             s.put("glass", 1.0);
             s.put("reduceMotion", false);
-            s.put("searchTimeoutMs", 4500);
+            s.put("searchTimeoutMs", 2200);
             s.put("concurrency", 40);
             s.put("posterProxy", true);
             JSONObject ad = new JSONObject();
@@ -128,7 +128,7 @@ public class Store {
             if (pl == null) { pl = new JSONObject(); settings.put("player", pl); }
             clampDouble(pl, "speed", 1.0, 0.5, 3.0);
             clampDouble(pl, "volume", 0.9, 0.0, 1.0);
-            clampInt(settings, "searchTimeoutMs", 4500, 1500, 30000);
+            clampInt(settings, "searchTimeoutMs", 2200, 1500, 3000);
             clampInt(settings, "concurrency", 40, 4, 96);
             clampDouble(settings, "glass", 1.0, 0.0, 1.6);
         } catch (Exception ignored) {}

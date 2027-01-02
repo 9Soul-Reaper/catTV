@@ -684,9 +684,12 @@ func run(serve bool, addr, token string, debug bool) error {
 	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   10,
-		IdleConnTimeout:       20 * time.Second,
+		MaxIdleConns:          48,
+		MaxIdleConnsPerHost:   16,
+		// Catalogue searches reuse the TLS connections that home/browse just
+		// opened. A 20 s idle timeout meant the first search almost always paid
+		// a fresh DNS+TCP+TLS handshake for every source (0.3–0.8 s each).
+		IdleConnTimeout:       120 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
 		ForceAttemptHTTP2:     true,

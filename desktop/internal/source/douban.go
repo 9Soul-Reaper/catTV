@@ -300,6 +300,47 @@ func (d *DoubanClient) Words(ctx context.Context, name string) ([]string, error)
 	return doc.Words, nil
 }
 
+func isLatinKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for _, r := range key {
+		if r < 'a' || r > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+// latinShortName turns "Alan Sidney Patrick Rickman" into "Alan Rickman"
+// (first + last word) so a full-name cast field still finds the common name.
+func latinShortName(name string) string {
+	parts := strings.Fields(strings.TrimSpace(name))
+	if len(parts) < 3 {
+		return ""
+	}
+	for _, p := range parts {
+		for _, r := range p {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+				return ""
+			}
+		}
+	}
+	return parts[0] + " " + parts[len(parts)-1]
+}
+
+// baikeTitleMatches accepts either the exact lemma title or, for a Latin
+// query (e.g. "Alan Rickman"), a Chinese lemma whose text names that person.
+func baikeTitleMatches(doc baikeDoc, key string) bool {
+	if normPerson(doc.Title) == key {
+		return true
+	}
+	if !isLatinKey(key) {
+		return false
+	}
+	return strings.Contains(normPerson(doc.Title+" "+doc.Desc+" "+doc.Abstract), key)
+}
+
 func normalizeDoubanImg(raw string) string {
 	u := strings.TrimSpace(raw)
 	if u == "" {
@@ -391,7 +432,7 @@ func (d *DoubanClient) BaikePhoto(ctx context.Context, name string) (string, err
 	}
 	at := time.Now()
 	img := ""
-	if normPerson(doc.Title) == key && looksLikeFilmPerson(doc) {
+	if baikeTitleMatches(doc, key) && looksLikeFilmPerson(doc) {
 		raw := doc.Image
 		if raw == "" {
 			raw = doc.AbstractPic
@@ -435,7 +476,7 @@ func (d *DoubanClient) BaikeWorks(ctx context.Context, name string) ([]string, e
 	}
 	var works []string
 	seen := map[string]bool{}
-	if normPerson(doc.Title) == key && looksLikeFilmPerson(doc) {
+	if baikeTitleMatches(doc, key) && looksLikeFilmPerson(doc) {
 		rest := doc.Abstract
 		for len(works) < 10 {
 			i := strings.Index(rest, "《")
@@ -479,35 +520,54 @@ func (d *DoubanClient) CastPhotoURL(ctx context.Context, name string) (string, e
 		return "", nil
 	}
 	name = strings.TrimSpace(name)
-	if len([]rune(name)) < 2 || len([]rune(name)) > 20 {
+	if n := len([]rune(name)); n < 2 || n > 40 {
 		return "", errors.New("invalid name")
 	}
-	if img, berr := d.BaikePhoto(ctx, name); berr == nil && img != "" {
-		return img, nil
+	// English full names ("Alan Sidney Patrick Rickman") first try the short
+	// form ("Alan Rickman"); each variant is attempted on Baike then douban.
+	names := []string{name}
+	if alt := latinShortName(name); alt != "" {
+		names = append(names, alt)
 	}
-	items, err := d.Suggest(ctx, name)
-	if err != nil {
-		return "", err
-	}
-	want := normPerson(name)
-	// Prefer exact-name celebrity entries; fall back to any celebrity whose
-	// title starts with the queried name (e.g. stage names with suffixes).
-	fallback := ""
-	for _, it := range items {
-		if it.Type != "" && it.Type != "celebrity" {
-			continue
-		}
-		img := normalizeDoubanImg(it.Img)
-		if img == "" {
-			continue
-		}
-		nt := normPerson(it.Title)
-		if nt == want {
+	for _, n := range names {
+		if img, berr := d.BaikePhoto(ctx, n); berr == nil && img != "" {
 			return img, nil
 		}
-		if fallback == "" && want != "" && strings.HasPrefix(nt, want) && len([]rune(nt)) <= len([]rune(want))+2 {
-			fallback = img
+	}
+	var lastErr error
+	for _, n := range names {
+		items, err := d.Suggest(ctx, n)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		want := normPerson(n)
+		// Prefer exact-name celebrity entries (Chinese title or English
+		// subtitle); fall back to a celebrity whose title starts with it.
+		fallback := ""
+		for _, it := range items {
+			if it.Type != "" && it.Type != "celebrity" {
+				continue
+			}
+			img := normalizeDoubanImg(it.Img)
+			if img == "" {
+				continue
+			}
+			nt := normPerson(it.Title)
+			ns := normPerson(it.SubTitle)
+			if nt == want || (ns != "" && ns == want) {
+				return img, nil
+			}
+			if fallback == "" && want != "" && strings.HasPrefix(nt, want) && len([]rune(nt)) <= len([]rune(want))+2 {
+				fallback = img
+			}
+		}
+		if fallback != "" {
+			return fallback, nil
 		}
 	}
-	return fallback, nil
+	if lastErr != nil && len(names) == 1 {
+		return "", lastErr
+	}
+	return "", nil
 }

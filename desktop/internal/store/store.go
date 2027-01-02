@@ -31,7 +31,7 @@ func DefaultState() model.State {
 			Glass:           1.0,
 			ReduceMotion:    false,
 			PosterProxy:     true,
-			SearchTimeoutMs: 4500,
+			SearchTimeoutMs: 2200,
 			Concurrency:     40,
 			AdWarn:          model.AdWarnSettings{Enabled: true, Seconds: 8, IntervalMin: 10},
 			Subtitle: model.SubtitleSettings{
@@ -147,8 +147,10 @@ func (s *Store) migrate() {
 	if s.State.Settings.Player.Volume <= 0 {
 		s.State.Settings.Player.Volume = 0.9
 	}
-	if s.State.Settings.SearchTimeoutMs < 1500 {
-		s.State.Settings.SearchTimeoutMs = 4500
+	// 1.5–3.0 s bounds the whole search stream. Old configs stored the former
+	// 4.5 s (or larger) default; clamp them so upgrades turn fast immediately.
+	if s.State.Settings.SearchTimeoutMs < 1500 || s.State.Settings.SearchTimeoutMs > 3000 {
+		s.State.Settings.SearchTimeoutMs = 2200
 	}
 	if s.State.Settings.Concurrency < 1 || s.State.Settings.Concurrency > 96 {
 		s.State.Settings.Concurrency = 40
@@ -219,7 +221,6 @@ func (s *Store) Settings() model.Settings {
 // UpdateSettings merges a partial settings patch and persists it.
 func (s *Store) UpdateSettings(patch map[string]any) (model.Settings, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	cur := s.State.Settings
 	raw, _ := json.Marshal(cur)
 	var m map[string]any
@@ -239,6 +240,7 @@ func (s *Store) UpdateSettings(patch map[string]any) (model.Settings, error) {
 	merged, _ := json.Marshal(m)
 	var next model.Settings
 	if err := json.Unmarshal(merged, &next); err != nil {
+		s.mu.Unlock()
 		return cur, err
 	}
 	// Clamp values that directly affect UX or upstream quota.
@@ -260,8 +262,8 @@ func (s *Store) UpdateSettings(patch map[string]any) (model.Settings, error) {
 	if next.Player.Speed < 0.5 || next.Player.Speed > 3 {
 		next.Player.Speed = 1.0
 	}
-	if next.SearchTimeoutMs < 1500 || next.SearchTimeoutMs > 30000 {
-		next.SearchTimeoutMs = 4500
+	if next.SearchTimeoutMs < 1500 || next.SearchTimeoutMs > 3000 {
+		next.SearchTimeoutMs = 2200
 	}
 	if next.Concurrency < 4 || next.Concurrency > 96 {
 		next.Concurrency = 40
@@ -295,6 +297,10 @@ func (s *Store) UpdateSettings(patch map[string]any) (model.Settings, error) {
 		next.Danmaku.DanDanUA = "Mujian/1.0"
 	}
 	s.State.Settings = next
+	// Save() takes RLock to marshal: release the write lock first. Keeping the
+	// write lock held here self-deadlocked on the very first settings save and
+	// froze every later Settings() caller (search, window actions, UI buttons).
+	s.mu.Unlock()
 	err := s.Save()
 	return next, err
 }

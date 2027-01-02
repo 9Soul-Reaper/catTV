@@ -525,6 +525,15 @@ func (m *Manager) browseAll(ctx context.Context, catKey, page string) (model.Bro
 
 // ------------------------------------------------------------------ leaderboards
 
+// formatScore renders an aggregated score without a trailing ".0".
+func formatScore(v float64) string {
+	s := strconv.FormatFloat(v, 'f', 1, 64)
+	if strings.HasSuffix(s, ".0") {
+		return strings.TrimSuffix(s, ".0")
+	}
+	return s
+}
+
 func parseScore(s string) float64 {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -625,22 +634,35 @@ func (m *Manager) Ranks(ctx context.Context) ([]model.RankBoard, time.Time) {
 	}
 	hasPoster := func(r *row) bool { return r.item.Poster != "" }
 	typeIs := func(r *row, want string) bool { return classifyType(r.item.Type) == want }
+	// Every board is led by the Douban/pin-source score (r.score); source
+	// coverage, year and quality only break ties. Titles without a score are
+	// not eligible, so a board never shows an unrated filler ahead of a 9.4.
 	boards := []model.RankBoard{
-		build("hot", "热播榜", "综合多源收录、评分与更新时间的实时热度", func(r *row) float64 {
-			return float64(r.sources)*30 + r.score*8 + float64(r.year-2000)*0.6 + float64(qualityOf(r.item))*2
-		}, hasPoster),
-		build("new", "新片榜", "按上映年份与更新时间排序", func(r *row) float64 {
-			return float64(r.year)*20 + float64(r.sources)*4 + float64(qualityOf(r.item))
-		}, func(r *row) bool { return hasPoster(r) && r.year > 0 }),
-		build("high", "高分榜", "来自片源评分的口碑佳片", func(r *row) float64 {
-			return r.score*100 + float64(r.sources)*6 + float64(r.year-2000)*0.2
+		build("hot", "热播榜", "按片源提供的豆瓣评分排序 · 同分参考收藏与年份", func(r *row) float64 {
+			return r.score*100 + float64(r.sources)*3 + float64(r.year-2000)*0.3 + float64(qualityOf(r.item))
 		}, func(r *row) bool { return r.score > 0 && hasPoster(r) }),
-		build("series", "剧集榜", "最受欢迎的连续剧与短剧", func(r *row) float64 {
-			return float64(r.sources)*30 + r.score*8 + float64(r.year-2000)*0.8 + float64(qualityOf(r.item))*2
-		}, func(r *row) bool { return hasPoster(r) && (typeIs(r, "series") || typeIs(r, "short")) }),
-		build("anime", "动漫榜", "番剧、国创与动画电影", func(r *row) float64 {
-			return float64(r.sources)*30 + r.score*8 + float64(r.year-2000)*0.8 + float64(qualityOf(r.item))*2
-		}, func(r *row) bool { return hasPoster(r) && typeIs(r, "anime") }),
+		build("new", "新片榜", "近年新片 · 按豆瓣评分排序", func(r *row) float64 {
+			return r.score*100 + float64(r.year)*0.6 + float64(r.sources)*2
+		}, func(r *row) bool { return r.score > 0 && hasPoster(r) && r.year >= 2020 }),
+		build("high", "高分榜", "豆瓣高分 · 按评分由高到低", func(r *row) float64 {
+			return r.score*100 + float64(r.sources)*2 + float64(r.year-2000)*0.1
+		}, func(r *row) bool { return r.score > 0 && hasPoster(r) }),
+		build("series", "剧集榜", "连续剧与短剧 · 按豆瓣评分排序", func(r *row) float64 {
+			return r.score*100 + float64(r.sources)*3 + float64(r.year-2000)*0.2
+		}, func(r *row) bool { return r.score > 0 && hasPoster(r) && (typeIs(r, "series") || typeIs(r, "short")) }),
+		build("anime", "动漫榜", "番剧、国创与动画电影 · 按豆瓣评分排序", func(r *row) float64 {
+			return r.score*100 + float64(r.sources)*3 + float64(r.year-2000)*0.2
+		}, func(r *row) bool { return r.score > 0 && hasPoster(r) && typeIs(r, "anime") }),
+	}
+	for bi := range boards {
+		for ii := range boards[bi].Items {
+			key := normTitle(boards[bi].Items[ii].Title)
+			if r := rows[key]; r != nil && r.score > 0 {
+				// Show the aggregated best score on the card, not whichever
+				// mirror happened to be picked as the representative item.
+				boards[bi].Items[ii].Score = formatScore(r.score)
+			}
+		}
 	}
 	out := make([]model.RankBoard, 0, len(boards))
 	for _, b := range boards {

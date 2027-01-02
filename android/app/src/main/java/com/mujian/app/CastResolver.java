@@ -61,7 +61,7 @@ public class CastResolver {
         if (q == null) return false;
         String t = q.trim();
         int n = t.codePointCount(0, t.length());
-        if (n < 2 || n > 20) return false;
+        if (n < 2 || n > 40) return false;
         int han = 0, latin = 0, extra = 0;
         for (int i = 0; i < t.length(); ) {
             int cp = t.codePointAt(i);
@@ -80,13 +80,40 @@ public class CastResolver {
     /** Portrait URL for a cast/crew name, or "" when unknown/unavailable. */
     public String photo(String name) {
         Entry e = load(name);
-        return e == null ? "" : e.photo;
+        if (e != null && !e.photo.isEmpty()) return e.photo;
+        String alt = latinShort(name);
+        if (alt != null) {
+            Entry a = load(alt);
+            if (a != null && !a.photo.isEmpty()) return a.photo;
+        }
+        return "";
     }
 
     /** Titles mentioned in the lemma abstract (《…》), in reading order. */
     public List<String> works(String name) {
         Entry e = load(name);
+        if (e != null && !e.works.isEmpty()) return e.works;
+        String alt = latinShort(name);
+        if (alt != null) {
+            Entry a = load(alt);
+            if (a != null) return a.works;
+        }
         return e == null ? Collections.<String>emptyList() : e.works;
+    }
+
+    /** "Alan Sidney Patrick Rickman" → "Alan Rickman" (first + last word). */
+    static String latinShort(String name) {
+        if (name == null) return null;
+        String[] parts = name.trim().split("\\s+");
+        if (parts.length < 3) return null;
+        for (String p : parts) {
+            if (!p.matches("[A-Za-z]+")) return null;
+        }
+        return parts[0] + " " + parts[parts.length - 1];
+    }
+
+    private static boolean latinKey(String key) {
+        return key != null && key.matches("[a-z]+");
     }
 
     private Entry load(String name) {
@@ -112,7 +139,13 @@ public class CastResolver {
                 String title = JsonUtil.str(doc, "title");
                 String desc = JsonUtil.str(doc, "desc");
                 String abs = JsonUtil.str(doc, "abstract");
-                if (norm(title).equals(key) && looksLikeFilmPerson(desc + " " + abs)) {
+                boolean titleMatch = norm(title).equals(key);
+                if (!titleMatch && latinKey(key)) {
+                    // A Chinese lemma ("艾伦·里维曼") queried by the English name
+                    // ("Alan Rickman"): its summary names the person in Latin.
+                    titleMatch = norm(title + " " + desc + " " + abs).contains(key);
+                }
+                if (titleMatch && looksLikeFilmPerson(desc + " " + abs)) {
                     photo = normalizePhoto(JsonUtil.str(doc, "image"));
                     if (photo.isEmpty()) photo = normalizePhoto(JsonUtil.str(doc, "abstractPic"));
                     works = extractWorks(abs);

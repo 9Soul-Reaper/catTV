@@ -410,7 +410,9 @@ public class ApiRouter implements LocalServer.Handler {
         extra.put("Cache-Control", "no-store");
         extra.put("X-Accel-Buffering", "no");
         final OutputStream out = ex.beginStream(200, "application/x-ndjson; charset=utf-8", -1, extra);
-        if (q.isEmpty()) {
+        if (q.isEmpty() || "1".equals(ex.q("prefetch"))) {
+            // Prefetch from the search box is a desktop cache warmer; Android
+            // answers it with an empty stream so typing never writes history.
             out.write("{\"type\":\"done\"}\n".getBytes(StandardCharsets.UTF_8));
             out.flush();
             return;
@@ -426,8 +428,12 @@ public class ApiRouter implements LocalServer.Handler {
         }, "cattv-person-search");
         person.setDaemon(true);
         person.start();
+        long t0 = System.currentTimeMillis();
         engine.streamSearch(q, out, titleHit, searchDone, false);
-        try { person.join(4200); } catch (InterruptedException ignored) {}
+        int window = JsonUtil.i(store.rawSettings(), "searchTimeoutMs", 2200);
+        if (window < 1500 || window > 3000) window = 2200;
+        long left = window + 400L - (System.currentTimeMillis() - t0);
+        if (left > 0) { try { person.join(left); } catch (InterruptedException ignored) {} }
         synchronized (out) {
             out.write("{\"type\":\"done\"}\n".getBytes(StandardCharsets.UTF_8));
             out.flush();
@@ -492,7 +498,7 @@ public class ApiRouter implements LocalServer.Handler {
         if (!isGet(ex)) { ex.sendErr(405, "method not allowed"); return; }
         String name = ex.q("name").trim();
         int n = name.codePointCount(0, name.length());
-        if (n < 2 || n > 20) { ex.sendErr(404, "not found"); return; }
+        if (n < 2 || n > 40) { ex.sendErr(404, "not found"); return; }
         String img = cast.photo(name);
         if (img == null || img.isEmpty()) { ex.sendErr(404, "not found"); return; }
         proxy.serveImageUrl(ex, img, "");

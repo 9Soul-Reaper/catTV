@@ -70,7 +70,7 @@ function deepMerge(target, patch) {
 
 function normalizeSettings(s) {
   const def = {
-    theme: 'dark', accent: 'cinnabar', glass: 1, reduceMotion: false, searchTimeoutMs: 4500, concurrency: 40,
+    theme: 'dark', accent: 'cinnabar', glass: 1, reduceMotion: false, searchTimeoutMs: 2200, concurrency: 40,
     adWarning: { enabled: true, seconds: 8, intervalMin: 10 },
     subtitle: { auto: true, autoDownload: true, languages: ['zh-cn', 'zh-tw', 'en'], apiKey: '', threshold: 55, userAgent: 'catTV/1.0' },
     danmaku: {
@@ -79,7 +79,12 @@ function normalizeSettings(s) {
     },
     player: { speed: 1, autoNext: true, volume: 0.9 },
   };
-  return deepMerge(def, s || {});
+  const out = deepMerge(def, s || {});
+  // The whole search stream is bounded by 1.5–3 s. Migrate old 4.5 s+ values
+  // (the former default / select options) so an upgrade is fast immediately.
+  const t = Number(out.searchTimeoutMs);
+  out.searchTimeoutMs = (t >= 1500 && t <= 3000) ? Math.round(t) : 2200;
+  return out;
 }
 
 function normalizeLibrary(lib) {
@@ -897,7 +902,7 @@ function finishSearch(st) {
   // Push q into local history for the idle view next time.
   const list = [st.q, ...(S.library.searches || []).filter(x => x.toLowerCase() !== st.q.toLowerCase())].slice(0, 12);
   S.library.searches = list;
-  updateSearchBody();
+  if (S.search === st) updateSearchBody();
 }
 
 // How well a result title matches what the user typed: exact > prefix >
@@ -949,6 +954,16 @@ function handleSearchEvent(st, evt) {
   if (!key) return;
   const items = Array.isArray(evt.items) ? evt.items : [];
   const phase = evt.phase || 'fast';
+  // Instant local shelf: titles already known from the home pool, streamed
+  // before any catalogue answers. It never appears as a source chip.
+  if (key === 'local') {
+    if (!items.length) return;
+    for (const item of items) addSearchItem(st, item, false);
+    st.localCount = (st.localCount || 0) + items.length;
+    resortSearch(st);
+    scheduleSearchBodyUpdate();
+    return;
+  }
   // Person credits stream on their own pseudo-source so they never pollute
   // the per-source status chips.
   if (key === 'person' || phase === 'person') {
@@ -957,7 +972,7 @@ function handleSearchEvent(st, evt) {
     for (const item of items) addSearchItem(st, item, true);
     st.person.count += items.length;
     resortSearch(st);
-    updateSearchBody();
+    scheduleSearchBodyUpdate();
     return;
   }
   const prev = st.statuses[key];
@@ -971,7 +986,19 @@ function handleSearchEvent(st, evt) {
   };
   for (const item of items) addSearchItem(st, item, false);
   resortSearch(st);
-  updateSearchBody();
+  scheduleSearchBodyUpdate();
+}
+
+// Multiple source results (and cache replays) usually arrive in the same
+// frame; rebuilding the whole result grid per event made a cached answer take
+// hundreds of milliseconds. Coalesce redraws to one per animation frame.
+let _searchBodyRaf = 0;
+function scheduleSearchBodyUpdate() {
+  if (_searchBodyRaf) return;
+  _searchBodyRaf = requestAnimationFrame(() => {
+    _searchBodyRaf = 0;
+    updateSearchBody();
+  });
 }
 
 function updateSearchBody() {
@@ -1015,6 +1042,10 @@ function updateSearchBody() {
   if (st.groups.length) {
     if (personMode) {
       html += `<div class="result-summary person-summary">${icon('user', 14)} 找到 <b>${personGroups.length}</b> 部与「<b>${esc(st.q)}</b>」相关的作品${st.loading ? ' · 仍在搜索其他片源…' : ''}</div>`;
+    } else if (st.loading && doneSources === 0) {
+      html += `<div class="result-summary">已找到 <b>${st.groups.length}</b> 部相关影片 · 正在向 ${entries.length} 个片源确认…</div>`;
+    } else if (!st.loading && doneSources === 0) {
+      html += `<div class="result-summary">找到 <b>${st.groups.length}</b> 部相关影片 · 片源本次均超时，暂由本地速览给出</div>`;
     } else {
       html += `<div class="result-summary">找到 <b>${st.groups.length}</b> 部相关影片，来自 <b>${doneSources}</b> 个片源${st.loading ? ' · 仍在搜索其他片源…' : ''}</div>`;
     }
@@ -1215,7 +1246,7 @@ function paintRanks(preserveScroll) {
   }
   content.innerHTML = `<div class="view">
     <div class="page-head">
-      <div><div class="eyebrow">RANKS</div><div class="page-title">影视排行榜</div><div class="page-sub">根据当前已接入的健康片源实时汇总 · 多源收录越多排名越高</div></div>
+      <div><div class="eyebrow">RANKS</div><div class="page-title">影视排行榜</div><div class="page-sub">按片源提供的豆瓣评分由高到低排序 · 同分时参考收录数与年份</div></div>
     </div>
     ${boards.length ? `<div class="rank-tabs">${tabs}</div>` : ''}
     ${body}
@@ -1263,13 +1294,27 @@ function historyFor(itemId) {
 
 // Cast names arrive as a single comma/slash separated string from the CMS.
 function parsePeopleNames(raw, limit = 12) {
-  const seen = new Set();
-  const out = [];
+  // CMS rows sometimes split a full Western name on commas
+  // ("Alan,Sidney,Patrick,Rickman"); consecutive single Latin words are one
+  // person, so merge them back before de-duplicating.
+  const chunks = [];
   for (const part of String(raw || '').split(/[\/,，、;；|]+/)) {
     const n = part.trim();
-    if (!n || seen.has(n)) continue;
-    seen.add(n);
-    out.push(n);
+    if (!n) continue;
+    const single = /^[A-Za-z][A-Za-z.'\-]{1,}$/.test(n);
+    const last = chunks[chunks.length - 1];
+    if (single && last && last.words > 0 && last.words < 5) {
+      last.name += ' ' + n; last.words++;
+    } else {
+      chunks.push({ name: n, words: single ? 1 : 0 });
+    }
+  }
+  const seen = new Set();
+  const out = [];
+  for (const c of chunks) {
+    if (seen.has(c.name)) continue;
+    seen.add(c.name);
+    out.push(c.name);
     if (out.length >= limit) break;
   }
   return out;
@@ -2178,8 +2223,8 @@ function renderSettings() {
 
     <section class="settings-section">
       <div class="settings-title">${icon('search', 18)} 搜索与性能</div>
-      <div class="setting-row"><div><div class="setting-label">单个片源搜索超时</div><div class="setting-desc">超时的片源不会拖住结果展示：先返回的先显示，超时后在状态条里标记。</div></div>
-        <div class="setting-control"><select class="p-input" style="width:120px;height:34px;background:var(--input-bg);border:1px solid var(--line);color:var(--ink)" data-setting="searchTimeoutMs" data-num="1" aria-label="搜索超时">${[5000, 7000, 10000, 15000].map(v => `<option value="${v}" ${Number(st.searchTimeoutMs) === v ? 'selected' : ''}>${v / 1000} 秒</option>`).join('')}</select></div></div>
+      <div class="setting-row"><div><div class="setting-label">搜索等待上限</div><div class="setting-desc">所有片源同时搜索、最多等这么久：先返回的结果先显示，到点还没回的片源自动跳过并标记「超时」，不会再拖住搜索框；相同关键词 150 秒内再次搜索直接命中缓存。</div></div>
+        <div class="setting-control"><select class="p-input" style="width:140px;height:34px;background:var(--input-bg);border:1px solid var(--line);color:var(--ink)" data-setting="searchTimeoutMs" data-num="1" aria-label="搜索等待上限">${[[1500, '1.5 秒 · 最快'], [2200, '2.2 秒 · 推荐'], [3000, '3 秒 · 更全']].map(([v, lab]) => `<option value="${v}" ${Number(st.searchTimeoutMs) === v ? 'selected' : ''}>${lab}</option>`).join('')}</select></div></div>
       <div class="setting-row"><div><div class="setting-label">并发片源数上限</div><div class="setting-desc">同时向多少个片源发起请求。默认 40，配合自动健康检查可在几秒内扫完全部可用源。</div></div>
         <div class="setting-control"><input class="range" type="range" min="4" max="96" step="1" value="${st.concurrency || 40}" data-range="concurrency" data-setting="concurrency" data-num="1" aria-label="并发片源数"><span class="range-val" data-val-for="concurrency">${st.concurrency || 40}</span></div></div>
     </section>
@@ -2709,7 +2754,18 @@ function bindEvents() {
   // Search box & suggestions.
   const input = $('#global-search');
   const slot = $('#search-slot');
-  input?.addEventListener('input', () => { slot.classList.toggle('has-query', !!input.value); S.suggest.cursor = -1; showSuggestions(input.value); });
+  const prefetchFor = debounce(() => {
+    const q = (input?.value || '').trim();
+    if (q.length < 2 || q.length > 24 || !S.suggest.open) return;
+    api.prefetchSearch(q);
+  }, 380);
+  input?.addEventListener('input', () => {
+    slot.classList.toggle('has-query', !!input.value);
+    S.suggest.cursor = -1;
+    showSuggestions(input.value);
+    prefetchFor();
+  });
+  input?.addEventListener('compositionend', () => prefetchFor());
   input?.addEventListener('focus', () => { setTimeout(() => { if (document.activeElement === input) showSuggestions(input.value); }, 0); });
   input?.addEventListener('blur', () => setTimeout(hideSuggest, 140));
   input?.addEventListener('keydown', e => {

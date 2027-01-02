@@ -903,8 +903,10 @@ public class SourceEngine {
         if (q.isEmpty()) { if (emitDone) writeLine(out, done); if (searchDone != null) searchDone.set(true); return; }
         store.pushSearch(q);
         JSONObject s = store.rawSettings();
-        int timeout = JsonUtil.i(s, "searchTimeoutMs", 4500);
-        if (timeout < 2000) timeout = 4500;
+        // Whole-stream window (1.5–3 s): sources still in flight are abandoned
+        // when it expires, mirroring the desktop search pacing.
+        int timeout = JsonUtil.i(s, "searchTimeoutMs", 2200);
+        if (timeout < 1500 || timeout > 3000) timeout = 2200;
         int limit = JsonUtil.i(s, "concurrency", 40);
         if (limit < 4) limit = 40;
 
@@ -931,6 +933,7 @@ public class SourceEngine {
                     Map<String, String> p = new LinkedHashMap<>(); p.put("ac", "videolist"); p.put("wd", q); p.put("pg", "1");
                     FetchResult fr = cmsFetch(fcfg, p, connectTimeout, perTimeout);
                     Parsed parsed = looksXml(fcfg, fr.body) ? parseXmlList(fcfg, fr.body, fr.finalUrl) : parseJsonList(fcfg, fr.body, fr.finalUrl);
+                    if (aborted.get()) return;
                     JSONArray items = limited(dedupeItems(parsed.items), 36);
                     long lat = System.currentTimeMillis() - t0;
                     setStatus(key, lat > 2800 ? "slow" : "ready", lat, "");
@@ -940,30 +943,14 @@ public class SourceEngine {
                     r.put("type", "result"); r.put("phase", "fast"); r.put("source", key); r.put("sourceName", name);
                     r.put("items", items); r.put("latencyMs", lat); r.put("error", "");
                     if (!aborted.get()) try { writeLine(out, r); } catch (IOException e) { aborted.set(true); }
-                    // Deep pages: only when the title the user typed is not in page 1 yet
-                    // and the source answered promptly.
-                    if (aborted.get() || hasCloseTitle(items, q) || lat > 2500) return;
-                    long tMore = System.currentTimeMillis();
-                    JSONArray more = cmsSearchMore(fcfg, q, 3000);
-                    Set<String> ids = new HashSet<>();
-                    for (int i = 0; i < items.length(); i++) {
-                        JSONObject it = items.optJSONObject(i);
-                        if (it != null) ids.add(JsonUtil.str(it, "id"));
-                    }
-                    JSONArray delta = new JSONArray();
-                    for (int i = 0; i < more.length(); i++) {
-                        JSONObject it = more.optJSONObject(i);
-                        if (it != null && ids.add(JsonUtil.str(it, "id"))) delta.put(it);
-                    }
-                    if (delta.length() > 0 && !aborted.get()) {
-                        rememberAgg(delta);
-                        if (titleHit != null && mentionsTitle(delta, q)) titleHit.set(true);
-                        JSONObject r2 = new JSONObject();
-                        r2.put("type", "result"); r2.put("phase", "more"); r2.put("source", key); r2.put("sourceName", name);
-                        r2.put("items", limited(delta, 60)); r2.put("latencyMs", lat + (System.currentTimeMillis() - tMore)); r2.put("error", "");
-                        try { writeLine(out, r2); } catch (IOException ignored2) { aborted.set(true); }
-                    }
+                    // Deep-page probing removed in v1.0.8: it kept an empty or
+                    // unmatched search "running" for seconds after every source
+                    // had already replied. One page per source inside the window.
                 } catch (Exception e) {
+                    if (aborted.get()) return;
+                    // A read timeout inside our window is our own deadline, not
+                    // a broken catalogue: do not trip its health state.
+                    if (e instanceof java.net.SocketTimeoutException || e.getCause() instanceof java.net.SocketTimeoutException) return;
                     if (acquired) setStatus(key, "error", 0, e.getMessage());
                     try {
                         JSONObject r = new JSONObject();
@@ -977,7 +964,7 @@ public class SourceEngine {
                 }
             });
         }
-        try { latch.await(perTimeout + 6000L, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+        try { latch.await(perTimeout + 250L, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
         aborted.set(true);
         if (searchDone != null) searchDone.set(true);
         if (emitDone) { try { writeLine(out, done); } catch (IOException ignored) {} }
@@ -1562,11 +1549,11 @@ public class SourceEngine {
         }
         List<String> keys = new ArrayList<>(rows.keySet());
         JSONArray boards = new JSONArray();
-        boards.put(buildBoard("hot", "热播榜", "综合多源收录、评分与更新时间的实时热度", keys, rows, scores, srcCount, years, "hot"));
-        boards.put(buildBoard("new", "新片榜", "按上映年份与更新时间排序", keys, rows, scores, srcCount, years, "new"));
-        boards.put(buildBoard("high", "高分榜", "来自片源评分的口碑佳片", keys, rows, scores, srcCount, years, "high"));
-        boards.put(buildBoard("series", "剧集榜", "最受欢迎的连续剧与短剧", keys, rows, scores, srcCount, years, "series"));
-        boards.put(buildBoard("anime", "动漫榜", "番剧、国创与动画电影", keys, rows, scores, srcCount, years, "anime"));
+        boards.put(buildBoard("hot", "热播榜", "按片源提供的豆瓣评分排序 · 同分参考收录与年份", keys, rows, scores, srcCount, years, "hot"));
+        boards.put(buildBoard("new", "新片榜", "近年新片 · 按豆瓣评分排序", keys, rows, scores, srcCount, years, "new"));
+        boards.put(buildBoard("high", "高分榜", "豆瓣高分 · 按评分由高到低", keys, rows, scores, srcCount, years, "high"));
+        boards.put(buildBoard("series", "剧集榜", "连续剧与短剧 · 按豆瓣评分排序", keys, rows, scores, srcCount, years, "series"));
+        boards.put(buildBoard("anime", "动漫榜", "番剧、国创与动画电影 · 按豆瓣评分排序", keys, rows, scores, srcCount, years, "anime"));
         JSONArray outBoards = new JSONArray();
         for (int i = 0; i < boards.length(); i++) {
             JSONObject b = boards.optJSONObject(i);
@@ -1587,16 +1574,21 @@ public class SourceEngine {
             double sc = scores.get(k) == null ? 0 : scores.get(k);
             int yr = years.get(k) == null ? 0 : years.get(k);
             String bucket = classifyType(JsonUtil.str(it, "type"));
-            if ("hot".equals(mode)) { if (!poster) continue; }
-            else if ("new".equals(mode)) { if (!poster || yr <= 0) continue; }
-            else if ("high".equals(mode)) { if (!poster || sc <= 0) continue; }
-            else if ("series".equals(mode)) { if (!poster || !("series".equals(bucket) || "short".equals(bucket))) continue; }
-            else if ("anime".equals(mode)) { if (!poster || !"anime".equals(bucket)) continue; }
+            if ("new".equals(mode)) { if (!poster || sc <= 0 || yr < 2020) continue; }
+            else if ("series".equals(mode)) { if (!poster || sc <= 0 || !("series".equals(bucket) || "short".equals(bucket))) continue; }
+            else if ("anime".equals(mode)) { if (!poster || sc <= 0 || !"anime".equals(bucket)) continue; }
+            else { if (!poster || sc <= 0) continue; }
             poolItems.add(k);
         }
         Collections.sort(poolItems, (a, b) -> Double.compare(boardScore(b, mode, rows, scores, srcCount, years), boardScore(a, mode, rows, scores, srcCount, years)));
         JSONArray items = new JSONArray();
-        for (int i = 0; i < poolItems.size() && i < 20; i++) items.put(rows.get(poolItems.get(i)));
+        for (int i = 0; i < poolItems.size() && i < 20; i++) {
+            String k = poolItems.get(i);
+            JSONObject one = JsonUtil.copy(rows.get(k));
+            double sc = scores.get(k) == null ? 0 : scores.get(k);
+            if (sc > 0) { try { one.put("score", sc == Math.floor(sc) ? String.valueOf((int) sc) : String.valueOf(Math.round(sc * 10) / 10.0)); } catch (Exception ignored) {} }
+            items.put(one);
+        }
         JSONObject o = new JSONObject();
         try { o.put("id", id); o.put("title", title); o.put("subtitle", sub); o.put("items", items); } catch (Exception ignored) {}
         return o;
@@ -1608,9 +1600,10 @@ public class SourceEngine {
         int src = srcCount.get(k) == null ? 0 : srcCount.get(k);
         int yr = years.get(k) == null ? 2000 : years.get(k);
         int q = it == null ? 0 : qualityOf(it);
-        if ("new".equals(mode)) return yr * 20.0 + src * 4.0 + q;
-        if ("high".equals(mode)) return sc * 100.0 + src * 6.0 + (yr - 2000) * 0.2;
-        return src * 30.0 + sc * 8.0 + (yr - 2000) * 0.8 + q * 2.0;
+        if ("new".equals(mode)) return sc * 100.0 + yr * 0.6 + src * 2.0;
+        if ("high".equals(mode)) return sc * 100.0 + src * 2.0 + (yr - 2000) * 0.1;
+        if ("series".equals(mode) || "anime".equals(mode)) return sc * 100.0 + src * 3.0 + (yr - 2000) * 0.2;
+        return sc * 100.0 + src * 3.0 + (yr - 2000) * 0.3 + q;
     }
 
     // ------------------------------------------------------------------ channel name canonicalisation

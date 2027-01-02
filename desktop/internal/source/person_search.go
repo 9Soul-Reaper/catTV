@@ -246,9 +246,8 @@ func (m *Manager) probePersonTitles(ctx context.Context, q string, words []strin
 			weak = append(weak, r.it)
 		}
 	}
-	if ctx.Err() != nil {
-		return nil
-	}
+	// Even when the search window cut probing short, keep what already
+	// arrived: a partial filmography beats none.
 	if len(strong) > 0 {
 		return dedupeByTitle(strong, 24)
 	}
@@ -308,7 +307,7 @@ func (m *Manager) enrichPersonTitles(ctx context.Context, q string, titles []str
 		}
 	}
 	wg.Wait()
-	if ctx.Err() != nil || len(found) == 0 {
+	if len(found) == 0 {
 		return
 	}
 	send(personEvent(limitItems(found, 24), "more", 0))
@@ -353,8 +352,11 @@ func (m *Manager) discoverWorks(ctx context.Context, q string, maxWords int) []m
 		if berr == nil {
 			add(bw)
 		}
-		if len(words) < maxWords {
-			wctx, wcancel := context.WithTimeout(ctx, 2000*time.Millisecond)
+		if len(words) == 0 {
+			// Douban is throttled often and needs the curl fallback; only ask
+			// it when Baike had no title hints so probing keeps most of the
+			// window for real sources.
+			wctx, wcancel := context.WithTimeout(ctx, 900*time.Millisecond)
 			dw, werr := m.douban.Words(wctx, q)
 			wcancel()
 			if werr == nil {
@@ -366,7 +368,7 @@ func (m *Manager) discoverWorks(ctx context.Context, q string, maxWords int) []m
 		words = []string{q}
 	}
 	found := m.probePersonTitles(ctx, q, words)
-	if len(found) == 0 || ctx.Err() != nil {
+	if len(found) == 0 {
 		return nil
 	}
 	m.people.Remember(found)
@@ -418,7 +420,7 @@ func (m *Manager) personSearchBranch(ctx context.Context, q string, titleHit fun
 		}
 		// Sparse index (e.g. only one title seen so far): probe for more.
 		found := m.discoverWorks(ctx, q, 6)
-		if len(found) == 0 || ctx.Err() != nil {
+		if len(found) == 0 {
 			return
 		}
 		have := map[string]bool{}
@@ -450,7 +452,7 @@ func (m *Manager) personSearchBranch(ctx context.Context, q string, titleHit fun
 		return
 	}
 	found := m.discoverWorks(ctx, q, 6)
-	if len(found) == 0 || ctx.Err() != nil {
+	if len(found) == 0 {
 		return
 	}
 	send(personEvent(limitItems(found, 24), "person", time.Since(start).Milliseconds()))

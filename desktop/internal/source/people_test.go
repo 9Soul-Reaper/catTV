@@ -62,6 +62,48 @@ func TestPeopleIndexRememberPersistWorks(t *testing.T) {
 	}
 }
 
+func TestSplitPeopleMergesWesternName(t *testing.T) {
+	got := splitPeople("Alan, Sidney, Patrick, Rickman, 吴京")
+	if len(got) != 2 || got[0] != "Alan Sidney Patrick Rickman" || got[1] != "吴京" {
+		t.Fatalf("splitPeople merged = %v", got)
+	}
+	// Names that already contain a space are kept as separate people.
+	got2 := splitPeople("Tom Hanks, Brad Pitt")
+	if len(got2) != 2 || got2[0] != "Tom Hanks" || got2[1] != "Brad Pitt" {
+		t.Fatalf("multi-word names broken: %v", got2)
+	}
+}
+
+func TestCastPhotoURLEnglishFullName(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("q") == "Alan Rickman" {
+			_, _ = w.Write([]byte(`{"title":"艾伦·里维曼","desc":"英国男演员、导演","abstract":"艾伦·里维曼（Alan Rickman，1946年—2016年），英国男演员。","image":"https://bkimg.cdn.bcebos.com/pic/rickman"}`))
+			return
+		}
+		if strings.HasPrefix(r.URL.Query().Get("q"), "Alan Sidney") {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+	dc := newDoubanClient(t.TempDir())
+	dc.noCurl = true
+	dc.baikeURL = srv.URL + "/baike?q="
+	img, err := dc.CastPhotoURL(context.Background(), "Alan Sidney Patrick Rickman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "https://bkimg.cdn.bcebos.com/pic/rickman?x-bce-process=image/resize,m_fill,w_240,h_240/format,f_auto"
+	if img != want {
+		t.Fatalf("English full name photo = %q, want %q", img, want)
+	}
+	// Short name directly.
+	if img2, _ := dc.CastPhotoURL(context.Background(), "Alan Rickman"); img2 != want {
+		t.Fatalf("English short name photo = %q", img2)
+	}
+}
+
 func TestCastPhotoURL(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("q") == "吴京" {

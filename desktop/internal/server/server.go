@@ -586,7 +586,9 @@ func (s *Server) apiSearchStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	_ = s.st.PushSearch(q)
+	if r.URL.Query().Get("prefetch") != "1" {
+		_ = s.st.PushSearch(q)
+	}
 	for res := range s.mgr.StreamSearch(r.Context(), q) {
 		_ = enc.Encode(res)
 		if flusher != nil {

@@ -200,7 +200,17 @@ type Manager struct {
 	// suggestion words). Both are optional: nil in bare unit tests.
 	people *PeopleIndex
 	douban *DoubanClient
+
+	// short-lived search result cache (same query replays in ~0 ms) and
+	// single-flight table so concurrent identical searches (input prefetch +
+	// Enter) hit the catalogues only once.
+	searchMu    sync.Mutex
+	searchCache map[string]searchCacheEntry
+	flightMu    sync.Mutex
+	flights     map[string]*searchFlight
 }
+
+type searchFlight struct{ done chan struct{} }
 
 // NewManager builds the adapter registry from persisted config.
 func NewManager(st *store.Store, client *http.Client) *Manager {
@@ -978,8 +988,130 @@ func (m *Manager) fallbackDetail(ctx context.Context, cur *model.Detail) *model.
 	}
 }
 
+// localQuickHits returns titles already known to the aggregate pool whose
+// name matches the query, so the search page can paint results before any
+// catalogue answers (0 ms instead of 1–2 s on a cold network).
+func (m *Manager) localQuickHits(q string, limit int) []model.MediaItem {
+	nq := normTitle(q)
+	if len([]rune(nq)) < 2 {
+		return nil
+	}
+	pool, _ := m.aggSnapshot()
+	if len(pool) == 0 {
+		return nil
+	}
+	sort.SliceStable(pool, func(i, j int) bool {
+		ri, rj := quickTitleRank(pool[i].Title, nq), quickTitleRank(pool[j].Title, nq)
+		if ri != rj {
+			return ri > rj
+		}
+		return qualityOf(pool[i]) > qualityOf(pool[j])
+	})
+	seen := map[string]bool{}
+	out := make([]model.MediaItem, 0, limit)
+	for _, it := range pool {
+		if len(out) >= limit {
+			break
+		}
+		if it.Title == "" || !safeMediaItem(it) || isCommentaryTitle(it.Title) {
+			continue
+		}
+		tk := normTitle(it.Title)
+		if tk == "" || seen[tk] {
+			continue
+		}
+		if quickTitleRank(it.Title, nq) == 0 && !(len([]rune(tk)) >= 2 && strings.Contains(nq, tk)) {
+			continue
+		}
+		seen[tk] = true
+		out = append(out, it)
+	}
+	return out
+}
+
+func quickTitleRank(title, nq string) int {
+	t := normTitle(title)
+	switch {
+	case t == nq:
+		return 3
+	case strings.HasPrefix(t, nq):
+		return 2
+	case strings.Contains(t, nq):
+		return 1
+	}
+	return 0
+}
+
+// Search pacing constants. The whole stream is bounded by one short window:
+// sources that have not answered by then are cancelled (and never counted as
+// failures), so a search settles in ~2 seconds even when a catalogue is down
+// or crawling. The timeout selectable in Settings maps onto this window.
+const (
+	searchCacheTTL      = 150 * time.Second
+	searchPartialTTL    = 45 * time.Second
+	searchCacheMax      = 48
+	searchWindowMin     = 1500 * time.Millisecond
+	searchWindowMax     = 3000 * time.Millisecond
+	searchWindowDefault = 2200 * time.Millisecond
+)
+
+type searchCacheEntry struct {
+	at  time.Time
+	ttl time.Duration
+	evs []model.SearchSourceResult
+}
+
+// searchWindowOverride is a test hook (0 = use the user's setting).
+var searchWindowOverride time.Duration
+
+func (m *Manager) searchWindow() time.Duration {
+	if searchWindowOverride > 0 {
+		return searchWindowOverride
+	}
+	d := searchWindowDefault
+	if m != nil && m.st != nil {
+		if ms := m.st.Settings().SearchTimeoutMs; ms >= 1500 && ms <= 3000 {
+			d = time.Duration(ms) * time.Millisecond
+		}
+	}
+	return d
+}
+
+func (m *Manager) cachedSearch(key string) ([]model.SearchSourceResult, bool) {
+	if key == "" {
+		return nil, false
+	}
+	m.searchMu.Lock()
+	defer m.searchMu.Unlock()
+	ce, ok := m.searchCache[key]
+	if !ok || time.Since(ce.at) >= ce.ttl {
+		return nil, false
+	}
+	return ce.evs, true
+}
+
+func entrySearchLatency(e *entry) int64 {
+	st := e.getStatus()
+	if st.LatencyMs <= 0 || st.State == "idle" {
+		return 3500
+	}
+	if st.State == "error" || st.State == "down" {
+		return 9000
+	}
+	return st.LatencyMs
+}
+
 // StreamSearch launches all searchable sources concurrently and emits one
 // result per source as soon as it answers. Closing ch signals completion.
+//
+// Speed design:
+//   - a single end-to-end window (default 2.2 s, Settings 1.5–3 s) cancels
+//     whatever is still in flight; a deadline is never recorded as a source
+//     failure, so the circuit breaker is not tripped by slow answers;
+//   - deep-page probing is gone (it used to keep an empty result "searching"
+//     for 3–7 s after every source had already replied);
+//   - identical queries within the TTL replay from memory in ~0 ms;
+//   - fast sources are started first so the first rows paint sooner.
 func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.SearchSourceResult {
 	q = strings.TrimSpace(q)
 	ch := make(chan model.SearchSourceResult, 96)
@@ -988,17 +1120,10 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 		if q == "" {
 			return
 		}
-		m.mu.RLock()
-		entries := make([]*entry, len(m.entries))
-		copy(entries, m.entries)
-		m.mu.RUnlock()
+		window := m.searchWindow()
+		wctx, wcancel := context.WithTimeout(ctx, window)
+		defer wcancel()
 
-		var wg sync.WaitGroup
-		var titleHit atomic.Bool
-		timeout := time.Duration(m.st.Settings().SearchTimeoutMs) * time.Millisecond
-		if timeout < 1500*time.Millisecond {
-			timeout = 7 * time.Second
-		}
 		send := func(ev model.SearchSourceResult) bool {
 			select {
 			case ch <- ev:
@@ -1007,12 +1132,87 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 				return false
 			}
 		}
+
+		cacheKey := normTitle(q)
+		if cacheKey != "" {
+			if evs, ok := m.cachedSearch(cacheKey); ok {
+				for _, ev := range evs {
+					if !send(ev) {
+						return
+					}
+				}
+				return
+			}
+			// Single-flight: a prefetch started by the search box and the
+			// Enter press that follows share one upstream pass. The waiter
+			// replays the cache written by the owner before its flight closes.
+			m.flightMu.Lock()
+			if f := m.flights[cacheKey]; f != nil {
+				m.flightMu.Unlock()
+				select {
+				case <-f.done:
+				case <-ctx.Done():
+					return
+				}
+				if evs, ok := m.cachedSearch(cacheKey); ok {
+					for _, ev := range evs {
+						if !send(ev) {
+							return
+						}
+					}
+				}
+				return
+			}
+			if m.flights == nil {
+				m.flights = map[string]*searchFlight{}
+			}
+			f := &searchFlight{done: make(chan struct{})}
+			m.flights[cacheKey] = f
+			m.flightMu.Unlock()
+			defer func() {
+				m.flightMu.Lock()
+				delete(m.flights, cacheKey)
+				m.flightMu.Unlock()
+				close(f.done)
+			}()
+		}
+
+		var recMu sync.Mutex
+		var recs []model.SearchSourceResult
+		record := func(ev model.SearchSourceResult) bool {
+			if !send(ev) {
+				return false
+			}
+			recMu.Lock()
+			recs = append(recs, ev)
+			recMu.Unlock()
+			return true
+		}
+		// Instant local shelf: titles already in the aggregate pool paint in
+		// ~0 ms while the real catalogues are still being asked.
+		if hits := m.localQuickHits(q, 24); len(hits) > 0 {
+			if !record(model.SearchSourceResult{
+				Type: "result", Phase: "local", Source: "local", SourceNm: "本地速览", Items: hits,
+			}) {
+				return
+			}
+		}
+
+		m.mu.RLock()
+		entries := make([]*entry, len(m.entries))
+		copy(entries, m.entries)
+		m.mu.RUnlock()
+		sort.SliceStable(entries, func(i, j int) bool { return entrySearchLatency(entries[i]) < entrySearchLatency(entries[j]) })
+
+		var wg sync.WaitGroup
+		var titleHit atomic.Bool
+
 		// Person branch: resolves "搜人名搜不到" and actor clicks. Runs even
-		// when a name also happens to match a title.
+		// when a name also happens to match a title, inside the same window.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			m.personSearchBranch(ctx, q, func() bool { return titleHit.Load() }, send)
+			m.personSearchBranch(wctx, q, func() bool { return titleHit.Load() }, record)
 		}()
 		for _, e := range entries {
 			if !e.cfg.Enabled || !e.cfg.Searchable || e.isDown() {
@@ -1021,77 +1221,57 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 			wg.Add(1)
 			go func(e *entry) {
 				defer wg.Done()
-				if !m.acquire(ctx) {
+				if !m.acquire(wctx) {
 					return
 				}
 				defer m.release()
 				start := time.Now()
-				cctx, cancel := context.WithTimeout(ctx, timeout)
+				cctx, cancel := context.WithTimeout(wctx, window)
 				items, err := e.adapter.Search(cctx, q)
 				cancel()
+				// Our own deadline is not a catalogue failure.
+				if wctx.Err() != nil || (err != nil && (errors.Is(err, context.DeadlineExceeded) || cctx.Err() == context.DeadlineExceeded)) {
+					return
+				}
 				items = sanitizeItems(items)
 				lat := time.Since(start).Milliseconds()
 				e.setStatus(err, lat)
-				if err == nil && titleMentions(items, q) {
-					titleHit.Store(true)
-				}
-				if err != nil {
+				if err == nil {
+					// Search rows feed the aggregate pool too: later queries get
+					// instant local hits and related titles see more candidates.
+					m.rememberAgg(items)
+					if titleMentions(items, q) {
+						titleHit.Store(true)
+					}
+				} else {
 					m.maybeHeal(e)
 				}
-				if ctx.Err() != nil {
-					return
-				}
-				// Always report page 1 (even when empty) so the UI can settle
-				// that source's chip instead of leaving it spinning.
-				if !send(model.SearchSourceResult{
+				record(model.SearchSourceResult{
 					Type: "result", Phase: "fast", Source: e.cfg.Key, SourceNm: e.cfg.Name,
 					Items: limitItems(items, 36), LatencyMs: lat, Error: errString(err),
-				}) {
-					return
-				}
-				if err != nil || hasCloseTitle(items, q) {
-					return
-				}
-				// Deep-page pass: catalogues sort by upload time, so a real show
-				// is buried on page 2-4 behind same-named micro-dramas. Only the
-				// CMS adapter can page; emitters stream the extra rows as a delta.
-				cms, ok := e.adapter.(*CMS)
-				if !ok {
-					return
-				}
-				// Slow sources would only stretch the "searching…" state; their
-				// first page already arrived late, so skip deep pages for them.
-				if lat > 2500 {
-					return
-				}
-				mctx, mcancel := context.WithTimeout(ctx, 3200*time.Millisecond)
-				more, merr := cms.SearchMore(mctx, q, 2, 4)
-				mcancel()
-				more = sanitizeItems(more)
-				if ctx.Err() != nil || merr != nil || len(more) == 0 {
-					return
-				}
-				seen := make(map[string]bool, len(items))
-				for _, it := range items {
-					seen[it.ID] = true
-				}
-				var delta []model.MediaItem
-				for _, it := range more {
-					if !seen[it.ID] {
-						seen[it.ID] = true
-						delta = append(delta, it)
-					}
-				}
-				if len(delta) == 0 {
-					return
-				}
-				send(model.SearchSourceResult{
-					Type: "result", Phase: "more", Source: e.cfg.Key, SourceNm: e.cfg.Name,
-					Items: limitItems(delta, 60), LatencyMs: time.Since(start).Milliseconds(),
 				})
 			}(e)
 		}
 		wg.Wait()
+		if ctx.Err() != nil || cacheKey == "" || len(recs) == 0 {
+			return
+		}
+		ttl := searchCacheTTL
+		if wctx.Err() != nil {
+			// Some source was cut off by the window: cache the partial answer
+			// only briefly so a repeat search is still instant, but a fresh one
+			// gets a chance to include the stragglers.
+			ttl = searchPartialTTL
+		}
+		recMu.Lock()
+		cp := append([]model.SearchSourceResult(nil), recs...)
+		recMu.Unlock()
+		m.searchMu.Lock()
+		if m.searchCache == nil || len(m.searchCache) >= searchCacheMax {
+			m.searchCache = map[string]searchCacheEntry{}
+		}
+		m.searchCache[cacheKey] = searchCacheEntry{at: time.Now(), ttl: ttl, evs: cp}
+		m.searchMu.Unlock()
 	}()
 	return ch
 }

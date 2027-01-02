@@ -427,3 +427,13 @@ WebView2 的鼠标捕获在浏览器进程，宿主线程 `ReleaseCapture()` 无
 - 体积：Windows 2,769,408 B；Android APK 297,119 B；Linux tar.gz 2,608,907 B；deb 2,622,546 B。
 - 实测：首页 0.11s、详情 0.19s、相关推荐 0.03s（11 条全同主演）、头像二次 < 0.01s；吴京搜索 0.06s 首事件 + 3.0s 补 9 部；余男 0.06s + 1.9s 补 7 部。
 - 占用上限：Go 堆 24 MB / GC 35%；聚合池 1000；人物索引 800 人/6000 部；图片磁盘 36 张；详情缓存 120/160。
+
+### 17.5 v1.0.8 修订（搜索提速 / 设置死锁 / 评分榜 / 英文名）
+- **搜索窗口**（`source/manager.go`）：新增 `searchWindow()`（`Settings.SearchTimeoutMs`，范围 1.5–3 s，默认 2.2 s；`searchWindowOverride` 供测试），`StreamSearch` 用 `context.WithTimeout(ctx, window)` 统领所有源与人物支线；到点取消不写 `setStatus`、不 `maybeHeal`；删除每源 `SearchMore` 深页段；结果 `rememberAgg` 回填聚合池；同一 `normTitle(q)` 缓存 150 s（被窗口截断的部分结果 45 s）；`localQuickHits` 先推 `{source:"local", phase:"local"}` 事件。
+- **设置死锁**（`store/store.go`）：`UpdateSettings` 不再在 `defer Unlock` 中调用 `Save()`，改为更新 `s.State.Settings` 后先 `Unlock` 再 `Save()`（`Save` 内部 `RLock`）。默认/校验范围改为 1500–3000 ms，越界或旧 4500 一律回 2200。
+- **连接复用**（`main.go`）：`IdleConnTimeout` 20→120 s，`MaxIdleConnsPerHost` 10→16，`MaxIdleConns` 32→48。
+- **评分榜**（`aggregate.go Ranks` / Android `SourceEngine.ranks`）：五榜 `keep` 要求 `score>0` 且有海报（新片榜另要求 year≥2020），排序 `score*100 + 小权重 tie-break`；展示前把聚合最高分写回条目的 `score`（Go `formatScore`）。
+- **英文演员名**（`douban.go`、`people.go`、`app.js`、Android `CastResolver`）：能在 `splitPeople` 与 `parsePeopleNames` 中合并连续单拉丁词；`baikeTitleMatches` 接受拉丁查询在中文词条的标题/简介/摘要中出现；豆瓣匹配 `Title` 或 `SubTitle`；`latinShortName` 三段以上取首末词重试；`/api/cast/photo` 名字上限 40。
+- **Android**：`Store` 默认 2200/范围 1500–3000；`SourceEngine.streamSearch` 单窗口（`latch.await(perTimeout+250)`）、删除深页、超时/SocketTimeout 不记故障、`aborted` 后不再写事件；`ApiRouter` 人物支线 join 不超过 窗口+400 ms。
+- **本版实测**：首卡 0.50 s（本地速览）、冷搜索 ~2.2 s 收尾、缓存 0.02–0.13 s；设置保存 7 ms；`/api/ranks` 五榜评分降序；`Alan Rickman` 头像 200/2.7 KB。构建：EXE 2,770,944 B、APK 297,119 B、tar.gz 2,613,492 B、deb 2,627,140 B。
+- **搜索预取 / 单飞 / 逐帧渲染（v1.0.8 修订追加）**：`Manager.flightMu/flights` 让同一 `normTitle(q)` 的并发 `StreamSearch` 共享首飞结果（等待者从缓存回放）；`/api/search/stream?prefetch=1` 复用同一路径但不调用 `PushSearch`；前端 `api.prefetchSearch` 在输入停顿 380ms 时预热，`scheduleSearchBodyUpdate` 用 `requestAnimationFrame` 合并多源事件重绘；Android `ApiRouter` 对 `prefetch=1` 直接回空流不写历史。实测：预取完成后回放 0.01 秒；前端真实卡片 0.28–0.50 秒。

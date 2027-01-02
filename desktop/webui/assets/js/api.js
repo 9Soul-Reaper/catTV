@@ -53,6 +53,19 @@ export const api = {
 
   relatedSearch(q) { return request('/api/search?' + qs({ q, related: 1 })); },
   related(source, id) { return request(`/api/related?${qs({ source, id })}`); },
+  // Warm the server-side search cache while the user is still typing; the
+  // response is discarded and prefetch=1 keeps it out of search history.
+  prefetchSearch(q) {
+    try {
+      fetch(`/api/search/stream?${qs({ q, prefetch: 1 })}`, { headers: { Accept: 'application/x-ndjson' } })
+        .then(res => {
+          if (!res || !res.body || !res.body.getReader) return;
+          const reader = res.body.getReader();
+          const drain = () => reader.read().then(x => (x.done ? null : drain())).catch(() => {});
+          drain();
+        }).catch(() => {});
+    } catch {}
+  },
   async streamSearch(q, { onEvent, signal } = {}) {
     const res = await fetch(`/api/search/stream?${qs({ q })}`, { signal, headers: { Accept: 'application/x-ndjson' } });
     if (!res.ok || !res.body) throw new Error(`搜索服务返回 HTTP ${res.status}`);

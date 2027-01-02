@@ -167,7 +167,7 @@ func (s *Server) apiCastPhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
-	if n := len([]rune(name)); n < 2 || n > 20 {
+	if n := len([]rune(name)); n < 2 || n > 40 {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}

@@ -113,7 +113,38 @@ func splitPeople(raw string) []string {
 		seen[k] = true
 		out = append(out, n)
 	}
-	return out
+	// CMS rows sometimes split a full Western name on commas
+	// ("Alan,Sidney,Patrick,Rickman"); consecutive single Latin words describe
+	// one person, so merge them back ("Alan Sidney Patrick Rickman").
+	merged := make([]string, 0, len(out))
+	words := 0
+	for _, n := range out {
+		single := isLatinWordName(n)
+		if single && len(merged) > 0 && words > 0 && words < 5 {
+			merged[len(merged)-1] += " " + n
+			words++
+			continue
+		}
+		merged = append(merged, n)
+		if single {
+			words = 1
+		} else {
+			words = 0
+		}
+	}
+	return merged
+}
+
+func isLatinWordName(n string) bool {
+	if len(n) < 2 {
+		return false
+	}
+	for _, r := range n {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return false
+		}
+	}
+	return true
 }
 
 func validPersonName(n string) bool {
