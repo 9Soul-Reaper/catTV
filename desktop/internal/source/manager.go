@@ -163,6 +163,9 @@ type Manager struct {
 	presetMu      sync.Mutex
 	presetRunning bool
 
+	auditMu      sync.Mutex
+	auditRunning bool
+
 	liveMu         sync.Mutex
 	liveAt         time.Time
 	liveCache      model.LiveResult
@@ -1121,8 +1124,28 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 			return
 		}
 		window := m.searchWindow()
-		wctx, wcancel := context.WithTimeout(ctx, window)
+		wctx, wcancel := context.WithCancel(ctx)
 		defer wcancel()
+		// Soft window: at `window` the stragglers are cancelled as usual when
+		// at least one catalogue has also answered. When *nothing* answered
+		// yet (cold DNS/TLS handshakes right after launch), grant one short
+		// grace period instead of returning an empty page — a cold first
+		// search used to come back all-timeout.
+		var responded atomic.Bool
+		var softCancelled atomic.Bool
+		const coldGrace = 1200 * time.Millisecond
+		warmTimer := time.AfterFunc(window, func() {
+			if responded.Load() {
+				softCancelled.Store(true)
+				wcancel()
+				return
+			}
+			time.AfterFunc(coldGrace, func() {
+				softCancelled.Store(true)
+				wcancel()
+			})
+		})
+		defer warmTimer.Stop()
 
 		send := func(ev model.SearchSourceResult) bool {
 			select {
@@ -1229,6 +1252,7 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 				cctx, cancel := context.WithTimeout(wctx, window)
 				items, err := e.adapter.Search(cctx, q)
 				cancel()
+				responded.Store(true)
 				// Our own deadline is not a catalogue failure.
 				if wctx.Err() != nil || (err != nil && (errors.Is(err, context.DeadlineExceeded) || cctx.Err() == context.DeadlineExceeded)) {
 					return
@@ -1257,7 +1281,7 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 			return
 		}
 		ttl := searchCacheTTL
-		if wctx.Err() != nil {
+		if softCancelled.Load() {
 			// Some source was cut off by the window: cache the partial answer
 			// only briefly so a repeat search is still instant, but a fresh one
 			// gets a chance to include the stragglers.

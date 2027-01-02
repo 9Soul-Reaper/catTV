@@ -384,6 +384,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 			s.apiPresetStatus(w, r)
 		case "presets/sync":
 			s.apiPresetSync(w, r)
+		case "presets/audit":
+			s.apiPresetAudit(w, r)
 		case "presets":
 			s.apiPresetCatalog(w, r)
 		case "proxy":

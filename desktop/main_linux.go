@@ -93,6 +93,8 @@ func runLinux(serve bool, addr, token string, noOpen bool) error {
 		return fmt.Errorf("无法启动本地服务: %w", err)
 	}
 	mgr.AutoSyncPresets()
+	mgr.AutoAuditSources()
+	mgr.WarmConnections()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

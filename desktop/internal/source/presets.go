@@ -18,7 +18,7 @@ import (
 
 // PresetVersion bumps whenever the bundled pack list or selection policy
 // changes, so existing installs refresh their curated sources on next launch.
-const PresetVersion = 10
+const PresetVersion = 11
 
 // maxPresetVOD is the number of curated on-demand sources kept enabled after
 // probing. The pool is much larger than the cap; only the fastest healthy
@@ -43,37 +43,22 @@ type presetEntry struct {
 // entry is re-probed on sync; dead ones fall out automatically and the fastest
 // healthy 15 are enabled (one per Group), the next 3 stay as disabled backup.
 var presetVODSources = []presetEntry{
+	// Verified live on 2026-01-02 (search + detail + direct stream probes).
+	// Dead catalogues from earlier packs were dropped so a sync no longer
+	// spends most of its window timing out on retired sites.
 	{Name: "非凡影视", URL: "https://api.ffzyapi.com/api.php/provide/vod/", Group: "ffzy"},
 	{Name: "红牛资源", URL: "https://www.hongniuzy2.com/api.php/provide/vod/", Group: "hongniu"},
 	{Name: "虎牙资源", URL: "https://www.huyaapi.com/api.php/provide/vod/from/hym3u8", Group: "huya"},
-	{Name: "360影视", URL: "https://360zyzz.com/api.php/provide/vod/", Group: "360"},
 	{Name: "360影视", URL: "https://360zy.com/api.php/provide/vod/", Group: "360"},
+	{Name: "360影视", URL: "https://360zyzz.com/api.php/provide/vod/", Group: "360"},
 	{Name: "金鹰资源", URL: "https://jyzyapi.com/api.php/provide/vod/", Group: "jinying"},
 	{Name: "百度资源", URL: "https://api.apibdzy.com/api.php/provide/vod/", Group: "baidu"},
 	{Name: "光速资源", URL: "https://api.guangsuapi.com/api.php/provide/vod/", Group: "guangsu"},
 	{Name: "魔都资源", URL: "https://mdzyapi.com/api.php/provide/vod/", Group: "modu"},
-	{Name: "如意资源", URL: "https://cj.rycjapi.com/api.php/provide/vod/", Group: "ruyi"},
 	{Name: "如意资源", URL: "https://cj.rytvapi.com/api.php/provide/vod/", Group: "ruyi"},
 	{Name: "如意资源", URL: "https://bycj.rytvapi.com/api.php/provide/vod/", Group: "ruyi"},
 	{Name: "豪华资源", URL: "https://hhzyapi.com/api.php/provide/vod/", Group: "haohua"},
 	{Name: "U酷资源", URL: "https://api.ukuapi88.com/api.php/provide/vod/", Group: "uku"},
-	{Name: "U酷资源", URL: "https://api.ukuapi.com/api.php/provide/vod/", Group: "uku"},
-	{Name: "极速资源", URL: "https://jszyapi.com/api.php/provide/vod/", Group: "jisu"},
-	{Name: "新浪点播", URL: "https://api.xinlangapi.com/xinlangapi.php/provide/vod/", Group: "xinlang"},
-	{Name: "索尼资源", URL: "https://suoniapi.com/api.php/provide/vod/", Group: "suoni"},
-	{Name: "暴风资源", URL: "https://bfzyapi.com/api.php/provide/vod/", Group: "baofeng"},
-	{Name: "电影天堂", URL: "https://caiji.dyttzyapi.com/api.php/provide/vod/", Group: "dytt"},
-	{Name: "速播资源", URL: "https://subocaiji.com/api.php/provide/vod/", Group: "subo"},
-	{Name: "量子资源", URL: "https://cj.lziapi.com/api.php/provide/vod/", Group: "liangzi"},
-	{Name: "1080资源", URL: "https://api.1080zyku.com/inc/api.php/provide/vod/", Group: "1080"},
-	{Name: "樱花资源", URL: "https://m3u8.apiyhzy.com/api.php/provide/vod/", Group: "yinghua"},
-	{Name: "快车资源", URL: "https://caiji.kczyapi.com/api.php/provide/vod/", Group: "kuaiche"},
-	{Name: "茅台资源", URL: "https://caiji.maotaizy.cc/api.php/provide/vod/", Group: "maotai"},
-	{Name: "iKun资源", URL: "https://ikunzyapi.com/api.php/provide/vod/", Group: "ikun"},
-	{Name: "天涯资源", URL: "https://tyyszy.com/api.php/provide/vod/", Group: "tianya"},
-	{Name: "魔爪资源", URL: "https://mozhuazy.com/api.php/provide/vod/", Group: "mozhua"},
-	{Name: "闪电资源", URL: "https://sdzyapi.com/api.php/provide/vod/", Group: "shandian"},
-	{Name: "无尽资源", URL: "https://api.wujinapi.me/api.php/provide/vod/", Group: "wujin"},
 	{Name: "最大资源", URL: "https://api.zuidapi.com/api.php/provide/vod/", Group: "zuida"},
 }
 
@@ -568,27 +553,44 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 			take(p, &picked, maxPresetVOD)
 		}
 	}
-	if len(picked) < 6 {
-		// Fallback tier: mixed catalogues with adult sections are still data-
-		// filtered (adult classes/rows are rejected everywhere), but they rank
-		// after clean catalogues and never fill more than the cap.
+	if len(picked) < maxPresetVOD {
+		// Second tier: catalogues that passed the search, adult-ratio and
+		// direct-stream probes but whose latest rows are not clean enough for
+		// the first tier. Their adult classes/rows are still filtered one by
+		// one in the adapter, so filling the cap here gives more working
+		// sources instead of leaving slots empty.
 		for _, p := range probes {
-			if p.ok && !p.clean && len(picked) < 10 {
-				if take(p, &picked, 10) {
+			if p.ok && !p.clean && len(picked) < maxPresetVOD {
+				if take(p, &picked, maxPresetVOD) {
 					taintedUsed++
 				}
 			}
 		}
 	}
+	// Standby pool: healthy catalogues that did not fill an enabled slot —
+	// including a same-group mirror on a different host (e.g. 360zyzz.com
+	// while 360zy.com is active). Such a mirror is the fastest possible
+	// replacement when its primary dies, so it is kept disabled as backup.
+	backupHost := map[string]bool{}
 	for _, p := range probes {
-		if p.ok {
-			take(p, &backup, maxBackupVOD)
+		if !p.ok || len(backup) >= maxBackupVOD {
+			continue
 		}
+		u, err := url.Parse(p.cand.api)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "" || usedHost[host] || backupHost[host] {
+			continue
+		}
+		backupHost[host] = true
+		backup = append(backup, pickedVod{cand: p.cand, latency: p.latency})
 	}
 	status.Skipped += len(candidates) - len(picked) - len(backup)
 	if rejAdult > 0 || rejAds > 0 || taintedUsed > 0 {
 		status.Details = append(status.Details, fmt.Sprintf("安全审计：%d 个候选因成人分类/成人条目被淘汰，%d 个因广告标题过多被淘汰，干净源 %d 个%s",
-			rejAdult, rejAds, cleanOK, map[bool]string{true: "", false: fmt.Sprintf("；干净源不足，已用 %d 个过滤型混合源补位", taintedUsed)}[taintedUsed == 0]))
+			rejAdult, rejAds, cleanOK, map[bool]string{true: "", false: fmt.Sprintf("；其余 %d 个为逐条过滤型混合源（成人分类/条目一律屏蔽）", taintedUsed)}[taintedUsed == 0]))
 	}
 
 	// Network too slow/restricted for probes: enable a conservative static
@@ -845,6 +847,9 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 	status.ImportedLive = importedLive
 	status.SyncedAt = time.Now().Unix()
 	status.UpdatedAt = time.Now().UnixMilli()
+	// A full sync already probed every candidate; count it as a fresh audit so
+	// the background audit does not immediately re-probe the same sources.
+	status.AuditedAt = time.Now().Unix()
 	status.State = "done"
 	enabledNames := make([]string, 0, len(picked))
 	for _, pv := range picked {

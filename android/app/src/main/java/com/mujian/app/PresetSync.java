@@ -34,10 +34,10 @@ import java.util.concurrent.TimeUnit;
 public final class PresetSync {
     private PresetSync() {}
 
-    public static final int VERSION = 9;
-    private static final int MAX_VOD = 15;
-    private static final int MAX_BACKUP = 3;
-    private static final int MAX_LIVE = 5;
+    public static final int VERSION = 11;
+    private static final int MAX_VOD = 18;
+    private static final int MAX_BACKUP = 5;
+    private static final int MAX_LIVE = 10;
     private static final String[] PROBE_QUERIES = {"庆余年", "甄嬛传"};
 
     private static volatile boolean running = false;
@@ -46,35 +46,22 @@ public final class PresetSync {
     // every sync; dead ones drop out automatically. Third column groups
     // mirrors of one catalogue so only one mirror is enabled.
     private static final String[][] VOD_CONFIGS = {
+            // Verified live on 2026-01-02; dead catalogues from older packs
+            // were dropped so a sync no longer waits on retired sites.
             {"非凡影视", "https://api.ffzyapi.com/api.php/provide/vod/", "ffzy"},
             {"红牛资源", "https://www.hongniuzy2.com/api.php/provide/vod/", "hongniu"},
             {"虎牙资源", "https://www.huyaapi.com/api.php/provide/vod/from/hym3u8", "huya"},
-            {"360影视", "https://360zyzz.com/api.php/provide/vod/", "360"},
             {"360影视", "https://360zy.com/api.php/provide/vod/", "360"},
+            {"360影视", "https://360zyzz.com/api.php/provide/vod/", "360"},
             {"金鹰资源", "https://jyzyapi.com/api.php/provide/vod/", "jinying"},
             {"百度资源", "https://api.apibdzy.com/api.php/provide/vod/", "baidu"},
             {"光速资源", "https://api.guangsuapi.com/api.php/provide/vod/", "guangsu"},
             {"魔都资源", "https://mdzyapi.com/api.php/provide/vod/", "modu"},
-            {"如意资源", "https://cj.rycjapi.com/api.php/provide/vod/", "ruyi"},
             {"如意资源", "https://cj.rytvapi.com/api.php/provide/vod/", "ruyi"},
             {"如意资源", "https://bycj.rytvapi.com/api.php/provide/vod/", "ruyi"},
             {"豪华资源", "https://hhzyapi.com/api.php/provide/vod/", "haohua"},
             {"U酷资源", "https://api.ukuapi88.com/api.php/provide/vod/", "uku"},
-            {"U酷资源", "https://api.ukuapi.com/api.php/provide/vod/", "uku"},
-            {"极速资源", "https://jszyapi.com/api.php/provide/vod/", "jisu"},
-            {"新浪点播", "https://api.xinlangapi.com/xinlangapi.php/provide/vod/", "xinlang"},
-            {"索尼资源", "https://suoniapi.com/api.php/provide/vod/", "suoni"},
-            {"暴风资源", "https://bfzyapi.com/api.php/provide/vod/", "baofeng"},
-            {"电影天堂", "https://caiji.dyttzyapi.com/api.php/provide/vod/", "dytt"},
-            {"速播资源", "https://subocaiji.com/api.php/provide/vod/", "subo"},
-            {"量子资源", "https://cj.lziapi.com/api.php/provide/vod/", "liangzi"},
-            {"1080资源", "https://api.1080zyku.com/inc/api.php/provide/vod/", "1080"},
-            {"樱花资源", "https://m3u8.apiyhzy.com/api.php/provide/vod/", "yinghua"},
-            {"快车资源", "https://caiji.kczyapi.com/api.php/provide/vod/", "kuaiche"},
-            {"茅台资源", "https://caiji.maotaizy.cc/api.php/provide/vod/", "maotai"},
-            {"iKun资源", "https://ikunzyapi.com/api.php/provide/vod/", "ikun"},
-            {"天涯资源", "https://tyyszy.com/api.php/provide/vod/", "tianya"},
-            {"魔爪资源", "https://mozhuazy.com/api.php/provide/vod/", "mozhua"}
+            {"最大资源", "https://api.zuidapi.com/api.php/provide/vod/", "zuida"}
     };
 
     private static final String[][] LIVE_LISTS = {
@@ -84,7 +71,12 @@ public final class PresetSync {
             {"vbskycn IPv4", "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u"},
             {"Kimentanm IPTV", "https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u"},
             {"月辰 IPTV", "https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u"},
-            {"BurningC4 IPTV", "https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u"}
+            {"BurningC4 IPTV", "https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u"},
+            {"iptv-org 香港", "https://iptv-org.github.io/iptv/countries/hk.m3u"},
+            {"iptv-org 台湾", "https://iptv-org.github.io/iptv/countries/tw.m3u"},
+            {"iptv-org 澳门", "https://iptv-org.github.io/iptv/countries/mo.m3u"},
+            {"iptv-org 中文", "https://iptv-org.github.io/iptv/languages/zho.m3u"},
+            {"fanmingming IPv6", "https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/ipv6.m3u"}
     };
 
     private static final String[] JUNK_NAMES = {"伦理", "成人", "情色", "18禁", "福利", "国产自拍", "午夜"};
@@ -287,17 +279,27 @@ public final class PresetSync {
             if (!c.ok || !c.clean) continue;
             tryTake(c, picked, MAX_VOD, usedHost, usedGroup);
         }
-        int cleanPicked = picked.size();
-        if (cleanPicked < 6) {
+        // Second tier: catalogues that passed the search/adult-ratio/direct
+        // stream probes but are not "clean" enough for the first tier. Rows
+        // are still filtered individually, so fill the cap instead of leaving
+        // the user with a short source list.
+        if (picked.size() < MAX_VOD) {
             for (Candidate c : candidates) {
                 if (!c.ok || c.clean) continue;
-                if (picked.size() >= 10) break;
-                tryTake(c, picked, 10, usedHost, usedGroup);
+                if (picked.size() >= MAX_VOD) break;
+                tryTake(c, picked, MAX_VOD, usedHost, usedGroup);
             }
         }
+        // Standby pool: healthy leftovers, including a same-group mirror on a
+        // different host (fastest replacement when its primary dies).
+        Set<String> backupHost = new HashSet<>();
         for (Candidate c : candidates) {
-            if (!c.ok) continue;
-            tryTake(c, backup, MAX_BACKUP, usedHost, usedGroup);
+            if (!c.ok || backup.size() >= MAX_BACKUP) continue;
+            String host = "";
+            try { host = new URL(c.api).getHost().toLowerCase(); } catch (Exception ignored) {}
+            if (host.isEmpty() || usedHost.contains(host) || backupHost.contains(host)) continue;
+            backupHost.add(host);
+            backup.add(c);
         }
         if (cleanOk > 0) {
             try { details.put("安全审计：干净源 " + cleanOk + " 个，启用 " + picked.size() + " 个（成人分类/成人条目与广告标题已拦截）"); } catch (Exception ignored) {}

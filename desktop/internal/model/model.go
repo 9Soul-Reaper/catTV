@@ -188,6 +188,7 @@ type PresetSyncStatus struct {
 	TotalPresetVOD  int      `json:"totalPresetVod"`
 	TotalPresetLive int      `json:"totalPresetLive"`
 	BackupVOD       int      `json:"backupVod,omitempty"`
+	AuditedAt       int64    `json:"auditedAt,omitempty"`
 	LastError       string   `json:"lastError,omitempty"`
 	Details         []string `json:"details,omitempty"`
 	UpdatedAt       int64    `json:"updatedAt,omitempty"`

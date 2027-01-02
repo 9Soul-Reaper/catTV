@@ -144,6 +144,7 @@ export const api = {
   // Built-in source pack (TVBox configs + IPTV lists)
   presetStatus() { return request('/api/presets/status'); },
   presetSync() { return request('/api/presets/sync', { method: 'POST', body: {} }); },
+  presetAudit() { return request('/api/presets/audit', { method: 'POST', body: {} }); },
 
   // Window controls (no-op 501 in headless mode)
   async window(action, body = {}) {

@@ -151,6 +151,17 @@ func (s *Server) apiPresetSync(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": s.mgr.PresetStatus()})
 }
 
+// apiPresetAudit starts an active source audit: enabled catalogues that no
+// longer answer (or are too slow) are swapped for healthy ones automatically.
+func (s *Server) apiPresetAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.mgr.StartSourceAudit()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": s.mgr.PresetStatus()})
+}
+
 func (s *Server) apiPresetCatalog(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")

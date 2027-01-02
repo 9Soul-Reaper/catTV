@@ -2,7 +2,7 @@
 // source/line failover, resume/history, keyboard shortcuts and a glass control bar.
 
 import { $, esc, icon, toast, fmtTime, fmtCount, throttle, hasOpenModal, normTitle } from './util.js';
-import { api, playableURL } from './api.js';
+import { api, playableURL, posterURL } from './api.js';
 
 const SUB_PROVIDERS = { opensubtitles: 'OpenSubtitles', subf2m: 'Subf2m' };
 
@@ -363,7 +363,7 @@ export class Player {
           <span class="p-time" id="mj-dur">0:00</span>
         </div>
         <div class="seek-preview" id="mj-seek-preview" hidden aria-hidden="true">
-          <div class="seek-preview-frame"><canvas id="mj-seek-canvas" width="256" height="144"></canvas><span class="seek-preview-time" id="mj-seek-ptime">0:00</span></div>
+          <div class="seek-preview-frame" id="mj-seek-frame"><canvas id="mj-seek-canvas" width="256" height="144"></canvas><span class="seek-preview-time" id="mj-seek-ptime">0:00</span></div>
           <div class="seek-preview-label" id="mj-seek-plabel">正片</div>
         </div>
         <div class="p-controls-row">
@@ -476,6 +476,14 @@ export class Player {
     // Seek preview bubble: hover or drag the bar to see a frame thumbnail,
     // the target time and the genre label above the pointer.
     const seekPreview = o.querySelector('#mj-seek-preview');
+    // Warm the preview decoder as soon as the pointer enters the control bar,
+    // so the first seek-bar hover already has a manifest/buffer to seek in.
+    if (seekPreview && seekPreview.parentElement) {
+      seekPreview.parentElement.addEventListener('pointerenter', () => {
+        if (this.isLive || !this._mediaUrl || this._thumb) return;
+        this.requestSeekThumb(this.video ? (this.video.currentTime || 0) : 0);
+      });
+    }
     const seekRatioAt = clientX => {
       const r = seek.getBoundingClientRect();
       return r.width > 0 ? clamp((clientX - r.left) / r.width, 0, 1) : 0;
@@ -494,6 +502,14 @@ export class Player {
       seekPreview.style.left = `${clamp(x, w / 2 + 6, Math.max(w / 2 + 6, barRect.width - w / 2 - 6))}px`;
       const pt = seekPreview.querySelector('#mj-seek-ptime'); if (pt) pt.textContent = fmtTime(t);
       const pl = seekPreview.querySelector('#mj-seek-plabel'); if (pl) pl.textContent = this.previewLabel();
+      const fr = seekPreview.querySelector('#mj-seek-frame');
+      if (fr && !fr.dataset.posterSet) {
+        fr.dataset.posterSet = '1';
+        try {
+          const purl = this.item ? posterURL(this.item) : '';
+          if (purl) fr.style.backgroundImage = 'url("' + String(purl).replace(/"/g, '%22') + '")';
+        } catch {}
+      }
       this.requestSeekThumb(t);
     };
     const hideSeekPreviewSoon = () => {
@@ -2209,64 +2225,102 @@ export class Player {
     this._thumbWanted = t;
     if (!this._thumb) {
       if (!this._thumbInitTimer) {
-        this._thumbInitTimer = setTimeout(() => { this._thumbInitTimer = 0; this.initSeekThumb(); }, 110);
+        this._thumbInitTimer = setTimeout(() => { this._thumbInitTimer = 0; this.initSeekThumb(); }, 80);
       }
       return;
     }
-    this.seekThumbTo(t);
+    this.pumpSeekThumb();
   }
 
+  // A second muted decoder used only for the preview bubble. It is created
+  // lazily on first hover. The pump loop below drives it by polling: hls.js
+  // VOD fragments arrive asynchronously and several media events (seeked,
+  // timeupdate, canplay) can fire before the frame is actually drawable, so
+  // waiting on one event left the bubble black on real catalogues.
   initSeekThumb() {
     if (this._thumb || this.closed || !this._mediaUrl || !this.overlay) return;
     const tv = document.createElement('video');
     tv.className = 'seek-thumb-video';
     tv.muted = true; tv.defaultMuted = true; tv.playsInline = true; tv.preload = 'auto';
     tv.setAttribute('aria-hidden', 'true');
-    tv.addEventListener('loadeddata', () => { this._thumbReady = true; this.flushPendingThumb(); });
-    tv.addEventListener('seeked', () => {
-      this._thumbSeeking = false;
-      this.drawSeekThumb();
-      this.flushPendingThumb();
-    });
+    for (const ev of ['loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough', 'seeked', 'timeupdate', 'progress']) {
+      tv.addEventListener(ev, () => this.pumpSeekThumb());
+    }
+    tv.addEventListener('error', () => { this._thumbFailed = true; });
     this.overlay.appendChild(tv);
     this._thumb = tv;
     const url = this._mediaUrl;
-    if (this._mediaIsHls && window.Hls && window.Hls.isSupported() && !androidNativeHls()) {
+    const useHls = this._mediaIsHls && window.Hls && window.Hls.isSupported() && !androidNativeHls();
+    if (useHls) {
       try {
-        const th = new window.Hls({ enableWorker: true, maxBufferLength: 4, backBufferLength: 2, capLevelToPlayerSize: true });
+        const th = new window.Hls({
+          enableWorker: true,
+          autoStartLoad: true,
+          startLevel: 0,
+          capLevelToPlayerSize: false,
+          maxBufferLength: 2,
+          backBufferLength: 1,
+          maxMaxBufferLength: 4,
+          maxBufferSize: 12 * 1000 * 1000,
+          testBandwidth: false,
+          manifestLoadingTimeOut: 6000,
+          manifestLoadingMaxRetry: 2,
+          levelLoadingTimeOut: 6000,
+          levelLoadingMaxRetry: 2,
+          fragLoadingTimeOut: 10000,
+          fragLoadingMaxRetry: 3,
+        });
         this._thumbHls = th;
-        th.on(window.Hls.Events.MANIFEST_PARSED, () => { this._thumbReady = true; this.flushPendingThumb(); });
-        th.on(window.Hls.Events.ERROR, () => {});
-        th.loadSource(url);
+        th.on(window.Hls.Events.MEDIA_ATTACHED, () => { try { th.loadSource(url); } catch {} });
+        th.on(window.Hls.Events.MANIFEST_PARSED, () => { this._thumbReady = true; this.pumpSeekThumb(); });
+        th.on(window.Hls.Events.ERROR, (_e, d) => { if (d && d.fatal) this._thumbFailed = true; });
         th.attachMedia(tv);
-      } catch {}
+      } catch { this._thumbFailed = true; }
     } else {
       tv.src = url;
       try { tv.load(); } catch {}
     }
+    if (this._thumbPoll) clearInterval(this._thumbPoll);
+    this._thumbPoll = setInterval(() => this.pumpSeekThumb(), 260);
+    if (this._thumbWanted != null) this.pumpSeekThumb();
   }
 
-  flushPendingThumb() {
-    if (this._thumbWanted == null || !this._thumb || !this._thumbReady) return;
-    const t = this._thumbWanted;
-    if (this._thumbSeeking) return;
-    this.seekThumbTo(t);
+  pumpSeekThumb() {
+    const tv = this._thumb;
+    const wanted = this._thumbWanted;
+    if (!tv || this.closed || wanted == null) return;
+    if (tv.readyState < 1) return; // no metadata yet
+    const d = tv.duration;
+    if (!Number.isFinite(d) || d <= 0) return;
+    const target = Math.min(Math.max(wanted, 0), Math.max(0, d - 0.2));
+    const cur = tv.currentTime || 0;
+    if (Math.abs(cur - target) > 0.4) {
+      const now = performance.now();
+      if (now - (this._thumbLastSeek || 0) < 200) return;
+      this._thumbLastSeek = now;
+      try { tv.currentTime = target; } catch {}
+      return;
+    }
+    if (tv.readyState < 2 || !tv.videoWidth) return;
+    if (this._thumbDrawnAt != null && Math.abs(this._thumbDrawnAt - target) < 0.35) return;
+    this._thumbDrawnAt = target;
+    this.paintSeekFrame();
   }
 
-  seekThumbTo(t) {
+  // Draw on the next presented frame when supported (most accurate after a
+  // seek); fall back to a short timeout because a paused decoder does not
+  // always deliver a video-frame callback.
+  paintSeekFrame() {
     const tv = this._thumb;
     if (!tv) return;
-    if (!this._thumbReady && tv.readyState < 1) return;
-    const d = tv.duration;
-    const target = Number.isFinite(d) && d > 0 ? Math.min(Math.max(t, 0), Math.max(0, d - 0.3)) : Math.max(0, t);
-    if (this._thumbSeeking) return;
-    if (tv.readyState >= 2 && Math.abs((tv.currentTime || 0) - target) < 0.35) { this.drawSeekThumb(); return; }
-    this._thumbSeeking = true;
-    try { tv.currentTime = target; } catch { this._thumbSeeking = false; return; }
-    clearTimeout(this._thumbTimer);
-    this._thumbTimer = setTimeout(() => {
-      if (this._thumbSeeking) { this._thumbSeeking = false; this.drawSeekThumb(); this.flushPendingThumb(); }
-    }, 1500);
+    if (typeof tv.requestVideoFrameCallback === 'function') {
+      let done = false;
+      const finish = () => { if (!done) { done = true; clearTimeout(timer); this.drawSeekThumb(); } };
+      const timer = setTimeout(finish, 200);
+      try { tv.requestVideoFrameCallback(finish); } catch { finish(); }
+    } else {
+      this.drawSeekThumb();
+    }
   }
 
   drawSeekThumb() {
@@ -2282,6 +2336,7 @@ export class Player {
 
   destroySeekThumb() {
     if (this._thumbInitTimer) { clearTimeout(this._thumbInitTimer); this._thumbInitTimer = 0; }
+    if (this._thumbPoll) { clearInterval(this._thumbPoll); this._thumbPoll = 0; }
     if (this._thumbTimer) { clearTimeout(this._thumbTimer); this._thumbTimer = 0; }
     if (this._previewHideTimer) { clearTimeout(this._previewHideTimer); this._previewHideTimer = 0; }
     if (this._thumbHls) { try { this._thumbHls.destroy(); } catch {} this._thumbHls = null; }
@@ -2290,8 +2345,10 @@ export class Player {
       try { tv.pause(); tv.removeAttribute('src'); tv.load(); tv.remove(); } catch {}
     }
     this._thumbReady = false;
-    this._thumbSeeking = false;
+    this._thumbFailed = false;
     this._thumbWanted = null;
+    this._thumbDrawnAt = null;
+    this._thumbLastSeek = 0;
     const c = this.overlay?.querySelector('#mj-seek-canvas');
     if (c) { c.classList.remove('has-frame'); try { c.getContext('2d').clearRect(0, 0, c.width, c.height); } catch {} }
     const p = this.overlay?.querySelector('#mj-seek-preview');

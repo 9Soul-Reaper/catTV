@@ -448,6 +448,54 @@ function watchPresetSync(manual = false) {
   S.presetPollTimer = setTimeout(tick, 260);
 }
 
+// Audit watcher: POST /api/presets/audit starts a background pass and the
+// status gains a fresh auditedAt when it finishes. Poll until that timestamp
+// moves, then refresh sources and shelves (new/slower sources were swapped).
+async function watchPresetAudit() {
+  if (S.auditBusy) return;
+  const before = S.preset?.auditedAt || 0;
+  S.auditBusy = true;
+  if (S.route.name === 'sources') paintPresetCard();
+  try {
+    await api.presetAudit();
+    toast('正在巡检启用的片源：失效或过慢的会自动换成健康源…', 'info', 2800);
+  } catch (e) {
+    S.auditBusy = false;
+    if (S.route.name === 'sources') paintPresetCard();
+    toast(e.message || '启动巡检失败', 'err');
+    return;
+  }
+  const started = Date.now();
+  const tick = async () => {
+    let res = null;
+    try { res = await api.presetStatus(); } catch { /* transient */ }
+    if (res) {
+      S.preset = res.status || S.preset || {};
+      if (res.sources) applySources(res.sources);
+    }
+    const finished = (S.preset?.auditedAt || 0) !== before;
+    if (finished || Date.now() - started > 45000) {
+      S.auditBusy = false;
+      if (finished) {
+        await refreshSourceConfigs();
+        updateSourcePill();
+        loadHomeFull(true);
+        if (S.route.name === 'sources') { paintPresetCard(); paintSourceList(); }
+        if (S.route.name === 'home') renderHomeView(true);
+        const line = (S.preset?.details || [])[0] || '巡检完成';
+        toast(line, 'ok', 5000);
+      } else {
+        if (S.route.name === 'sources') paintPresetCard();
+        toast('巡检仍在进行，稍后回到片源页查看结果', 'info', 3200);
+      }
+      return;
+    }
+    if (S.route.name === 'sources') paintPresetCard();
+    setTimeout(tick, 1400);
+  };
+  setTimeout(tick, 1200);
+}
+
 function paintPresetCard() {
   const box = $('#preset-card');
   if (!box) return;
@@ -461,7 +509,7 @@ function paintPresetCard() {
     meta = `正在逐个实测候选片源（搜索命中 + 直链校验）并筛选直播列表…<br>失效候选会被自动淘汰，其余健康源留作备用。`;
   } else if (done) {
     badge = '<span class="pill pill-accent">已就绪</span>';
-    meta = `已启用 <b>${st.totalPresetVod || 0}</b> 个点播源 · <b>${st.backupVod || 0}</b> 个备用 · <b>${st.totalPresetLive || 0}</b> 个直播源${st.syncedAt ? ` · 上次实测 ${esc(fmtRelative(st.syncedAt * 1000))}` : ''}<br>只收录实测可用且含直链的站点；某个源连续失效会自动熔断，并由备用源顶替，无需手动干预。`;
+    meta = `已启用 <b>${st.totalPresetVod || 0}</b> 个点播源 · <b>${st.backupVod || 0}</b> 个备用 · <b>${st.totalPresetLive || 0}</b> 个直播源${st.syncedAt ? ` · 上次实测 ${esc(fmtRelative(st.syncedAt * 1000))}` : ''}${st.auditedAt ? ` · 最近巡检 ${esc(fmtRelative(st.auditedAt * 1000))}` : ''}<br>只收录实测可用且含直链的站点；失效或过慢的源会被自动停用并换成健康源（启动后 12 小时自动巡检一次，也可手动巡检）。`;
   } else if (err) {
     badge = '<span class="pill" style="color:var(--err)">本次未通过</span>';
     meta = `本轮实测没有完成：${esc(st.lastError || '网络不可用')}。现有片源保持不变，随时可以重试。`;
@@ -481,7 +529,8 @@ function paintPresetCard() {
     </div>
     <div class="preset-actions">
       <button class="btn btn-primary btn-sm" data-action="presets-sync" ${running ? 'disabled' : ''}>${icon('refresh', 14)} ${btnLabel}</button>
-      <span class="hint">${done ? '可随时重新实测' : '后台进行，不阻塞使用'}</span>
+      <button class="btn btn-ghost btn-sm" data-action="presets-audit" ${running || S.auditBusy ? 'disabled' : ''} title="检测当前启用的片源，失效或过慢的自动换成健康源">${icon('wifi', 14)} ${S.auditBusy ? '巡检中…' : '巡检换源'}</button>
+      <span class="hint">${done ? '可随时重新实测或巡检' : '后台进行，不阻塞使用'}</span>
     </div>
   </div>`;
 }
@@ -538,6 +587,94 @@ function findAlternatives(detail) {
   return out;
 }
 
+// ---------- Deferred image loader ----------
+// Chromium (WebView2 / Android WebView alike) allows only 6 concurrent
+// HTTP/1.1 connections per origin. A home page with 30+ posters used to open
+// dozens of /api/image requests at once and starve /api/search, /api/detail
+// and /api/related behind them, so pages felt slow and searches could hang
+// for seconds. Every non-critical image carries data-src and is loaded
+// through this two-lane queue: posters/backdrops (high lane, max 2) load
+// first; cast portraits (low lane, max 1) trickle in only while the high
+// lane is idle, since each portrait can trigger a slow Baike/douban lookup.
+// At most 3 connections are used by images, leaving 3 for API traffic.
+const IMG_QUEUE = { hi: [], lo: [], activeHi: 0, activeLo: 0, maxHi: 2, maxLo: 1, timeoutMs: 6000 };
+let _imgIO = null, _imgMO = null;
+
+function loadQueuedImg(img) {
+  if (!img || !img.isConnected) return;
+  const url = img.dataset.src;
+  if (!url) return;
+  const low = img.dataset.imgLow === '1';
+  if (low) IMG_QUEUE.activeLo++; else IMG_QUEUE.activeHi++;
+  let done = false;
+  const finish = ok => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    if (low) IMG_QUEUE.activeLo = Math.max(0, IMG_QUEUE.activeLo - 1);
+    else IMG_QUEUE.activeHi = Math.max(0, IMG_QUEUE.activeHi - 1);
+    img.removeAttribute('data-img-loading');
+    if (!ok) { try { img.dispatchEvent(new Event('error')); } catch {} }
+    pumpImageQueue();
+  };
+  const timer = setTimeout(() => {
+    try { img.removeAttribute('src'); img.removeAttribute('data-src'); } catch {}
+    finish(false);
+  }, IMG_QUEUE.timeoutMs);
+  img.addEventListener('load', () => finish(true), { once: true });
+  img.addEventListener('error', () => finish(false), { once: true });
+  img.setAttribute('data-img-loading', '1');
+  img.src = url;
+}
+
+function pumpImageQueue() {
+  while (IMG_QUEUE.activeHi < IMG_QUEUE.maxHi && IMG_QUEUE.hi.length) {
+    loadQueuedImg(IMG_QUEUE.hi.shift());
+  }
+  // Low-lane (cast portraits) only starts when no poster is waiting.
+  while (IMG_QUEUE.hi.length === 0 && IMG_QUEUE.activeLo < IMG_QUEUE.maxLo && IMG_QUEUE.lo.length) {
+    loadQueuedImg(IMG_QUEUE.lo.shift());
+  }
+}
+
+function observeDeferredImg(img) {
+  if (!img || img.dataset.imgWatched) return;
+  img.dataset.imgWatched = '1';
+  if (_imgIO) _imgIO.observe(img);
+  else {
+    (img.dataset.imgLow === '1' ? IMG_QUEUE.lo : IMG_QUEUE.hi).push(img);
+    pumpImageQueue();
+  }
+}
+
+function queueDeferredImages(root) {
+  if (!root || root.nodeType !== 1) return;
+  if (root.matches && root.matches('img[data-src]')) observeDeferredImg(root);
+  if (root.querySelectorAll) root.querySelectorAll('img[data-src]').forEach(observeDeferredImg);
+}
+
+function initImageQueue() {
+  if (_imgIO || !('IntersectionObserver' in window)) return;
+  _imgIO = new IntersectionObserver(entries => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      _imgIO.unobserve(e.target);
+      const img = e.target;
+      if (img.isConnected && img.dataset.src) {
+        (img.dataset.imgLow === '1' ? IMG_QUEUE.lo : IMG_QUEUE.hi).push(img);
+        pumpImageQueue();
+      }
+    }
+  }, { rootMargin: '320px 0px' });
+  _imgMO = new MutationObserver(muts => {
+    for (const m of muts) {
+      for (const n of m.addedNodes) if (n.nodeType === 1) queueDeferredImages(n);
+    }
+  });
+  _imgMO.observe(document.body, { childList: true, subtree: true });
+  queueDeferredImages(document.body);
+}
+
 // ---------- Home ----------
 function bgStyle(url) {
   return url ? `style="background-image:url(&quot;${esc(url)}&quot;)"` : '';
@@ -552,7 +689,7 @@ function posterCard(item, opts = {}) {
   return `<div class="poster-card" data-action="open-detail" data-source="${esc(item.source || 'mujian')}" data-id="${esc(item.vodId || '')}" role="button" tabindex="0">
     <div class="poster">
       <div class="poster-fallback"><span>${esc(title)}</span><small>${esc(item.sourceName || 'catTV')}</small></div>
-      ${poster ? `<img loading="lazy" decoding="async" src="${esc(poster)}" alt="${esc(title)}">` : ''}
+      ${poster ? `<img loading="lazy" decoding="async" data-src="${esc(poster)}" alt="${esc(title)}">` : ''}
       ${item.remarks ? `<span class="poster-badge">${esc(item.remarks)}</span>` : ''}
       ${opts.count > 1 ? `<span class="poster-count">${opts.count} 个片源</span>` : ''}
       ${opts.reason ? `<span class="poster-reason">${esc(opts.reason)}</span>` : ''}
@@ -582,7 +719,7 @@ function continueCard(h) {
   const pct = h.duration > 0 ? clamp(h.position / h.duration, 0, 1) : 0;
   const bg = backdropURL(item) || posterURL(item);
   return `<div class="continue-card" data-action="resume" data-id="${esc(item.id)}" role="button" tabindex="0">
-    <div class="continue-thumb" ${bgStyle(bg)}></div>
+    <div class="continue-thumb">${bg ? `<img class="bg-img" decoding="async" data-src="${esc(bg)}" alt="">` : ''}</div>
     <button class="continue-remove" data-action="hist-remove" data-id="${esc(item.id)}" title="移除观看记录">${icon('x', 14)}</button>
     <div class="continue-play">${icon('play', 15)}</div>
     <div class="continue-info">
@@ -605,10 +742,10 @@ function heroMarkup(items, sectionTitle = '') {
   const eyebrow = sectionTitle || '今日精选';
   const wide = !!(it.backdrop && backdropURL(it) !== posterURL(it));
   return `<section class="hero ${wide ? '' : 'is-portrait'} ${posterURL(it) ? 'has-poster' : ''}" id="home-hero" aria-label="${esc(eyebrow)}">
-    <div class="hero-bg" ${bgStyle(backdropURL(it))}></div>
+    <div class="hero-bg">${backdropURL(it) ? `<img class="bg-img" decoding="async" data-src="${esc(backdropURL(it))}" alt="">` : ''}</div>
     <div class="hero-shade"></div>
     <span class="hero-badge pill pill-glass">${icon('flame', 13)} 正在热播</span>
-    ${posterURL(it) ? `<div class="hero-poster" style="background-image:url('${esc(posterURL(it))}')"></div>` : ''}
+    ${posterURL(it) ? `<div class="hero-poster"><img class="bg-img" decoding="async" data-src="${esc(posterURL(it))}" alt=""></div>` : ''}
     <div class="hero-content">
       <div class="hero-eyebrow">${esc(it.sourceName || '片源')} · ${esc(eyebrow)}</div>
       <h1 class="hero-title">${esc(it.title || '')}</h1>
@@ -1212,7 +1349,7 @@ function rankRow(item, idx) {
   const score = Number(item.score) > 0 ? `<span class="rank-score">${esc(item.score)}<small>分</small></span>` : '';
   return `<button class="rank-row ${idx < 3 ? `is-top is-p${idx + 1}` : ''}" data-action="open-detail" data-source="${esc(item.source || '')}" data-id="${esc(item.vodId || '')}">
     <span class="rank-no">${idx + 1}</span>
-    <span class="rank-thumb"><span class="poster-fallback"><span>${esc(item.title || '')}</span></span>${poster ? `<img loading="lazy" decoding="async" src="${esc(poster)}" alt="">` : ''}</span>
+    <span class="rank-thumb"><span class="poster-fallback"><span>${esc(item.title || '')}</span></span>${poster ? `<img loading="lazy" decoding="async" data-src="${esc(poster)}" alt="">` : ''}</span>
     <span class="rank-info">
       <span class="rank-title">${esc(item.title || '未命名')}</span>
       <span class="rank-meta">${esc(meta || '—')}</span>
@@ -1510,10 +1647,10 @@ function renderDetail(preserveScroll = false) {
 
   let html = `<div class="view detail">
     <div class="detail-hero">
-      <div class="detail-hero-bg" ${bgStyle(bg)}></div>
+      <div class="detail-hero-bg">${bg ? `<img class="bg-img" decoding="async" data-src="${esc(bg)}" alt="">` : ''}</div>
       <div class="detail-hero-inner">
         <div class="detail-poster">
-          ${poster ? `<img src="${esc(poster)}" alt="${esc(d.title)}">` : ''}
+          ${poster ? `<img decoding="async" data-src="${esc(poster)}" alt="${esc(d.title)}">` : ''}
         </div>
         <div class="detail-info">
           <div class="detail-eyebrow">
@@ -1551,7 +1688,7 @@ function renderDetail(preserveScroll = false) {
         <div class="cast-grid">${castList.map(c => {
           const initial = Array.from(c.n)[0] || '?';
           return `<button type="button" class="cast-card" data-action="cast-search" data-name="${esc(c.n)}" title="查看 ${esc(c.n)} 的作品">
-            <span class="cast-avatar"><span class="cast-initial" aria-hidden="true">${esc(initial)}</span><img class="cast-photo" loading="lazy" decoding="async" alt="${esc(c.n)}" src="/api/cast/photo?name=${encodeURIComponent(c.n)}"></span>
+            <span class="cast-avatar"><span class="cast-initial" aria-hidden="true">${esc(initial)}</span><img class="cast-photo" loading="lazy" decoding="async" data-img-low="1" alt="${esc(c.n)}" data-src="/api/cast/photo?name=${encodeURIComponent(c.n)}"></span>
             <b>${esc(c.n)}</b><span class="cast-role">${esc(c.role)}</span>
           </button>`;
         }).join('')}</div>
@@ -1712,7 +1849,7 @@ function renderLibraryView() {
         const it = h.item; registerItem(it);
         const pct = h.duration > 0 ? clamp(h.position / h.duration, 0, 1) : 0;
         return `<div class="lib-card" data-action="resume" data-id="${esc(it.id)}" role="button" tabindex="0">
-          <div class="lib-thumb">${posterURL(it) ? `<img loading="lazy" src="${esc(posterURL(it))}" alt="">` : ''}</div>
+          <div class="lib-thumb">${posterURL(it) ? `<img loading="lazy" data-src="${esc(posterURL(it))}" alt="">` : ''}</div>
           <div class="lib-info">
             <div class="lib-name">${esc(it.title || '未命名')}</div>
             <div class="lib-sub">${esc([h.episodeName, it.sourceName].filter(Boolean).join(' · '))}</div>
@@ -1797,7 +1934,7 @@ function paintLive(preserveScroll = false) {
     const channelsHtml = visible.length ? visible.map((c, i) => {
       const initial = (c.name || '?').trim().slice(0, 1);
       return `<button class="live-card" data-action="live-play" data-idx="${i}" title="${esc(c.name)}">
-        <span class="live-logo" data-fallback="${esc(initial)}">${c.logo ? `<img loading="lazy" src="${esc(imageURL(c.logo))}" alt="">` : esc(initial)}</span>
+        <span class="live-logo" data-fallback="${esc(initial)}">${c.logo ? `<img loading="lazy" data-src="${esc(imageURL(c.logo))}" alt="">` : esc(initial)}</span>
         <span style="min-width:0"><span class="live-name" style="display:block">${esc(c.name || '未命名频道')}</span><span class="live-group-name" style="display:block">${esc(c.group || '其他')}</span></span>
       </button>`;
     }).join('') : `<div class="empty-state" style="grid-column:1/-1"><div class="empty-icon">${icon('search', 22)}</div><h3>没有匹配的频道</h3><p>换一个分组，或者清空筛选关键词。</p></div>`;
@@ -2616,6 +2753,7 @@ async function handleAction(action, el, e) {
       } catch (e) { toast(e.message || '启动同步失败', 'err'); }
       break;
     }
+    case 'presets-audit': await watchPresetAudit(); break;
     case 'save-dm-block': await saveDanmakuBlockWords(); break;
     case 'save-dm-dandan': await saveDanmakuCredentials(); break;
     case 'clear-dm-dandan': await clearDanmakuCredentials(); break;
@@ -3301,6 +3439,7 @@ async function maybeCheckUpdate(manual = false) {
 // ---------- Boot ----------
 async function boot() {
   try {
+    initImageQueue();
     // First heartbeat tells the desktop shell the page really rendered.
     api.ping().catch(() => {});
     const data = await api.bootstrap();

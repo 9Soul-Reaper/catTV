@@ -707,6 +707,8 @@ func run(serve bool, addr, token string, debug bool) error {
 	// Pull the bundled VOD/live pack in the background on first launch or when
 	// the pack version changes; the UI polls /api/presets/status and refreshes.
 	mgr.AutoSyncPresets()
+	mgr.AutoAuditSources()
+	mgr.WarmConnections()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
