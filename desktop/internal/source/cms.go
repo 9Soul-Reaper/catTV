@@ -28,6 +28,13 @@ type CMS struct {
 	mu     sync.RWMutex
 	cats   []model.Category
 	catsAt time.Time
+
+	// Adult category ids/names discovered from the catalogue's own class list.
+	// Any row or detail that belongs to one of these categories is dropped
+	// even when its title contains no obvious keyword at all.
+	modMu        sync.RWMutex
+	adultCatIDs  map[string]bool
+	adultCatName map[string]bool
 }
 
 // NewCMS builds a CMS adapter from a persisted config.
@@ -103,23 +110,75 @@ func sliceOfMaps(v any) []map[string]any {
 	return out
 }
 
-func parseClassList(m map[string]any) []model.Category {
+func (c *CMS) parseClassList(m map[string]any) []model.Category {
 	arr := sliceOfMaps(m["class"])
 	if len(arr) == 0 {
 		if data, ok := m["data"].(map[string]any); ok {
 			arr = sliceOfMaps(data["class"])
 		}
 	}
-	out := make([]model.Category, 0, len(arr))
-	for _, c := range arr {
-		id := mapStr(c, "tid", "type_id", "id")
-		name := CleanText(mapStr(c, "name", "type_name"))
-		if id == "" || name == "" || IsAdultCategoryName(name) {
+	raw := make([]model.Category, 0, len(arr))
+	for _, c0 := range arr {
+		id := mapStr(c0, "tid", "type_id", "id")
+		name := CleanText(mapStr(c0, "name", "type_name"))
+		if id == "" || name == "" {
 			continue
 		}
-		out = append(out, model.Category{ID: id, Name: name, Type: mapStr(c, "type_pid", "pid")})
+		raw = append(raw, model.Category{ID: id, Name: name, Type: mapStr(c0, "type_pid", "pid")})
+	}
+	return c.filterCats(raw)
+}
+
+// filterCats keeps only safe categories for navigation and remembers the
+// adult ones so rows/detail belonging to them can be rejected by id or name.
+func (c *CMS) filterCats(raw []model.Category) []model.Category {
+	out := make([]model.Category, 0, len(raw))
+	for _, ct := range raw {
+		if ct.ID == "" || ct.Name == "" {
+			continue
+		}
+		if IsAdultCategoryName(ct.Name) {
+			if IsExplicitAdultCategory(ct.Name) {
+				c.markAdultCategory(ct.ID, ct.Name)
+			}
+			continue
+		}
+		out = append(out, ct)
 	}
 	return out
+}
+
+func (c *CMS) markAdultCategory(id, name string) {
+	c.modMu.Lock()
+	if c.adultCatIDs == nil {
+		c.adultCatIDs = map[string]bool{}
+		c.adultCatName = map[string]bool{}
+	}
+	if id != "" {
+		c.adultCatIDs[id] = true
+	}
+	if name != "" {
+		c.adultCatName[name] = true
+	}
+	c.modMu.Unlock()
+}
+
+func (c *CMS) isAdultCategoryRef(typeID, typeName string) bool {
+	c.modMu.RLock()
+	defer c.modMu.RUnlock()
+	if typeID != "" && c.adultCatIDs[typeID] {
+		return true
+	}
+	if typeName != "" && c.adultCatName[typeName] {
+		return true
+	}
+	return false
+}
+
+func (c *CMS) isAdultCatID(id string) bool {
+	c.modMu.RLock()
+	defer c.modMu.RUnlock()
+	return id != "" && c.adultCatIDs[id]
 }
 
 func parseListField(m map[string]any) []map[string]any {
@@ -152,12 +211,14 @@ func (c *CMS) itemFromMap(v map[string]any, base string) model.MediaItem {
 		orig = ""
 	}
 	typ := CleanText(mapStr(v, "type_name", "vod_class", "type"))
+	typeID := strings.TrimSpace(mapStr(v, "type_id", "tid", "vod_class_id"))
 	remarks := CleanText(mapStr(v, "vod_remarks", "note", "remarks", "vod_state"))
 	actors := CleanText(mapStr(v, "vod_actor", "actor"))
 	director := CleanText(mapStr(v, "vod_director", "director"))
 	// Drop adult listings, marketing reels and site notices before they can
-	// reach any screen.
-	if IsSpamItem(title) || IsJunkType(typ) || IsJunkType(remarks) || IsAdultContent(title, typ, remarks, actors, director) {
+	// reach any screen. Rows under a category the catalogue itself declares as
+	// adult are dropped by id as well, so keyword-free titles cannot slip in.
+	if IsSpamItem(title) || IsJunkType(typ) || IsJunkType(remarks) || IsAdultContent(title, typ, remarks, actors, director) || c.isAdultCategoryRef(typeID, typ) {
 		return model.MediaItem{}
 	}
 	pic := resolveRef(mapStr(v, "vod_pic", "pic", "cover", "poster"), base)
@@ -200,7 +261,7 @@ func (c *CMS) parseJSONItems(raw []byte, base string) ([]model.MediaItem, []mode
 			items = append(items, it)
 		}
 	}
-	return items, parseClassList(m), m, nil
+	return items, c.parseClassList(m), m, nil
 }
 
 // displayLineName hides internal CMS flags such as "jinyingyun" or "ffm3u8":
@@ -294,13 +355,24 @@ func listPlayPayloadUsable(v map[string]any, base string) bool {
 }
 
 func (c *CMS) detailFromMap(v map[string]any, base, id string) *model.Detail {
+	// Parse through the normal filtered path first: if the row is adult, junk
+	// or spam the whole detail is refused instead of falling back to raw data.
+	rawTitle := CleanText(mapStr(v, "vod_name", "name", "title"))
+	rawType := CleanText(mapStr(v, "type_name", "vod_class", "type"))
+	rawTypeID := strings.TrimSpace(mapStr(v, "type_id", "tid", "vod_class_id"))
+	rawRemarks := CleanText(mapStr(v, "vod_remarks", "note", "remarks", "vod_state"))
+	rawActors := CleanText(mapStr(v, "vod_actor", "actor"))
+	rawDirector := CleanText(mapStr(v, "vod_director", "director"))
+	if IsSpamItem(rawTitle) || IsJunkType(rawType) || IsJunkType(rawRemarks) || IsAdultContent(rawTitle, rawType, rawRemarks, rawActors, rawDirector) || c.isAdultCategoryRef(rawTypeID, rawType) {
+		return nil
+	}
 	it := c.itemFromMap(v, base)
 	if it.VodID == "" {
 		it.ID = c.cfg.Key + ":" + id
 		it.VodID = id
 		it.Source = c.cfg.Key
 		it.SourceName = c.cfg.Name
-		it.Title = mapStr(v, "vod_name", "name", "title")
+		it.Title = rawTitle
 	}
 	lines := parsePlayURLs(mapStr(v, "vod_play_from", "play_from"), mapStr(v, "vod_play_url", "play_url"), base)
 	// Some endpoints keep episodes inside a "vod_url" / "url" field.
@@ -312,6 +384,22 @@ func (c *CMS) detailFromMap(v map[string]any, base, id string) *model.Detail {
 	d := &model.Detail{MediaItem: it, Lines: lines}
 	if len(d.Description) == 0 {
 		d.Description = stripHTML(mapStr(v, "vod_blurb", "vod_content", "des"))
+	}
+	return c.safeDetail(d)
+}
+
+// safeDetail is the last gate before a detail leaves the adapter: cached,
+// fallback and freshly parsed details all pass through it.
+func (c *CMS) safeDetail(d *model.Detail) *model.Detail {
+	if d == nil {
+		return nil
+	}
+	if strings.TrimSpace(d.Title) == "" {
+		return nil
+	}
+	if IsSpamItem(d.Title) || IsJunkType(d.Type) || IsJunkType(d.Remarks) ||
+		IsAdultContent(d.Title, d.Type, d.Remarks, d.Actors, d.Director) || c.isAdultCategoryRef("", d.Type) {
+		return nil
 	}
 	return d
 }
@@ -366,7 +454,7 @@ func (c *CMS) parseXMLItems(raw []byte, base string) ([]model.MediaItem, []model
 			continue
 		}
 		// Same hygiene as JSON rows: no adult listings, promos or micro-dramas.
-		if IsSpamItem(name) || IsJunkType(typ) || IsJunkType(note) || IsAdultContent(name, typ, note, actors, director) {
+		if IsSpamItem(name) || IsJunkType(typ) || IsJunkType(note) || IsAdultContent(name, typ, note, actors, director) || c.isAdultCategoryRef("", typ) {
 			continue
 		}
 		// XML list rows sometimes carry an empty play_url ("$$$"); drop them
@@ -394,13 +482,13 @@ func (c *CMS) parseXMLItems(raw []byte, base string) ([]model.MediaItem, []model
 			Ref:         originOf(base),
 		})
 	}
-	cats := make([]model.Category, 0, len(doc.Class))
+	rawCats := make([]model.Category, 0, len(doc.Class))
 	for _, cl := range doc.Class {
 		if strings.TrimSpace(cl.ID) != "" && strings.TrimSpace(cl.Name) != "" {
-			cats = append(cats, model.Category{ID: strings.TrimSpace(cl.ID), Name: strings.TrimSpace(cl.Name)})
+			rawCats = append(rawCats, model.Category{ID: strings.TrimSpace(cl.ID), Name: CleanText(cl.Name)})
 		}
 	}
-	return items, cats, &doc, nil
+	return items, c.filterCats(rawCats), &doc, nil
 }
 
 func (c *CMS) detailFromXML(doc *xmlCMS, base, id string) *model.Detail {
@@ -425,15 +513,24 @@ func (c *CMS) detailFromXML(doc *xmlCMS, base, id string) *model.Detail {
 		} else if v.PlayURL != "" {
 			lines = parsePlayURLs(v.PlayFrom, v.PlayURL, base)
 		}
+		title := CleanText(v.Name)
+		typ := CleanText(v.Type)
+		note := CleanText(v.Note)
+		actors := CleanText(v.Actor)
+		director := CleanText(v.Director)
+		if IsSpamItem(title) || IsJunkType(typ) || IsJunkType(note) ||
+			IsAdultContent(title, typ, note, actors, director) || c.isAdultCategoryRef("", typ) {
+			return nil
+		}
 		it := model.MediaItem{
 			ID: c.cfg.Key + ":" + id, Source: c.cfg.Key, SourceName: c.cfg.Name, VodID: id,
-			Title: strings.TrimSpace(v.Name), Year: strings.TrimSpace(v.Year), Type: strings.TrimSpace(v.Type),
-			Area: strings.TrimSpace(v.Area), Lang: strings.TrimSpace(v.Lang), Remarks: strings.TrimSpace(v.Note),
-			Poster: resolveRef(strings.TrimSpace(v.Pic), base), Description: stripHTML(v.Des),
-			Score: strings.TrimSpace(v.Score), Actors: strings.TrimSpace(v.Actor), Director: strings.TrimSpace(v.Director),
+			Title: title, Year: strings.TrimSpace(v.Year), Type: typ,
+			Area: CleanText(v.Area), Lang: CleanText(v.Lang), Remarks: note,
+			Poster: resolveRef(strings.TrimSpace(v.Pic), base), Description: CleanDescription(stripHTML(v.Des)),
+			Score: strings.TrimSpace(v.Score), Actors: actors, Director: director,
 			UpdatedAt: strings.TrimSpace(v.Last), Ref: originOf(base),
 		}
-		return &model.Detail{MediaItem: it, Lines: lines}
+		return c.safeDetail(&model.Detail{MediaItem: it, Lines: lines})
 	}
 	return nil
 }
@@ -540,6 +637,9 @@ func (c *CMS) Browse(ctx context.Context, category, page string) (model.BrowseRe
 		page = "1"
 	}
 	cats := c.ensureCats(ctx)
+	if c.isAdultCatID(category) {
+		return model.BrowseResult{}, errors.New("该分类已被安全过滤")
+	}
 	params := map[string]string{"ac": "videolist", "pg": page}
 	if category != "" && category != "latest" {
 		params["t"] = category
@@ -711,7 +811,7 @@ func (c *CMS) SearchAudit(ctx context.Context, q string) ([]model.MediaItem, Sea
 				items = append(items, it)
 			}
 		}
-		cats = parseClassList(m)
+		cats = c.parseClassList(m)
 	}
 	c.rememberCats(cats)
 	items = dedupeItems(items)
@@ -796,6 +896,8 @@ func (c *CMS) Detail(ctx context.Context, id string) (*model.Detail, error) {
 				if d := c.detailFromXML(doc, base, id); d != nil {
 					return d, nil
 				}
+				lastErr = errors.New("该内容已被安全过滤")
+				continue
 			}
 			lastErr = err
 			if lastErr == nil {
@@ -814,6 +916,10 @@ func (c *CMS) Detail(ctx context.Context, id string) (*model.Detail, error) {
 				}
 			}
 			d := c.detailFromMap(chosen, base, id)
+			if d == nil {
+				lastErr = errors.New("该内容已被安全过滤")
+				continue
+			}
 			// Some CMS detail payloads omit episodes and only expose them via list.
 			if len(d.Lines) == 0 {
 				for _, it := range items {
@@ -830,6 +936,8 @@ func (c *CMS) Detail(ctx context.Context, id string) (*model.Detail, error) {
 			if d := c.detailFromXML(&xdoc, base, id); d != nil {
 				return d, nil
 			}
+			lastErr = errors.New("该内容已被安全过滤")
+			continue
 		}
 		lastErr = errors.New("详情数据为空")
 	}
@@ -837,6 +945,148 @@ func (c *CMS) Detail(ctx context.Context, id string) (*model.Detail, error) {
 		lastErr = errors.New("无法获取详情")
 	}
 	return nil, lastErr
+}
+
+// CatalogAudit summarises what a catalogue advertises on its own pages: how
+// many adult/explicit categories it declares, plus adult and ad-heavy rows in
+// its latest uploads. Source sync uses it to decline dirty catalogues even
+// when a search for a mainstream show happens to return clean rows.
+type CatalogAudit struct {
+	OK        bool
+	Raw       int
+	Adult     int
+	Ads       int
+	AdultCats []string
+}
+
+func parseRawClasses(raw []byte, format string) []model.Category {
+	if format == "xml" {
+		var doc struct {
+			Class []struct {
+				ID   string `xml:"id,attr"`
+				Name string `xml:",chardata"`
+			} `xml:"class>ty"`
+		}
+		if xml.Unmarshal(raw, &doc) == nil {
+			out := make([]model.Category, 0, len(doc.Class))
+			for _, cl := range doc.Class {
+				id := strings.TrimSpace(cl.ID)
+				name := CleanText(cl.Name)
+				if id != "" && name != "" {
+					out = append(out, model.Category{ID: id, Name: name})
+				}
+			}
+			return out
+		}
+	}
+	m, err := decodeFlexMap(raw)
+	if err != nil {
+		return nil
+	}
+	arr := sliceOfMaps(m["class"])
+	if len(arr) == 0 {
+		if data, ok := m["data"].(map[string]any); ok {
+			arr = sliceOfMaps(data["class"])
+		}
+	}
+	out := make([]model.Category, 0, len(arr))
+	for _, c0 := range arr {
+		id := mapStr(c0, "tid", "type_id", "id")
+		name := CleanText(mapStr(c0, "name", "type_name"))
+		if id != "" && name != "" {
+			out = append(out, model.Category{ID: id, Name: name})
+		}
+	}
+	return out
+}
+
+// adLikeRaw reports whether raw (uncleaned) fields carry promo noise.
+func adLikeRaw(title, remarks, desc string) bool {
+	blob := title + " " + remarks + " " + desc
+	if adJunkRe.MatchString(blob) {
+		return true
+	}
+	for _, kw := range []string{"请勿相信", "最新地址", "永久地址", "发布页", "免费看片", "看片神器", "加群", "公众号", "QQ群", "扫码", "下载APP"} {
+		if strings.Contains(blob, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *CMS) countRawAudit(raw []byte, base string, out *CatalogAudit) {
+	adultType := func(typ, typeID string) bool {
+		return c.isAdultCategoryRef(typeID, typ)
+	}
+	if detectFormat(c.format, raw) == "xml" {
+		var doc xmlCMS
+		if xml.Unmarshal(raw, &doc) != nil {
+			return
+		}
+		for _, v := range doc.List {
+			t := CleanText(v.Name)
+			if t == "" {
+				continue
+			}
+			out.Raw++
+			typ, note := CleanText(v.Type), CleanText(v.Note)
+			if IsAdultContent(t, typ, note, CleanText(v.Actor), CleanText(v.Director)) || adultType(typ, "") {
+				out.Adult++
+			}
+			if adLikeRaw(v.Name, v.Note, v.Des) {
+				out.Ads++
+			}
+		}
+		return
+	}
+	m, err := decodeFlexMap(raw)
+	if err != nil {
+		return
+	}
+	for _, v := range parseListField(m) {
+		t := CleanText(mapStr(v, "vod_name", "name", "title"))
+		if t == "" {
+			continue
+		}
+		out.Raw++
+		typ := CleanText(mapStr(v, "type_name", "vod_class", "type"))
+		typeID := strings.TrimSpace(mapStr(v, "type_id", "tid", "vod_class_id"))
+		note := CleanText(mapStr(v, "vod_remarks", "note", "remarks", "vod_state"))
+		if IsAdultContent(t, typ, note, CleanText(mapStr(v, "vod_actor", "actor")), CleanText(mapStr(v, "vod_director", "director"))) || adultType(typ, typeID) {
+			out.Adult++
+		}
+		if adLikeRaw(mapStr(v, "vod_name", "name", "title"), mapStr(v, "vod_remarks", "note", "remarks"), mapStr(v, "vod_content", "vod_blurb", "des", "description")) {
+			out.Ads++
+		}
+	}
+	_ = base
+}
+
+// AuditCatalog inspects the catalogue's own class list and latest uploads.
+func (c *CMS) AuditCatalog(ctx context.Context) CatalogAudit {
+	var out CatalogAudit
+	lctx, lcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer lcancel()
+	if raw, _, _, err := c.get(lctx, map[string]string{"ac": "list"}); err == nil {
+		out.OK = true
+		seen := map[string]bool{}
+		for _, ct := range parseRawClasses(raw, detectFormat(c.format, raw)) {
+			if IsExplicitAdultCategory(ct.Name) {
+				c.markAdultCategory(ct.ID, ct.Name)
+				if !seen[ct.Name] {
+					seen[ct.Name] = true
+					out.AdultCats = append(out.AdultCats, ct.Name)
+				}
+			}
+		}
+	}
+	vctx, vcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer vcancel()
+	if raw, _, base, err := c.get(vctx, map[string]string{"ac": "videolist", "pg": "1"}); err == nil {
+		out.OK = true
+		c.countRawAudit(raw, base, &out)
+	}
+	return out
 }
 
 // TestConnectivity runs a cheap list request and returns measured latency.

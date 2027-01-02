@@ -171,7 +171,7 @@ public class SourceEngine {
             String actors = ContentFilter.clean(pick(v, "vod_actor", "actor"));
             String director = ContentFilter.clean(pick(v, "vod_director", "director"));
             if (ContentFilter.isSpam(title) || ContentFilter.isJunkType(type) || ContentFilter.isJunkType(remarks)
-                    || ContentFilter.isAdult(title, type, remarks, actors, director)) return null;
+                    || ContentFilter.isAdult(title, type, remarks, actors, director) || ContentFilter.isAdultType(type)) return null;
             JSONObject it = new JSONObject();
             it.put("id", key + ":" + vodId);
             it.put("source", key);
@@ -205,8 +205,8 @@ public class SourceEngine {
             JSONObject c = arr.optJSONObject(i);
             if (c == null) continue;
             String id = pick(c, "tid", "type_id", "id");
-            String name = pick(c, "name", "type_name");
-            if (id.isEmpty() || name.isEmpty()) continue;
+            String name = ContentFilter.clean(pick(c, "name", "type_name"));
+            if (id.isEmpty() || name.isEmpty() || ContentFilter.isAdultCategory(name)) continue;
             try { JSONObject o = new JSONObject(); o.put("id", id); o.put("name", name); out.put(o); } catch (Exception ignored) {}
         }
         return out;
@@ -282,19 +282,26 @@ public class SourceEngine {
         Matcher vm = Pattern.compile("<video>([\\s\\S]*?)</video>", Pattern.CASE_INSENSITIVE).matcher(text);
         while (vm.find()) {
             String b = vm.group(1);
-            String id = xmlValue(b, "id"); String name = xmlValue(b, "name");
+            String id = xmlValue(b, "id");
+            String name = ContentFilter.clean(xmlValue(b, "name"));
             if (id.isEmpty() || name.isEmpty()) continue;
+            String type = ContentFilter.clean(xmlValue(b, "type"));
+            String note = ContentFilter.clean(xmlValue(b, "note"));
+            String actors = ContentFilter.clean(xmlValue(b, "actor"));
+            String director = ContentFilter.clean(xmlValue(b, "director"));
+            if (ContentFilter.isSpam(name) || ContentFilter.isJunkType(type) || ContentFilter.isJunkType(note)
+                    || ContentFilter.isAdult(name, type, note, actors, director) || ContentFilter.isAdultType(type)) continue;
             String pu = xmlValue(b, "play_url");
             if (!pu.trim().isEmpty() && parsePlayLines(xmlValue(b, "play_from"), pu, base).length() == 0) continue;
             try {
                 JSONObject it = new JSONObject();
                 String key = JsonUtil.str(cfg, "key");
                 it.put("id", key + ":" + id); it.put("source", key); it.put("sourceName", JsonUtil.str(cfg, "name")); it.put("vodId", id);
-                it.put("title", name); it.put("year", xmlValue(b, "year")); it.put("type", xmlValue(b, "type"));
-                it.put("area", xmlValue(b, "area")); it.put("lang", xmlValue(b, "lang")); it.put("remarks", xmlValue(b, "note"));
+                it.put("title", name); it.put("year", xmlValue(b, "year")); it.put("type", type);
+                it.put("area", ContentFilter.clean(xmlValue(b, "area"))); it.put("lang", xmlValue(b, "lang")); it.put("remarks", note);
                 it.put("poster", resolveUrl(base, xmlValue(b, "pic")));
-                it.put("description", stripHtml(xmlValue(b, "des")));
-                it.put("score", xmlValue(b, "score")); it.put("actors", xmlValue(b, "actor")); it.put("director", xmlValue(b, "director"));
+                it.put("description", ContentFilter.cleanDesc(stripHtml(xmlValue(b, "des"))));
+                it.put("score", xmlValue(b, "score")); it.put("actors", actors); it.put("director", director);
                 it.put("updatedAt", xmlValue(b, "last"));
                 String ref = JsonUtil.origin(base); if (!ref.isEmpty()) it.put("ref", ref);
                 p.items.put(it);
@@ -302,7 +309,9 @@ public class SourceEngine {
         }
         Matcher cm = Pattern.compile("<ty\\b[^>]*\\bid=\"(\\d+)\"[^>]*>([\\s\\S]*?)</ty>", Pattern.CASE_INSENSITIVE).matcher(text);
         while (cm.find()) {
-            try { JSONObject o = new JSONObject(); o.put("id", cm.group(1)); o.put("name", stripHtml(cm.group(2))); p.cats.put(o); } catch (Exception ignored) {}
+            String cname = ContentFilter.clean(stripHtml(cm.group(2)));
+            if (cname.isEmpty() || ContentFilter.isAdultCategory(cname)) continue;
+            try { JSONObject o = new JSONObject(); o.put("id", cm.group(1)); o.put("name", cname); p.cats.put(o); } catch (Exception ignored) {}
         }
         return p;
     }
@@ -370,26 +379,27 @@ public class SourceEngine {
     }
 
     private JSONObject buildDetail(JSONObject v, JSONObject cfg, String base, String id) {
+        // itemFromMap already rejects adult/spam/junk rows; if it returned null
+        // the whole detail is refused instead of falling back to raw values.
         JSONObject it = itemFromMap(v, cfg, base);
-        if (it == null) it = new JSONObject();
+        if (it == null) return null;
         String key = JsonUtil.str(cfg, "key");
         try {
             if (JsonUtil.str(it, "vodId").isEmpty()) {
                 it.put("id", key + ":" + id); it.put("source", key); it.put("sourceName", JsonUtil.str(cfg, "name")); it.put("vodId", id);
-                it.put("title", pick(v, "vod_name", "name", "title"));
             }
             String from = pick(v, "vod_play_from", "play_from");
             String urls = pick(v, "vod_play_url", "play_url");
             JSONArray lines = parsePlayLines(from, urls, base);
             it.put("lines", lines);
-            if (JsonUtil.str(it, "description").isEmpty()) it.put("description", stripHtml(pick(v, "vod_blurb", "vod_content", "des")));
+            if (JsonUtil.str(it, "description").isEmpty()) it.put("description", ContentFilter.cleanDesc(stripHtml(pick(v, "vod_blurb", "vod_content", "des"))));
         } catch (Exception ignored) {}
         return it;
     }
 
     private JSONArray cmsHome(JSONObject cfg) throws Exception {
         Map<String, String> q = new LinkedHashMap<>(); q.put("ac", "videolist"); q.put("pg", "1");
-        FetchResult fr = cmsFetch(cfg, q, 4000, 6500);
+        FetchResult fr = cmsFetch(cfg, q, 3500, 5000);
         Parsed p = looksXml(cfg, fr.body) ? parseXmlList(cfg, fr.body, fr.finalUrl) : parseJsonList(cfg, fr.body, fr.finalUrl);
         JSONArray items = dedupeItems(p.items);
         if (items.length() == 0) throw new IOException("源未返回任何内容");
@@ -437,7 +447,7 @@ public class SourceEngine {
                 }
             });
         }
-        long deadline = start + 3600;
+        long deadline = start + 1000;
         for (int i = 0; i < waitN; i++) {
             long left = deadline - System.currentTimeMillis();
             if (left <= 0) break;
@@ -625,7 +635,10 @@ public class SourceEngine {
                             urls = u.toString(); if (from.isEmpty()) from = f.toString();
                         }
                         v.put("vod_play_from", from); v.put("vod_play_url", urls);
-                        return buildDetail(v, cfg, fr.finalUrl, vodId);
+                        JSONObject d = buildDetail(v, cfg, fr.finalUrl, vodId);
+                        if (d != null) return d;
+                        last = new IOException("该内容已被安全过滤");
+                        continue;
                     }
                 } else {
                     Parsed p = parseJsonList(cfg, fr.body, fr.finalUrl);
@@ -643,7 +656,11 @@ public class SourceEngine {
                             }
                         }
                     }
-                    if (chosen != null) return buildDetail(chosen, cfg, fr.finalUrl, vodId);
+                    if (chosen != null) {
+                        JSONObject d = buildDetail(chosen, cfg, fr.finalUrl, vodId);
+                        if (d != null) return d;
+                        last = new IOException("该内容已被安全过滤");
+                    }
                 }
             } catch (Exception e) { last = e; }
         }
@@ -937,7 +954,7 @@ public class SourceEngine {
             });
         }
         JSONArray all = new JSONArray();
-        long deadline = start + 4800;
+        long deadline = start + 3000;
         for (int i = 0; i < n; i++) {
             long left = deadline - System.currentTimeMillis();
             if (left <= 0) break;
@@ -948,8 +965,7 @@ public class SourceEngine {
                 if (got != null) for (int j = 0; j < got.length(); j++) all.put(got.opt(j));
             } catch (Exception e) { break; }
         }
-        // Normalize group names, drop promo groups, dedupe by name+group, rank recognizable groups first.
-        Pattern junk = Pattern.compile("(?i)关注.*公众号|码点|干货|推广|广告|福利|加群|代理|招商|春晚|更新时间|测试频道");
+        // Normalize group names, drop adult/promo groups and channels, dedupe by name+group, rank recognizable groups first.
         Map<String, JSONObject> seenCh = new LinkedHashMap<>();
         java.util.Set<String> seenUrl = new java.util.HashSet<>();
         for (int i = 0; i < all.length(); i++) {
@@ -959,7 +975,7 @@ public class SourceEngine {
             if (g.isEmpty() || "undefined".equalsIgnoreCase(g)) g = "其他";
             if ("zonghe".equalsIgnoreCase(g) || "general".equalsIgnoreCase(g)) g = "综合";
             String name = JsonUtil.str(c, "name");
-            if (junk.matcher(g).find() || junk.matcher(name).find()) continue;
+            if (ContentFilter.isAdultLive(name, g) || ContentFilter.isJunkLive(name, g)) continue;
             String url = JsonUtil.str(c, "url");
             String nameKey = canonicalChannelName(name);
             String urlKey = nameKey + "|" + url.trim().toLowerCase();
@@ -1743,11 +1759,85 @@ public class SourceEngine {
     }
 
     /** Real search probe used by PresetSync to curate the built-in source set. */
+    /**
+     * Raw catalogue audit: adult category names declared by the class list and
+     * adult/ad rows among the latest uploads. Filters keep the UI clean; the
+     * audit lets the sync step decline catalogues that are adult or ad-heavy.
+     */
+    public JSONObject catalogAudit(JSONObject cfg) {
+        JSONObject res = new JSONObject();
+        JSONArray adultCats = new JSONArray();
+        boolean ok = false;
+        int raw = 0, adult = 0, ads = 0;
+        try {
+            Map<String, String> q = new LinkedHashMap<>(); q.put("ac", "list");
+            FetchResult fr = cmsFetch(cfg, q, 3500, 5000);
+            ok = true;
+            String text = new String(fr.body, StandardCharsets.UTF_8);
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            if (looksXml(cfg, fr.body)) {
+                Matcher cm = Pattern.compile("<ty\\b[^>]*>([\\s\\S]*?)</ty>", Pattern.CASE_INSENSITIVE).matcher(text);
+                while (cm.find()) {
+                    String n = ContentFilter.clean(stripHtml(cm.group(1)));
+                    if (!n.isEmpty() && ContentFilter.isExplicitAdultCategory(n) && seen.add(n)) adultCats.put(n);
+                }
+            } else {
+                JSONObject root = new JSONObject(text);
+                JSONArray cls = root.optJSONArray("class");
+                JSONObject data = root.optJSONObject("data");
+                if (cls == null && data != null) cls = data.optJSONArray("class");
+                if (cls != null) for (int i = 0; i < cls.length(); i++) {
+                    JSONObject c = cls.optJSONObject(i); if (c == null) continue;
+                    String n = ContentFilter.clean(pick(c, "name", "type_name"));
+                    if (!n.isEmpty() && ContentFilter.isExplicitAdultCategory(n) && seen.add(n)) adultCats.put(n);
+                }
+            }
+        } catch (Exception ignored) {}
+        try {
+            Map<String, String> q = new LinkedHashMap<>(); q.put("ac", "videolist"); q.put("pg", "1");
+            FetchResult fr = cmsFetch(cfg, q, 3500, 5000);
+            ok = true;
+            String text = new String(fr.body, StandardCharsets.UTF_8);
+            if (looksXml(cfg, fr.body)) {
+                Matcher vm = Pattern.compile("<video>([\\s\\S]*?)</video>", Pattern.CASE_INSENSITIVE).matcher(text);
+                while (vm.find()) {
+                    String b = vm.group(1);
+                    String t = xmlValue(b, "name"); if (t.trim().isEmpty()) continue;
+                    raw++;
+                    String typ = xmlValue(b, "type"), note = xmlValue(b, "note");
+                    if (ContentFilter.isAdult(t, typ, note, xmlValue(b, "actor"), xmlValue(b, "director"))
+                            || ContentFilter.isAdultType(typ)) adult++;
+                    if (ContentFilter.hasAdRaw(t, note, xmlValue(b, "des"))) ads++;
+                }
+            } else {
+                JSONObject root = new JSONObject(text);
+                JSONArray list = root.optJSONArray("list");
+                JSONObject data = root.optJSONObject("data");
+                if (list == null && data != null) list = data.optJSONArray("list");
+                if (list == null && root.opt("data") instanceof JSONArray) list = root.optJSONArray("data");
+                if (list != null) for (int i = 0; i < list.length(); i++) {
+                    JSONObject v = list.optJSONObject(i); if (v == null) continue;
+                    String t = pick(v, "vod_name", "name", "title"); if (t.trim().isEmpty()) continue;
+                    raw++;
+                    String typ = pick(v, "type_name", "vod_class", "type"), note = pick(v, "vod_remarks", "note", "remarks", "vod_state");
+                    if (ContentFilter.isAdult(t, typ, note, pick(v, "vod_actor", "actor"), pick(v, "vod_director", "director"))
+                            || ContentFilter.isAdultType(typ)) adult++;
+                    if (ContentFilter.hasAdRaw(t, note, pick(v, "vod_content", "vod_blurb", "des", "description"))) ads++;
+                }
+            }
+        } catch (Exception ignored) {}
+        try {
+            res.put("ok", ok); res.put("adultCats", adultCats);
+            res.put("raw", raw); res.put("adult", adult); res.put("ads", ads);
+        } catch (Exception ignored) {}
+        return res;
+    }
+
     public JSONObject searchProbe(JSONObject cfg, String q) {
         JSONObject res = new JSONObject();
         long t0 = System.currentTimeMillis();
         try {
-            JSONArray items = cmsSearch(cfg, q, 6000);
+            JSONArray items = cmsSearch(cfg, q, 5000);
             int n = items == null ? 0 : items.length();
             res.put("ok", true);
             res.put("items", n);

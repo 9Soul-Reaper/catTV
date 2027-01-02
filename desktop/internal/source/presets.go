@@ -18,7 +18,7 @@ import (
 
 // PresetVersion bumps whenever the bundled pack list or selection policy
 // changes, so existing installs refresh their curated sources on next launch.
-const PresetVersion = 7
+const PresetVersion = 9
 
 // maxPresetVOD is the number of curated on-demand sources kept enabled after
 // probing. The pool is much larger than the cap; only the fastest healthy
@@ -215,8 +215,10 @@ type vodCandidate struct {
 type vodProbe struct {
 	cand    vodCandidate
 	ok      bool
+	clean   bool // audited: no adult categories and virtually no adult rows
 	items   int
 	latency time.Duration
+	reason  string
 }
 
 // junkSourceName filters out obviously adult / promotional site labels.
@@ -277,6 +279,7 @@ func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 		err   error
 	}
 	results := make([]probeRes, len(probeQueries))
+	var audit CatalogAudit
 	var wg sync.WaitGroup
 	for i, q := range probeQueries {
 		wg.Add(1)
@@ -287,6 +290,7 @@ func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 		}(i, q)
 	}
 	wg.Wait()
+	out.latency = time.Since(start)
 
 	var anchor *model.MediaItem
 	for i, q := range probeQueries {
@@ -296,6 +300,7 @@ func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 			// by then the catalogue already proved it respects the query.
 			if i == 0 {
 				log.Printf("preset probe %s: search %q failed: %v", c.name, q, r.err)
+				out.reason = "搜索失败"
 				return out
 			}
 			log.Printf("preset probe %s: secondary search %q skipped: %v", c.name, q, r.err)
@@ -306,6 +311,7 @@ func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 			// mega-hit (probe 1) must be found somewhere.
 			if i == 0 {
 				log.Printf("preset probe %s: search %q returned nothing", c.name, q)
+				out.reason = "搜索无结果"
 				return out
 			}
 			continue
@@ -314,14 +320,16 @@ func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 		// otherwise the site ignores `wd` and just dumps its latest uploads.
 		if probeRelevance(r.items, q) < 1 {
 			log.Printf("preset probe %s: search %q ignored (raw=%d kept=%d)", c.name, q, r.stats.Raw, r.stats.Kept)
+			out.reason = "忽略搜索词"
 			return out
 		}
 		// Reject catalogues where a large share of the page is adult content:
 		// those "sources" are porn sites with a thin film skin. (Short-form
 		// micro-dramas are filtered from results but do not disqualify a site —
 		// main-stream catalogues carry plenty of them too.)
-		if r.stats.Raw >= 5 && r.stats.Adult*100 > r.stats.Raw*35 {
+		if r.stats.Raw >= 5 && r.stats.Adult*100 > r.stats.Raw*15 {
 			log.Printf("preset probe %s: adult ratio too high for %q (raw=%d adult=%d)", c.name, q, r.stats.Raw, r.stats.Adult)
+			out.reason = "成人内容占比过高"
 			return out
 		}
 		if anchor == nil {
@@ -334,17 +342,46 @@ func (m *Manager) probeCandidate(ctx context.Context, c vodCandidate) vodProbe {
 		}
 	}
 	if anchor == nil {
+		out.reason = "缺少匹配条目"
 		return out
 	}
-	out.latency = time.Since(start)
+	// Catalogue audit runs only for sites that passed both searches, one at a
+	// time inside the candidate: it adds two small requests without competing
+	// with the searches for bandwidth (which used to time out slow networks).
+	{
+		actx, acancel := context.WithTimeout(ctx, 12*time.Second)
+		audit = ad.AuditCatalog(actx)
+		acancel()
+		if audit.OK {
+			if len(audit.AdultCats) > 0 {
+				log.Printf("preset probe %s: adult categories listed: %s", c.name, strings.Join(audit.AdultCats, "、"))
+			}
+			if audit.Raw >= 4 && audit.Adult*100 > audit.Raw*15 {
+				log.Printf("preset probe %s: latest list adult ratio too high (raw=%d adult=%d)", c.name, audit.Raw, audit.Adult)
+				out.reason = "最新列表成人内容过多"
+				return out
+			}
+			if audit.Raw >= 6 && audit.Ads*100 > audit.Raw*45 {
+				log.Printf("preset probe %s: latest list ad-heavy (raw=%d ads=%d)", c.name, audit.Raw, audit.Ads)
+				out.reason = "广告标题过多"
+				return out
+			}
+		}
+		// "Clean" means the latest uploads are almost free of adult rows and
+		// ads. Nearly every public catalogue carries an 伦理片 section, but the
+		// adapter hides those categories and rejects their rows by class id, so
+		// a site is not downgraded merely for having one.
+		out.clean = audit.OK && audit.Raw >= 4 && audit.Adult*100 <= audit.Raw*3 && audit.Ads*100 <= audit.Raw*15
+	}
 	// A "resource" that only points at streaming-site web pages (iqiyi.com,
 	// youku.com …) cannot be played by the player. Check the matched title's
 	// detail and insist on at least one direct m3u8/mp4 stream.
-	dctx, dcancel := context.WithTimeout(ctx, 7*time.Second)
+	dctx, dcancel := context.WithTimeout(ctx, 6*time.Second)
 	d, derr := ad.Detail(dctx, anchor.VodID)
 	dcancel()
 	if derr != nil || d == nil || !hasDirectStream(d) {
 		log.Printf("preset probe %s: detail %s not playable (err=%v)", c.name, anchor.VodID, derr)
+		out.reason = "无可播直链"
 		return out
 	}
 	out.ok = true
@@ -459,6 +496,9 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 		if a.ok != b.ok {
 			return a.ok
 		}
+		if a.ok && a.clean != b.clean {
+			return a.clean
+		}
 		if (a.items > 0) != (b.items > 0) {
 			return a.items > 0
 		}
@@ -472,53 +512,124 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 	var picked, backup []pickedVod
 	usedHost := map[string]bool{}
 	usedGroup := map[string]bool{}
-	reachable := 0
+	reachable, cleanOK, taintedUsed := 0, 0, 0
+	rejAdult, rejAds := 0, 0
 	for _, p := range probes {
 		if p.ok {
 			reachable++
+			if p.clean {
+				cleanOK++
+			}
+		} else {
+			if strings.Contains(p.reason, "成人") {
+				rejAdult++
+			} else if strings.Contains(p.reason, "广告") {
+				rejAds++
+			}
 		}
-		if !p.ok {
-			continue
-		}
+	}
+	// Keep host+group uniqueness and only enable "clean" (fully audited, no
+	// adult category) sources unless too few clean ones survive the network
+	// test — then audited mixed sources fill in, still filtered row by row.
+	take := func(p vodProbe, dst *[]pickedVod, capN int) bool {
 		u, err := url.Parse(p.cand.api)
 		if err != nil {
-			continue
+			return false
 		}
 		host := strings.ToLower(u.Hostname())
 		if usedHost[host] {
-			continue
+			return false
 		}
 		group := p.cand.group
 		if group == "" {
 			group = host
 		}
 		if usedGroup[group] {
-			continue
+			return false
+		}
+		if len(*dst) >= capN {
+			return false
 		}
 		usedHost[host] = true
 		usedGroup[group] = true
-		if len(picked) < maxPresetVOD {
-			picked = append(picked, pickedVod{cand: p.cand, latency: p.latency})
-		} else if len(backup) < maxBackupVOD {
-			backup = append(backup, pickedVod{cand: p.cand, latency: p.latency})
+		*dst = append(*dst, pickedVod{cand: p.cand, latency: p.latency})
+		return true
+	}
+	for _, p := range probes {
+		if p.ok && p.clean {
+			take(p, &picked, maxPresetVOD)
+		}
+	}
+	if len(picked) < 6 {
+		// Fallback tier: mixed catalogues with adult sections are still data-
+		// filtered (adult classes/rows are rejected everywhere), but they rank
+		// after clean catalogues and never fill more than the cap.
+		for _, p := range probes {
+			if p.ok && !p.clean && len(picked) < 10 {
+				if take(p, &picked, 10) {
+					taintedUsed++
+				}
+			}
+		}
+	}
+	for _, p := range probes {
+		if p.ok {
+			take(p, &backup, maxBackupVOD)
 		}
 	}
 	status.Skipped += len(candidates) - len(picked) - len(backup)
-
-	// Never wipe a working list just because this round found nothing.
-	if len(picked) == 0 {
-		status.State = "error"
-		status.LastError = "本轮没有实测通过的点播源，已保留现有片源，请稍后重试"
-		status.Details = append(status.Details, status.LastError)
-		_ = m.st.SavePreset(status)
-		return status, errors.New(status.LastError)
+	if rejAdult > 0 || rejAds > 0 || taintedUsed > 0 {
+		status.Details = append(status.Details, fmt.Sprintf("安全审计：%d 个候选因成人分类/成人条目被淘汰，%d 个因广告标题过多被淘汰，干净源 %d 个%s",
+			rejAdult, rejAds, cleanOK, map[bool]string{true: "", false: fmt.Sprintf("；干净源不足，已用 %d 个过滤型混合源补位", taintedUsed)}[taintedUsed == 0]))
 	}
+
+	// Network too slow/restricted for probes: enable a conservative static
+	// subset so a first-run home screen is never empty; the next sync
+	// replaces it with the measured winners.
+	fallbackVod := false
+	if len(picked) == 0 {
+		fh, fg := map[string]bool{}, map[string]bool{}
+		for _, c := range candidates {
+			u, err := url.Parse(c.api)
+			if err != nil {
+				continue
+			}
+			host := strings.ToLower(u.Hostname())
+			if host == "" || fh[host] {
+				continue
+			}
+			group := c.group
+			if group == "" {
+				group = host
+			}
+			if fg[group] {
+				continue
+			}
+			fh[host], fg[group] = true, true
+			picked = append(picked, pickedVod{cand: c})
+			if len(picked) >= 10 {
+				break
+			}
+		}
+		if len(picked) == 0 {
+			status.State = "error"
+			status.LastError = "没有可用的候选点播源"
+			status.Details = append(status.Details, status.LastError)
+			_ = m.st.SavePreset(status)
+			return status, errors.New(status.LastError)
+		}
+		fallbackVod = true
+		status.Details = append(status.Details, fmt.Sprintf("网络较慢或受限，本轮实测未全部返回，已先启用 %d 个候选片源", len(picked)))
+	}
+	_ = fallbackVod
 
 	// ---------- 3) live lists (in parallel, each bounded) ----------
 	type livePick struct {
 		name    string
 		url     string
 		chans   int
+		adult   int
+		junk    int
 		latency time.Duration
 	}
 	liveProbes := make([]livePick, len(presetLiveLists))
@@ -541,28 +652,67 @@ func (m *Manager) SyncPresets(ctx context.Context, force bool) (model.PresetSync
 				liveNotes[i] = fmt.Sprintf("直播列表 %s 拉取失败：%s", p.Name, errString(err))
 				return
 			}
-			n := len(ParseM3U(string(raw), ""))
-			if n < 20 {
-				liveNotes[i] = fmt.Sprintf("直播列表 %s 频道过少（%d），已跳过", p.Name, n)
+			chans := ParseM3U(string(raw), "")
+			n := len(chans)
+			wantKey := p.Name + ""
+			_ = wantKey
+			adultN, junkN := 0, 0
+			for _, ch := range chans {
+				if IsAdultLiveChannel(ch.Name, ch.Group) {
+					adultN++
+					continue
+				}
+				if IsJunkLiveChannel(ch.Name, ch.Group) {
+					junkN++
+				}
+			}
+			usable := n - adultN - junkN
+			if usable < 20 {
+				liveNotes[i] = fmt.Sprintf("直播列表 %s 可用频道过少（%d），已跳过", p.Name, usable)
 				return
 			}
-			liveProbes[i] = livePick{name: p.Name, url: normalizeAPI(p.URL), chans: n, latency: lat}
+			// Adult channels inside a public playlist mean the list itself is
+			// not family-safe: drop it outright when they are a noticeable share.
+			if adultN > 0 && (adultN > 10 || adultN*100 > n*3) {
+				liveNotes[i] = fmt.Sprintf("直播列表 %s 含 %d 个成人频道，已淘汰", p.Name, adultN)
+				return
+			}
+			if adultN > 0 {
+				liveNotes[i] = fmt.Sprintf("直播列表 %s 含 %d 个成人频道（已屏蔽）", p.Name, adultN)
+			}
+			if junkN > 0 && junkN*100 > n*15 {
+				liveNotes[i] = fmt.Sprintf("直播列表 %s 推广频道过多（%d/%d），已淘汰", p.Name, junkN, n)
+				return
+			}
+			liveProbes[i] = livePick{name: p.Name, url: normalizeAPI(p.URL), chans: usable, adult: adultN, junk: junkN, latency: lat}
 		}(i, p)
 	}
 	lwg.Wait()
-	var pickedLive []livePick
 	for i, lp := range liveProbes {
-		if lp.name == "" {
+		if lp.name == "" && liveNotes[i] != "" {
+			// Notes for rejected lists are reported first; accepted notes are
+			// appended when the list is picked below.
+			status.Details = append(status.Details, liveNotes[i])
+		}
+	}
+	var pickedLive []livePick
+	// Clean lists (zero adult channels) keep their declared priority and are
+	// always chosen first; lists with a couple of filtered adult channels are
+	// only used when the clean ones do not fill the five slots.
+	for pass := 0; pass < 2; pass++ {
+		for i, lp := range liveProbes {
+			if lp.name == "" || (lp.adult == 0) != (pass == 0) {
+				continue
+			}
+			if len(pickedLive) >= maxPresetLive {
+				status.Details = append(status.Details, fmt.Sprintf("直播列表「%s」可用（%d 频道），已超出 %d 个上限", lp.name, lp.chans, maxPresetLive))
+				continue
+			}
+			pickedLive = append(pickedLive, lp)
 			if liveNotes[i] != "" {
 				status.Details = append(status.Details, liveNotes[i])
 			}
-			continue
 		}
-		if len(pickedLive) >= maxPresetLive {
-			status.Details = append(status.Details, fmt.Sprintf("直播列表「%s」可用（%d 频道），已超出 %d 个上限", lp.name, lp.chans, maxPresetLive))
-			continue
-		}
-		pickedLive = append(pickedLive, lp)
 	}
 
 	// ---------- 4) assemble the new source list ----------

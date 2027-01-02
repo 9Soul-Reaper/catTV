@@ -3,6 +3,7 @@ package com.mujian.app;
 import android.app.Activity;
 import android.app.PictureInPictureParams;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -11,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.util.Rational;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.ConsoleMessage;
@@ -41,6 +43,8 @@ public class MainActivity extends Activity {
     private String startUrl = "";
     private volatile boolean playing = false;
     private volatile boolean inPip = false;
+    private int insetL = 0, insetT = 0, insetR = 0, insetB = 0;
+    private boolean playerFs = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -57,6 +61,28 @@ public class MainActivity extends Activity {
             getWindow().setStatusBarColor(Color.rgb(0x07, 0x08, 0x0A));
             getWindow().setNavigationBarColor(Color.rgb(0x07, 0x08, 0x0A));
         }
+        // Android 15 (targetSdk 35) forces edge-to-edge: without padding the
+        // page is drawn under the status-bar clock and the gesture bar, so
+        // the top search box and bottom nav got covered. Pad the root by the
+        // system-bar / cutout / IME insets to keep every button reachable.
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int l, t, r, b;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    android.graphics.Insets bars = insets.getInsets(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                    l = bars.left; t = bars.top; r = bars.right; b = bars.bottom;
+                } else {
+                    l = insets.getSystemWindowInsetLeft(); t = insets.getSystemWindowInsetTop();
+                    r = insets.getSystemWindowInsetRight(); b = insets.getSystemWindowInsetBottom();
+                }
+                insetL = l; insetT = t; insetR = r; insetB = b;
+                if (playerFs || customView != null) v.setPadding(0, 0, 0, 0);
+                else v.setPadding(l, t, r, b);
+                return insets;
+            }
+        });
         configureWebView();
         webView.addJavascriptInterface(new NativeBridge(), "CatTVNative");
 
@@ -81,7 +107,17 @@ public class MainActivity extends Activity {
             try {
                 long syncedAt = JsonUtil.l(store.preset(), "syncedAt", 0);
                 long presetVer = JsonUtil.l(store.preset(), "version", 0);
-                if ((syncedAt <= 0 || presetVer < PresetSync.VERSION) && !PresetSync.isRunning()) PresetSync.start(store, engine, false);
+                // Give the WebView first paint a head start before 30+ probe
+                // requests start competing for a phone's network.
+                if ((syncedAt <= 0 || presetVer < PresetSync.VERSION) && !PresetSync.isRunning()) {
+                    final Store fs = store;
+                    final SourceEngine fe = engine;
+                    webView.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (!PresetSync.isRunning()) PresetSync.start(fs, fe, false);
+                        }
+                    }, 900);
+                }
             } catch (Exception ignored) {}
         } catch (Exception e) {
             startUrl = "data:text/html;charset=utf-8," + Uri.encode(
@@ -108,6 +144,13 @@ public class MainActivity extends Activity {
         public void enterPip() {
             runOnUiThread(new Runnable() {
                 @Override public void run() { enterPipMode(); }
+            });
+        }
+
+        @JavascriptInterface
+        public void setFullscreen(final boolean on) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { applyPlayerFullscreen(on); }
             });
         }
 
@@ -211,7 +254,7 @@ public class MainActivity extends Activity {
                 root.addView(view, lp);
                 webView.setVisibility(View.GONE);
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-                hideSystemBars();
+                applyPlayerFullscreen(true);
             }
 
             @Override
@@ -221,7 +264,7 @@ public class MainActivity extends Activity {
                 customView = null;
                 webView.setVisibility(View.VISIBLE);
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-                showSystemBars();
+                applyPlayerFullscreen(false);
                 if (customViewCallback != null) {
                     try { customViewCallback.onCustomViewHidden(); } catch (Exception ignored) {}
                     customViewCallback = null;
@@ -245,6 +288,25 @@ public class MainActivity extends Activity {
             }
         };
         webView.setWebChromeClient(chromeClient);
+    }
+
+    /** Enter/leave landscape immersive player fullscreen (rotates the phone
+     *  even when the system auto-rotate lock is on). */
+    private void applyPlayerFullscreen(boolean on) {
+        if (on) {
+            playerFs = true;
+            try { setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE); } catch (Exception ignored) {}
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            root.setPadding(0, 0, 0, 0);
+            hideSystemBars();
+        } else {
+            if (!playerFs && customView == null) return;
+            playerFs = false;
+            try { setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR); } catch (Exception ignored) {}
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            showSystemBars();
+            root.setPadding(insetL, insetT, insetR, insetB);
+        }
     }
 
     private void hideSystemBars() {
@@ -283,6 +345,11 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (playerFs && customView == null) {
+            applyPlayerFullscreen(false);
+            if (webView != null) webView.evaluateJavascript("(function(){try{window.__catFsChanged&&window.__catFsChanged(false);}catch(e){}})()", null);
+            return;
+        }
         if (customView != null) {
             webView.evaluateJavascript("(function(){try{document.fullscreenElement&&document.exitFullscreen&&document.exitFullscreen();}catch(e){}})()", null);
             if (customViewCallback != null) {
@@ -300,6 +367,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (playerFs && customView == null && !isInPictureInPictureMode()) {
+            applyPlayerFullscreen(false);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode()) {
             // Keep the video playing while the activity lives inside the PiP window.
             super.onPause();

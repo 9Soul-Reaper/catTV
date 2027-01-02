@@ -8,7 +8,7 @@ import {
 import { api, imageURL, posterURL, backdropURL, playableURL } from './api.js';
 import { Player } from './player.js';
 
-const APP_VERSION = '1.0.5';
+const APP_VERSION = '1.0.6';
 const ACCENTS = ['cinnabar', 'pine', 'indigo', 'ochre'];
 const LANGS = [
   { id: 'zh-cn', label: '简体中文' },
@@ -748,6 +748,12 @@ function renderHomeView(preserveScroll = false) {
       if (enabledCms > 0) {
         // Sources exist but none answered: never tell the user to "add a source".
         html += `<div class="empty-state"><div class="empty-icon">${icon('film', 24)}</div><h3>片源这次没有返回内容</h3><p>已启用 ${enabledCms} 个点播源，但它们这次都没有响应（可能较慢或暂时不可用）。稍等片刻会自动重试，也可以手动刷新或去片源页检查。</p><div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center"><button class="btn btn-primary" data-action="home-refresh">${icon('refresh', 16)} 重新加载</button><button class="btn btn-ghost" data-action="nav" data-route="/sources">查看片源</button></div></div>`;
+      } else if (S.preset?.state === 'running') {
+        // First launch on a new device: sources are still being probed. Show
+        // progress instead of the "片单还是空的" empty state.
+        html += `<div class="empty-state"><div class="empty-icon is-spin">${icon('refresh', 24)}</div><h3>正在实测片源…</h3><p>首次启动会逐个检查内置片源能否正常搜到影片与播放直链，通常十几秒到一分钟。完成后首页内容会自动出现。</p></div>`;
+      } else if (S.preset?.state === 'error') {
+        html += `<div class="empty-state"><div class="empty-icon">${icon('alert', 24)}</div><h3>片源同步没有完成</h3><p>${esc(S.preset?.lastError || '网络较慢或暂时不可用，稍后重试即可。')}</p><div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center"><button class="btn btn-primary" data-action="presets-sync">${icon('refresh', 16)} 重新同步片源</button><button class="btn btn-ghost" data-action="nav" data-route="/sources">手动添加片源</button></div></div>`;
       } else {
         html += `<div class="empty-state"><div class="empty-icon">${icon('film', 24)}</div><h3>片单还是空的</h3><p>导入一个 Apple CMS 片源或 TVBox 配置，catTV会把它们汇总到首页。</p><button class="btn btn-primary" data-action="nav" data-route="/sources">${icon('plus', 16)} 去添加片源</button></div>`;
       }
@@ -836,7 +842,7 @@ function renderSearchIdle() {
   let html = `<div class="search-history-block">`;
   if (hist.length) {
     html += `<div>
-      <div class="history-block-title"><span>最近搜索</span><button class="section-link" data-action="clear-searches">清空记录</button></div>
+      <div class="history-block-title"><span>最近搜索</span><button class="section-link" data-action="clear-searches">清空搜索记录</button></div>
       <div class="chips-wrap" style="margin-top:10px">${hist.map(s => `<button class="chip" data-action="search-do" data-q="${esc(s)}">${icon('clock', 13)} ${esc(s)}</button>`).join('')}</div>
     </div>`;
   }
@@ -1493,7 +1499,7 @@ function renderLibraryView() {
           <button class="tab ${tab === 'history' ? 'is-active' : ''}" data-action="lib-tab" data-tab="history">继续观看 <em>${hist.length}</em></button>
           <button class="tab ${tab === 'favorites' ? 'is-active' : ''}" data-action="lib-tab" data-tab="favorites">我的收藏 <em>${favs.length}</em></button>
         </div>
-        ${tab === 'history' && hist.length ? `<button class="btn btn-ghost btn-sm" data-action="clear-history">${icon('trash', 14)} 清空记录</button>` : ''}
+        ${tab === 'history' && hist.length ? `<button class="btn btn-ghost btn-sm" data-action="clear-history">${icon('trash', 14)} 清空观看记录</button>` : ''}
       </div>
     </div>
     ${body}
@@ -1985,7 +1991,7 @@ function renderSettings() {
     <section class="settings-section">
       <div class="settings-title">${icon('database', 18)} 数据与关于</div>
       <div class="setting-row"><div><div class="setting-label">观看记录</div><div class="setting-desc">清空所有「继续观看」进度，收藏不受影响。</div></div>
-        <div class="setting-control"><button class="btn btn-ghost btn-sm" data-action="clear-history">清空记录</button></div></div>
+        <div class="setting-control"><button class="btn btn-ghost btn-sm" data-action="clear-history">清空观看记录</button></div></div>
       <div class="setting-row"><div><div class="setting-label">搜索历史</div><div class="setting-desc">清空搜索页的最近搜索词。</div></div>
         <div class="setting-control"><button class="btn btn-ghost btn-sm" data-action="clear-searches">清空搜索历史</button></div></div>
       <div class="setting-row"><div><div class="setting-label">数据目录</div><div class="setting-desc" style="word-break:break-all">${esc(S.dataDir || '—')}</div></div>
@@ -2335,7 +2341,7 @@ async function handleAction(action, el, e) {
     case 'lib-tab': S.libraryTab = ds.tab === 'favorites' ? 'favorites' : 'history'; renderLibraryView(); break;
     case 'check-update': await maybeCheckUpdate(true); break;
     case 'clear-history': {
-      const ok = await confirmDialog({ title: '清空观看记录？', text: '所有「继续观看」进度会被移除，收藏不会受影响。', okText: '清空记录', danger: true });
+      const ok = await confirmDialog({ title: '清空观看记录？', text: '所有「继续观看」进度会被移除，收藏不会受影响。', okText: '确认清空', danger: true });
       if (!ok) break;
       try {
         await api.clearHistory();
@@ -2358,6 +2364,7 @@ async function handleAction(action, el, e) {
         const res = await api.presetSync();
         S.preset = { ...(res?.status || S.preset || {}), state: 'running' };
         if (S.route.name === 'sources') paintPresetCard();
+        else if (S.route.name === 'home') renderHomeView(true);
         toast('正在实测精选片源与直播列表，失效的会自动淘汰…', 'info', 2400);
         watchPresetSync(true);
       } catch (e) { toast(e.message || '启动同步失败', 'err'); }

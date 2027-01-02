@@ -192,6 +192,7 @@ export function openModal({ title = '', body = '', footer = '', width = 480, dis
     </div>`;
   const prevFocus = document.activeElement;
   let closed = false;
+  const openedAt = performance.now();
   const close = () => {
     if (closed) return;
     closed = true;
@@ -203,7 +204,12 @@ export function openModal({ title = '', body = '', footer = '', width = 480, dis
     if (typeof onClose === 'function') { try { onClose(); } catch {} }
     if (prevFocus && prevFocus.isConnected && prevFocus.focus) { try { prevFocus.focus({ preventScroll: true }); } catch {} }
   };
-  wrap.addEventListener('mousedown', e => { if (e.target === wrap && dismissable) close(); });
+  wrap.addEventListener('mousedown', e => {
+    // A quick second click of a double-click on the trigger button lands on
+    // this backdrop the moment the dialog appears. Ignore clicks during the
+    // first 350ms so the dialog cannot be dismissed before it is seen.
+    if (e.target === wrap && dismissable && performance.now() - openedAt > 350) close();
+  });
   wrap.querySelector('[data-modal-close]')?.addEventListener('click', close);
   root.appendChild(wrap);
   modalStack.push(close);
@@ -244,7 +250,11 @@ export function confirmDialog({ title = '请确认', text = '', okText = '确定
     openModal({
       title,
       width: 420,
-      dismissable: true,
+      // Confirmation dialogs must be answered explicitly: clicking the dimmed
+      // backdrop used to cancel them, and a double-click on the trigger made
+      // the dialog vanish right after opening (the "clear history does
+      // nothing" report). Cancel via ×, Esc or the cancel button instead.
+      dismissable: false,
       body: `<div style="line-height:1.8;color:var(--ink-2)">${text}</div>`,
       footer: `<button class="btn btn-ghost btn-sm" data-cancel>${esc(cancelText)}</button>
                <button class="btn ${danger ? 'btn-danger' : 'btn-primary'} btn-sm" data-ok>${esc(okText)}</button>`,

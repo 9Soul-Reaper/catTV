@@ -182,6 +182,8 @@ export class Player {
     this.sub = this.emptySub();
     this.triedLines = new Set();
     this.nativeFs = false;
+    this.androidFs = false;
+    window.__catFsChanged = (on) => { this.androidFs = !!on; this.syncFsIcon(!!on); };
     this.isLive = !!(detail.isLive || detail.source === 'live');
     this._liveRetries = 0;
     this.closed = false;
@@ -246,6 +248,11 @@ export class Player {
     }
     this.locked = false;
     this.pipActive = false;
+    if (this.androidFs && window.CatTVNative && typeof window.CatTVNative.setFullscreen === 'function') {
+      try { window.CatTVNative.setFullscreen(false); } catch {}
+    }
+    this.androidFs = false;
+    try { delete window.__catFsChanged; } catch {}
     if (this.dm) { try { this.dm.destroy(); } catch {} this.dm = null; }
     this.destroyHls();
     this.destroySubtitle();
@@ -901,39 +908,44 @@ export class Player {
         enableWorker: true,
         lowLatencyMode: false,
         backBufferLength: 20,
-        maxBufferLength: 12,
-        maxMaxBufferLength: 24,
-        maxBufferSize: 16 * 1000 * 1000,
+        maxBufferLength: 16,
+        maxMaxBufferLength: 32,
+        maxBufferSize: 20 * 1000 * 1000,
         liveSyncDurationCount: 2,
-        liveMaxLatencyDurationCount: 8,
+        liveMaxLatencyDurationCount: 10,
         maxLiveSyncPlaybackRate: 1.25,
         capLevelToPlayerSize: true,
         testBandwidth: false,
         startLevel: 0,
+        startFragPrefetch: true,
         manifestLoadingTimeOut: 6000,
-        manifestLoadingMaxRetry: 1,
+        manifestLoadingMaxRetry: 2,
         levelLoadingTimeOut: 6000,
         levelLoadingMaxRetry: 2,
         fragLoadingTimeOut: 9000,
-        fragLoadingMaxRetry: 2,
+        fragLoadingMaxRetry: 3,
+        fragLoadingRetryDelay: 400,
       } : {
         enableWorker: true,
         lowLatencyMode: false,
         // Keep the MediaSource buffer tight: 30s back-buffer + 60s forward
         // buffer used to hold ~60-90 MB inside the renderer; a shorter window
         // cuts WebView2 memory without hurting smoothness.
-        backBufferLength: 15,
-        maxBufferLength: 20,
-        maxMaxBufferLength: 40,
-        maxBufferSize: 24 * 1000 * 1000,
+        backBufferLength: 20,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        maxBufferSize: 36 * 1000 * 1000,
         capLevelToPlayerSize: true,
         testBandwidth: false,
         startLevel: 0,
+        startFragPrefetch: true,
         manifestLoadingTimeOut: 8000,
-        manifestLoadingMaxRetry: 1,
+        manifestLoadingMaxRetry: 2,
         levelLoadingTimeOut: 8000,
+        levelLoadingMaxRetry: 2,
         fragLoadingTimeOut: 12000,
-        fragLoadingMaxRetry: 2,
+        fragLoadingMaxRetry: 4,
+        fragLoadingRetryDelay: 500,
       });
       this.hls = hls;
       this.hlsUrl = url;
@@ -1271,6 +1283,17 @@ export class Player {
 
   // ---------- fullscreen ----------
   async toggleFullscreen() {
+    // Android shell: rotate to landscape + immersive through the native bridge.
+    // A plain web fullscreen stayed portrait whenever the phone's auto-rotate
+    // lock was on, which made "全屏" look broken on phones.
+    if (document.documentElement.classList.contains('platform-android')
+      && window.CatTVNative && typeof window.CatTVNative.setFullscreen === 'function') {
+      this.androidFs = !this.androidFs;
+      try { window.CatTVNative.setFullscreen(!!this.androidFs); } catch {}
+      this.syncFsIcon(!!this.androidFs);
+      this.scheduleIdle();
+      return;
+    }
     try {
       const res = await api.window('fullscreen');
       if (res && res.ok) {

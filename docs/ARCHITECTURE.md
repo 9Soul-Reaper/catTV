@@ -347,3 +347,35 @@ WebView2 的鼠标捕获在浏览器进程，宿主线程 `ReleaseCapture()` 无
 - 兼容旧 WebView：`.hero:has(...)` 改为 JS 渲染的 `has-poster` class，`color-mix()` 增加 fallback 声明；
 - CI：Windows/Linux 任务新增 `go test ./...`，发布 job 用 `workflow_dispatch` 的 version 输入生成 tag/名称，artifact 名走 workflow 级 `VERSION` env；产物路径全部改为通配；
 - 新增 `internal/source` 测试（`IsAdultContent` / `IsJunkType` / `IsSpamItem` / `CleanText` / `GroupItemsForQuery` 相关性排序），CI 与本地 `go test ./...` 全绿。
+
+
+## 15. v1.0.6：分类级内容拦截、安卓适配、审计、启动与体积
+
+### 15.1 分类级拦截（Go + Android）
+- CMS 持有 `adultCatIDs/adultCatName`：解析 `ac=list` 返回的分类表时，`IsAdultCategoryName` 决定导航隐藏，`IsExplicitAdultCategory`（拒绝 预告/资讯/明星/花絮 等非正片标签）决定是否记入成人映射；
+- `itemFromMap`、`parseXMLItems`、`detailFromMap`、`detailFromXML`、`safeDetail` 全部核对 `type_id/type_name` 与成人映射；成人详情报错而非回退原始字段；`Browse` 拒绝成人分类 ID；
+- Android `parseXmlList` 补齐与 JSON 相同的 clean/spam/junkType/adult 过滤，分类表过滤成人项，`buildDetail` 对过滤行直接返回 null；
+- 管理器层统一 `sanitizeItems/sanitizeSections/sanitizeCategories/safeDetailItem` 复检 Home/Browse/Search/Detail；磁盘缓存 `home_shelves.json` 与 `live_channels.json` 写入 `filter: "safe-v3"`，不匹配或逐条复检失败的一律丢弃；
+- 直播统一 `IsAdultLiveChannel/IsJunkLiveChannel`，liveBuild 与缓存加载共用。
+
+### 15.2 源审计
+- `CMS.AuditCatalog(ctx)` 并行/串行（对通过双搜索的候选）请求 `ac=list` 与 `ac=videolist&pg=1`，返回 AdultCats/Raw/Adult/Ads；
+- `probeCandidate` 判定：搜索成人占比 > 15% 或最新列表成人率 > 15% 或广告标题 > 45% 淘汰；`clean = audit.OK && Raw >= 4 && Adult <= 3% && Ads <= 15%`；排序 clean 优先；先启用 clean，干净源 < 6 时用混合源补到最多 10 个；
+- 直播列表：可用频道 ≥ 20；成人频道 > 10 或 > 3% 淘汰；推广频道 > 15% 淘汰；干净列表优先。
+- `PresetVersion = 9`（Go/Java 一致），升级后自动重新审计。
+
+### 15.3 启动与性能
+- 取消 `Server.Start → Warm()` 的启动预热；`NewManager`/`Reload` 不再同步读缓存；`ensureHomeCache/ensureLiveCache` 懒加载；首窗 700ms / 硬上限 3.0s；直播窗口 3.8s；
+- 同步探测并发 12 → 8，且审计在双搜索通过后才执行；`Server` 启动不做任何网络请求。
+- HTTP/1.1 连接池：点播 Transport 12/主机、Media 代理 16/主机；HLS VOD `maxBufferLength 30 / maxMaxBufferLength 60 / maxBufferSize 36MB / backBufferLength 20 / startFragPrefetch`。
+- Android：首启 `PresetSync` 延后 900ms；home 等待 1.0s、live 3.0s。
+
+### 15.3.1 确认框与「清空记录」修复
+- 根因：双击 / 连点清空按钮时，第一击打开 `confirmDialog`，第二击落在新出现的 `.modal-backdrop` 上，`openModal` 的 `mousedown` 背景点击处理立即 `close()` 并 `resolve(false)`，弹窗秒关、历史未清；
+- 修复：`confirmDialog` 改用 `dismissable: false`（只能通过「确认清空 / 取消 / × / Esc」结束），`openModal` 对背景 `mousedown` 增加 350ms 打开冷却；清空入口文案区分为「清空观看记录」「清空搜索记录」「确认清空」。CDP 回归 10/10（双击保持弹窗、背景不取消、确认清空成功、Esc 取消、片单/搜索/设置入口）。
+
+### 15.4 体积
+- Go 构建 `-tags nethttpomithttp2`（构建脚本与 CI 同步）；
+- Android launcher 图标 PNG→WebP（quality 92），APK 481KB → 391KB；
+- 结果（相对已发布的 v1.0.5）：EXE 2,915,840→2,770,944；APK 477,413→391,408；tar.gz 2,754,735→2,611,019；deb 2,764,544→2,622,148。
+- 同版安卓适配：首启同步 16 并发/110 秒等待与 10 源兜底；根视图按 systemBars|displayCutout|ime 留安全区；原生桥 `setFullscreen` 横屏全屏；移动布局整体重排；PresetVersion 9 触发重审计。

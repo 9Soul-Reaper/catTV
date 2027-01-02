@@ -2250,3 +2250,45 @@ html.platform-windows .titlebar-spacer { touch-action: none; }
   .update-progress-fill { transition: none; }
   .update-progress.is-indeterminate .update-progress-fill { animation: none; width: 100% !important; opacity: .5; }
 }
+
+
+/* ==========================================================================
+   Theme v12 — phone-first polish (Android WebView + mobile browsers)
+   ========================================================================== */
+@keyframes mj-spin { to { transform: rotate(360deg); } }
+.empty-icon.is-spin svg { animation: mj-spin 1s linear infinite; }
+@media (max-width: 760px) {
+  .app { padding: 8px 8px 0; gap: 8px; }
+  .titlebar { padding: 6px 8px 6px 10px; border-radius: 18px; min-height: 52px; }
+  .searchbox { height: 40px; }
+  .searchbox input { font-size: 15px; }
+  .app-body { gap: 8px; }
+  .content { padding: 2px 2px 10px; }
+  /* bottom nav: comfortable 54px targets, calmer labels */
+  .rail { padding: 5px 4px; border-radius: 20px; gap: 0; }
+  .rail-btn { height: 54px; font-size: 9.5px; gap: 3px; letter-spacing: 0; padding: 4px 0 0; border-radius: 14px; }
+  .rail-btn svg { width: 21px; height: 21px; }
+  .rail-btn.is-active { background: var(--accent-soft); }
+  .empty-state { padding: 30px 18px; gap: 12px; border-radius: 22px; }
+  .empty-state .empty-icon { width: 54px; height: 54px; border-radius: 18px; }
+  .empty-state h3 { font-size: 19px; }
+  .empty-state p { font-size: 13px; line-height: 1.7; }
+  .empty-state .btn { min-height: 44px; padding: 0 18px; border-radius: 14px; }
+  .poster { border-radius: 12px; }
+  .chip { height: 34px; }
+  .btn-sm { height: 38px; }
+  .p-btn { width: 42px; height: 42px; }
+  .p-controls-row { height: 46px; gap: 2px; }
+  .detail-hero { padding-top: 96px; }
+}
+/* landscape phone / short viewport (player in landscape fullscreen) */
+@media (max-height: 480px) and (orientation: landscape) {
+  .player-top { padding: 8px 14px 24px; }
+  .p-title { font-size: 15px; }
+  .player-bar { bottom: 6px; padding: 6px 10px 4px; border-radius: 14px; }
+  .p-controls-row { height: 40px; gap: 2px; }
+  .p-btn { width: 38px; height: 38px; }
+  .player-bar .p-progress-row { margin-bottom: 0; }
+  .p-sheet, .p-sheet.is-left { top: 8px; bottom: 64px; max-height: none; }
+  .quality-menu { bottom: 64px; }
+}

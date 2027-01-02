@@ -126,7 +126,7 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 | 6 | 月辰 IPTV | `https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u` |
 | 7 | BurningC4 IPTV | `https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u` |
 
-筛选流程（Windows / Android 一致，`PresetVersion = 7`，`maxPresetVOD = 15`，`maxBackupVOD = 3`，`maxPresetLive = 5`）：
+筛选流程（Windows / Android 一致，`PresetVersion = 9`，`maxPresetVOD = 15`，`maxBackupVOD = 3`，`maxPresetLive = 5`）：
 
 ```text
 候选 = 白名单 29 个 CMS 地址（按 API 去重，同 Group 镜像归组）
@@ -135,7 +135,9 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
        探针 B：GET api?ac=videolist&wd=甄嬛传&pg=1   —— 允许空页 / 失败，但返回结果必须命中搜索词
        ① 探针 A 解析出的影片条目（已过内容过滤）必须 ≥ 3
        ② 相关系数：返回条目的标题必须真的包含搜索词（不能忽略 wd 全量返回）
-       ③ 成人判据：原始条目中命中成人词库的占比 > 35% → 整站淘汰
+       ③ 内容健康判据：搜索成人占比 > 15% → 淘汰；最新列表成人占比 > 15% 或广告标题 > 45% → 淘汰
+       ④ 分类审计：ac=list 分类表中命中明确成人分类 → 记入成人分类映射（按 ID 与名称拦截条目/详情）
+       ⑤ 干净源优先：最新列表成人 ≤3% 且广告标题 ≤15% 记为 clean，先启用；clean < 6 时才用过滤型混合源补位（最多 10 个）
        ④ 取一条相关命中 → 调详情接口 → 必须至少有一条 .m3u8 / .mp4 / .flv / .mkv 直链
           或 /share/、/play/ 落地页（播放器会走 /api/resolve 解析出真实地址）
   → 通过的按延迟升序排序（同一主机、同一组各只留一个）：
@@ -150,7 +152,7 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 
 实测结果（2027-01，Windows）：
 
-- 2027-01-01 v1.0.4 在受限网络（只能访问部分海外 CDN）实测 29 个候选中 12 个健康、去重后 10 个影视源启用（如意、360、U 酷、非凡、豪华、红牛、金鹰、虎牙、魔都、光速），5 份直播列表全部通过（iptv-org 中国 167、自动测速 IPv4 300、光年 GNTV 160、vbskycn IPv4 300、Kimentanm 122；另有 BurningC4 58 个频道因超出 5 份上限留作下次替补，月辰 IPTV 频道数为 0 已跳过）。在可正常访问国内资源站的网络下，候选池按延迟填满 15 个名额并保留最多 3 个备用。
+- 2027-01-02 v1.0.6 在受限网络实测：29 个候选 13 个健康，去重后启用 10 个影视源（金鹰、红牛、如意、豪华、魔都、非凡、光速、虎牙、360、百度）+ 1 个备用（U 酷）；5 份可用直播列表为 iptv-org 中国 167、自动测速 IPv4 291、光年 GNTV 160、vbskycn IPv4 291、BurningC4 58（Kimentanm 因 44/122 推广频道淘汰，月辰 0 可用频道跳过）。首页 6 货架 60 条、直播 593 频道经成人词扫描命中 0。在可正常访问国内资源站的网络下，候选池按延迟/干净度填满 15 个名额并保留最多 3 个备用。
 - 首页聚合冷启动先到先显示（1.1 秒首段窗口 / 3.6 秒硬上限），未收齐时返回 `stale=true` 让前端补拉一次；同步完成后磁盘缓存命中约 0–1ms（6 个货架 58 条）。
 - 自动熔断测试：某源连续 2 次请求失败后状态变为 `down` 并进入 4 分钟冷却；后台探针验证备用源可用后将其启用、故障源置为停用。
 

@@ -167,6 +167,12 @@ type Manager struct {
 	liveCache      model.LiveResult
 	liveRefreshing bool
 
+	// Disk caches are loaded lazily on the first Home/Live request so app
+	// startup only opens files it truly needs.
+	cacheLoadMu     sync.Mutex
+	homeCacheLoaded bool
+	liveCacheLoaded bool
+
 	// browse cache (unified category pages) & detail cache.
 	browseMu    sync.Mutex
 	browseCache map[string]browseCacheEntry
@@ -194,10 +200,86 @@ type Manager struct {
 func NewManager(st *store.Store, client *http.Client) *Manager {
 	m := &Manager{st: st, client: client}
 	m.Reload()
-	// Channel lists change slowly; paint the live page from last session's
-	// snapshot instantly and refresh it in the background.
-	m.loadLiveCache()
 	return m
+}
+
+// ensureHomeCache / ensureLiveCache defer reading the persisted shelf and
+// channel snapshots until the corresponding tab is opened.
+func (m *Manager) ensureHomeCache() {
+	m.cacheLoadMu.Lock()
+	if m.homeCacheLoaded {
+		m.cacheLoadMu.Unlock()
+		return
+	}
+	m.homeCacheLoaded = true
+	m.cacheLoadMu.Unlock()
+	m.loadHomeCache()
+}
+
+func (m *Manager) ensureLiveCache() {
+	m.cacheLoadMu.Lock()
+	if m.liveCacheLoaded {
+		m.cacheLoadMu.Unlock()
+		return
+	}
+	m.liveCacheLoaded = true
+	m.cacheLoadMu.Unlock()
+	m.loadLiveCache()
+}
+
+// safeMediaItem reports whether a catalogue row may be shown anywhere.
+func safeMediaItem(it model.MediaItem) bool {
+	if strings.TrimSpace(it.Title) == "" {
+		return false
+	}
+	if IsSpamItem(it.Title) || IsJunkType(it.Type) || IsJunkType(it.Remarks) {
+		return false
+	}
+	return !IsAdultContent(it.Title, it.Type, it.Remarks, it.Actors, it.Director)
+}
+
+func sanitizeItems(in []model.MediaItem) []model.MediaItem {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]model.MediaItem, 0, len(in))
+	for _, it := range in {
+		if safeMediaItem(it) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func sanitizeSections(in []model.Section) []model.Section {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]model.Section, 0, len(in))
+	for _, sec := range in {
+		sec.Items = sanitizeItems(sec.Items)
+		if len(sec.Items) > 0 {
+			out = append(out, sec)
+		}
+	}
+	return out
+}
+
+func sanitizeCategories(in []model.Category) []model.Category {
+	out := make([]model.Category, 0, len(in))
+	for _, c := range in {
+		if c.ID != "" && c.Name != "" && !IsAdultCategoryName(c.Name) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func safeDetailItem(d *model.Detail) bool {
+	if d == nil {
+		return false
+	}
+	return safeMediaItem(d.MediaItem)
 }
 
 func (m *Manager) limit() int {
@@ -269,9 +351,12 @@ func (m *Manager) Reload() {
 	m.mu.Lock()
 	m.entries = entries
 	m.mu.Unlock()
-	// Restore the shelves persisted by the previous session so the home page
-	// paints immediately after a restart, then revalidates in the background.
-	m.loadHomeCache()
+	// Invalidate lazy disk caches: the next Home/Live request reloads them for
+	// the current source list (no disk work during startup/Reload).
+	m.cacheLoadMu.Lock()
+	m.homeCacheLoaded = false
+	m.liveCacheLoaded = false
+	m.cacheLoadMu.Unlock()
 }
 
 // Sources returns a snapshot of source health.
@@ -311,6 +396,7 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 	if builtinOnly {
 		return []model.Section{}, m.Sources(), false
 	}
+	m.ensureHomeCache()
 
 	m.mu.RLock()
 	entries := make([]*entry, len(m.entries))
@@ -324,7 +410,7 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 	var raw []model.Section
 	var all []model.MediaItem
 	appendSecs := func(secs []model.Section) {
-		for _, s := range secs {
+		for _, s := range sanitizeSections(secs) {
 			raw = append(raw, s)
 			all = append(all, s.Items...)
 		}
@@ -363,15 +449,15 @@ func (m *Manager) Home(ctx context.Context, builtinOnly, refresh bool) ([]model.
 		if len(all) > 0 {
 			m.rememberAgg(all)
 		}
-		return composeHome(raw, all), m.Sources(), staleUsed
+		return sanitizeSections(composeHome(raw, all)), m.Sources(), staleUsed
 	}
 	// Arriving sources are shown immediately; 1.1s is enough to collect the
 	// fast ones. If NOTHING has arrived by then (cold start against slow
 	// upstreams), keep waiting up to 3.6s instead of returning an empty home
 	// page. Returning early marks the result stale so the page pulls once more
 	// a few seconds later, after the remaining sources land in the cache.
-	first := time.NewTimer(1100 * time.Millisecond)
-	hard := time.NewTimer(3600 * time.Millisecond)
+	first := time.NewTimer(700 * time.Millisecond)
+	hard := time.NewTimer(3000 * time.Millisecond)
 	defer first.Stop()
 	defer hard.Stop()
 	done := 0
@@ -409,7 +495,7 @@ collect:
 	if len(all) > 0 {
 		m.rememberAgg(all)
 	}
-	return composeHome(raw, all), m.Sources(), stale
+	return sanitizeSections(composeHome(raw, all)), m.Sources(), stale
 }
 
 // fetchHome pulls one source's shelves with a short timeout. A nil ch means
@@ -431,6 +517,9 @@ func (m *Manager) fetchHome(e *entry, ch chan []model.Section) {
 		e.setStatus(err, lat)
 		if err != nil {
 			m.maybeHeal(e)
+		}
+		if err == nil && len(secs) > 0 {
+			secs = sanitizeSections(secs)
 		}
 		if err == nil && len(secs) > 0 {
 			for si := range secs {
@@ -455,8 +544,13 @@ func (m *Manager) fetchHome(e *entry, ch chan []model.Section) {
 
 const homeShelvesFile = "home_shelves.json"
 
+// safeFilterTag versions the content-hygiene policy. Snapshots written by an
+// older policy are discarded instead of being replayed to the UI.
+const safeFilterTag = "safe-v3"
+
 type homeShelvesDoc struct {
 	SavedAt int64                      `json:"savedAt"`
+	Filter  string                     `json:"filter"`
 	Items   map[string]homeShelfRecord `json:"items"`
 }
 
@@ -489,10 +583,20 @@ func (m *Manager) loadHomeCache() {
 	if time.Since(time.UnixMilli(doc.SavedAt)) > 14*24*time.Hour {
 		return
 	}
+	if doc.Filter != safeFilterTag {
+		return
+	}
 	now := time.Now()
-	for _, e := range m.entries {
+	m.mu.RLock()
+	entries := append([]*entry(nil), m.entries...)
+	m.mu.RUnlock()
+	for _, e := range entries {
 		rec, ok := doc.Items[e.cfg.Key]
 		if !ok || len(rec.Sections) == 0 {
+			continue
+		}
+		secs := sanitizeSections(rec.Sections)
+		if len(secs) == 0 {
 			continue
 		}
 		at := time.UnixMilli(rec.CachedAt)
@@ -500,7 +604,7 @@ func (m *Manager) loadHomeCache() {
 			at = now
 		}
 		e.mu.Lock()
-		e.sections = rec.Sections
+		e.sections = secs
 		e.cachedAt = at
 		e.hasCache = true
 		e.mu.Unlock()
@@ -526,7 +630,7 @@ func (m *Manager) saveHomeCache() {
 	if p == "" {
 		return
 	}
-	doc := homeShelvesDoc{SavedAt: time.Now().UnixMilli(), Items: map[string]homeShelfRecord{}}
+	doc := homeShelvesDoc{SavedAt: time.Now().UnixMilli(), Filter: safeFilterTag, Items: map[string]homeShelfRecord{}}
 	m.mu.RLock()
 	entries := append([]*entry(nil), m.entries...)
 	m.mu.RUnlock()
@@ -536,7 +640,9 @@ func (m *Manager) saveHomeCache() {
 		}
 		e.mu.RLock()
 		if e.hasCache && len(e.sections) > 0 {
-			doc.Items[e.cfg.Key] = homeShelfRecord{CachedAt: e.cachedAt.UnixMilli(), Sections: e.sections}
+			if secs := sanitizeSections(e.sections); len(secs) > 0 {
+				doc.Items[e.cfg.Key] = homeShelfRecord{CachedAt: e.cachedAt.UnixMilli(), Sections: secs}
+			}
 		}
 		e.mu.RUnlock()
 	}
@@ -565,7 +671,15 @@ func (m *Manager) Warm() {
 		defer cancel()
 		_, _, _ = m.Home(ctx, false, false)
 	}()
+	// Live playlists are never fetched during startup: five parallel playlist
+	// downloads competed with the first home/search requests and made the app
+	// feel slow. They warm after a short delay, or on demand when Live opens.
 	go func() {
+		select {
+		case <-time.After(6 * time.Second):
+		case <-context.Background().Done():
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		_, _ = m.Live(ctx, false)
@@ -578,6 +692,13 @@ func (m *Manager) Warm() {
 // they are mapped to the source's own tid when possible, otherwise filtered
 // locally by type label.
 func (m *Manager) Browse(ctx context.Context, key, category, page string) (model.BrowseResult, error) {
+	res, err := m.browseSafe(ctx, key, category, page)
+	res.Items = sanitizeItems(res.Items)
+	res.Categories = sanitizeCategories(res.Categories)
+	return res, err
+}
+
+func (m *Manager) browseSafe(ctx context.Context, key, category, page string) (model.BrowseResult, error) {
 	if key == "" || key == "all" || key == "unified" {
 		return m.browseAll(ctx, category, page)
 	}
@@ -649,13 +770,17 @@ func (m *Manager) Detail(ctx context.Context, key, id string) (*model.Detail, er
 		return nil, errors.New("未找到该片源")
 	}
 	ck := key + "|" + id
-	if cached := m.cachedDetail(ck); cached != nil {
+	if cached := m.cachedDetail(ck); cached != nil && safeDetailItem(cached) {
 		return cached, nil
 	}
 	start := time.Now()
 	cctx, cancel := withTimeout(ctx, 10*time.Second)
 	defer cancel()
 	d, err := e.adapter.Detail(cctx, id)
+	if err == nil && d != nil && !safeDetailItem(d) {
+		d = nil
+		err = errors.New("该内容已被安全过滤")
+	}
 	e.setStatus(err, time.Since(start).Milliseconds())
 	if err != nil {
 		m.maybeHeal(e)
@@ -675,6 +800,9 @@ func (m *Manager) Detail(ctx context.Context, key, id string) (*model.Detail, er
 			m.storeDetail(ck, alt)
 			return alt, nil
 		}
+	}
+	if err == nil && d != nil && !safeDetailItem(d) {
+		return nil, errors.New("该内容已被安全过滤")
 	}
 	if err == nil && d != nil && len(d.Lines) > 0 {
 		m.storeDetail(ck, d)
@@ -792,15 +920,21 @@ func (m *Manager) fallbackDetail(ctx context.Context, cur *model.Detail) *model.
 			ch <- d
 		}(e)
 	}
-	select {
-	case d := <-ch:
-		if d != nil {
-			return d
+	for {
+		select {
+		case d := <-ch:
+			if d == nil {
+				continue
+			}
+			if safeDetailItem(d) {
+				return d
+			}
+		case <-fctx.Done():
+			return nil
+		case <-ctx.Done():
+			return nil
 		}
-	case <-fctx.Done():
-	case <-ctx.Done():
 	}
-	return nil
 }
 
 // StreamSearch launches all searchable sources concurrently and emits one
@@ -846,6 +980,7 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 				cctx, cancel := context.WithTimeout(ctx, timeout)
 				items, err := e.adapter.Search(cctx, q)
 				cancel()
+				items = sanitizeItems(items)
 				lat := time.Since(start).Milliseconds()
 				e.setStatus(err, lat)
 				if err != nil {
@@ -880,6 +1015,7 @@ func (m *Manager) StreamSearch(ctx context.Context, q string) <-chan model.Searc
 				mctx, mcancel := context.WithTimeout(ctx, 3200*time.Millisecond)
 				more, merr := cms.SearchMore(mctx, q, 2, 4)
 				mcancel()
+				more = sanitizeItems(more)
 				if ctx.Err() != nil || merr != nil || len(more) == 0 {
 					return
 				}
@@ -1046,6 +1182,7 @@ func canonicalChannelName(name string) string {
 // Live aggregates IPTV channels from all enabled playlists. refresh skips the
 // short-lived aggregate cache (used by the manual refresh button).
 func (m *Manager) Live(ctx context.Context, refresh bool) (model.LiveResult, []model.SourceStatus) {
+	m.ensureLiveCache()
 	// Playlists barely change within a few minutes: serving the last aggregate
 	// keeps repeat visits and channel zapping instant.
 	m.liveMu.Lock()
@@ -1134,7 +1271,7 @@ func (m *Manager) liveBuild(ctx context.Context) (model.LiveResult, []model.Sour
 	if n > 0 {
 		// Return what is ready quickly; slow/dead playlists keep warming their
 		// cache in the background and appear on the next refresh.
-		timer := time.NewTimer(6000 * time.Millisecond)
+		timer := time.NewTimer(3800 * time.Millisecond)
 		defer timer.Stop()
 		for i := 0; i < n; i++ {
 			select {
@@ -1149,8 +1286,8 @@ func (m *Manager) liveBuild(ctx context.Context) (model.LiveResult, []model.Sour
 	}
 	// Clean up low-quality IPTV group labels and put public-interest groups
 	// (CCTV / 卫视 / 4K / 地方 / 电影 …) first so the unfiltered page opens on
-	// recognizable channels instead of random promo lists.
-	junkGroupRe := regexp.MustCompile(`(?i)关注.*公众号|码点|干货|推广|广告|福利|加群|代理|招商|春晚|更新时间|测试频道`)
+	// recognizable channels instead of random promo lists. Adult channels and
+	// their groups are dropped by the shared live filter.
 	normGroup := func(g string) string {
 		g = strings.TrimSpace(g)
 		if g == "" {
@@ -1173,7 +1310,7 @@ func (m *Manager) liveBuild(ctx context.Context) (model.LiveResult, []model.Sour
 	byName := map[string]int{}
 	for _, c := range all {
 		g := normGroup(c.Group)
-		if junkGroupRe.MatchString(g) || junkGroupRe.MatchString(c.Name) {
+		if IsAdultLiveChannel(c.Name, g) || IsJunkLiveChannel(c.Name, g) {
 			continue
 		}
 		c.Group = g
@@ -1276,6 +1413,7 @@ const liveCacheFile = "live_channels.json"
 
 type liveCacheDoc struct {
 	SavedAt int64            `json:"savedAt"`
+	Filter  string           `json:"filter"`
 	Result  model.LiveResult `json:"result"`
 }
 
@@ -1301,12 +1439,36 @@ func (m *Manager) loadLiveCache() {
 	if json.Unmarshal(b, &doc) != nil || len(doc.Result.Channels) == 0 {
 		return
 	}
+	if doc.Filter != safeFilterTag {
+		return
+	}
 	at := time.UnixMilli(doc.SavedAt)
 	if time.Since(at) > 7*24*time.Hour {
 		return
 	}
+	chs := make([]model.LiveChannel, 0, len(doc.Result.Channels))
+	groups := map[string]bool{}
+	for _, ch := range doc.Result.Channels {
+		if IsAdultLiveChannel(ch.Name, ch.Group) || IsJunkLiveChannel(ch.Name, ch.Group) {
+			continue
+		}
+		chs = append(chs, ch)
+		groups[ch.Group] = true
+	}
+	if len(chs) == 0 {
+		return
+	}
+	res := doc.Result
+	res.Channels = chs
+	res.Groups = res.Groups[:0]
+	for g := range groups {
+		if !IsAdultLiveChannel("", g) && !IsJunkLiveChannel("", g) {
+			res.Groups = append(res.Groups, g)
+		}
+	}
+	sort.Strings(res.Groups)
 	m.liveMu.Lock()
-	m.liveCache = doc.Result
+	m.liveCache = res
 	m.liveAt = at
 	m.liveMu.Unlock()
 }
@@ -1316,7 +1478,7 @@ func (m *Manager) saveLiveCache(res model.LiveResult) {
 	if p == "" || len(res.Channels) == 0 {
 		return
 	}
-	b, err := json.Marshal(liveCacheDoc{SavedAt: time.Now().UnixMilli(), Result: res})
+	b, err := json.Marshal(liveCacheDoc{SavedAt: time.Now().UnixMilli(), Filter: safeFilterTag, Result: res})
 	if err != nil {
 		return
 	}

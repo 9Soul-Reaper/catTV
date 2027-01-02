@@ -1,8 +1,8 @@
-# catTV v1.0.5 · 喵一下，开播
+# catTV v1.0.6 · 喵一下，开播
 
 > 一只住在你电脑里的看片猫。轻量、快、干净、本地优先。
 
-![catTV](https://img.shields.io/badge/version-1.0.5-F3A651?style=flat-square)
+![catTV](https://img.shields.io/badge/version-1.0.6-F3A651?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20Linux-2b2b2b?style=flat-square)
 ![Size](https://img.shields.io/badge/Windows%20EXE-2.8%20MB-2b2b2b?style=flat-square)
 ![Android](https://img.shields.io/badge/Android%20APK-0.47%20MB-2b2b2b?style=flat-square)
@@ -10,7 +10,7 @@
 
 **catTV** 是一款免费、开源、本地优先的影视聚合播放器。它不生产内容，只做一件事：把公开维护的片源接口、直播列表、字幕和弹幕，收拾成一个**打开就能看、没有广告套路、不会卡顿**的小放映厅。
 
-- 🐱 **小到离谱**：Windows 单文件 EXE 约 **2.8 MB**（UPX 压缩），Android APK 约 **0.47 MB**，Linux 便携包约 **2.6 MB**，空载 Go 核心堆约 **1.7 MB**。
+- 🐱 **小到离谱**：Windows 单文件 EXE 约 **2.7 MB**（UPX 压缩），Android APK 约 **0.39 MB**，Linux 便携包约 **2.5 MB**，空载 Go 核心堆约 **1.7 MB**。
 - 🧊 **真·毛玻璃**：鲜明的环境光晕 + 高饱和冷萃玻璃，顶栏、侧栏、Hero 文字卡、筛选条、详情/设置面板与弹窗都是可见的磨砂玻璃。
 - ⚡ **快**：首页货架落盘 + 启动预热，重启后首屏**毫秒级**出屏并静默刷新；搜索边搜边出（先出第一页结果，再补深层页），起播 2–5 秒；hls.js 只在开播时按需加载。
 - ⬆️ **应用内更新**：发现新版本后在软件里直接下载（实时进度 / 网速 / 校验）、点「重启并安装」自动替换并重开，**不再跳浏览器**；旧版服务不支持时自动回退发布页。
@@ -30,10 +30,10 @@
 
 | 系统 | 安装包 | 大小（约） | 说明 |
 | --- | --- | --- | --- |
-| Windows 10/11 x64 | `catTV-1.0.5-windows-x64.exe` | 2.8 MB | 单文件绿色版，双击即用；依赖系统 WebView2 运行时（Win11 自带，Win10 可能需要安装） |
-| Android 7.0+ | `catTV-1.0.5-android.apk` | 0.46 MB | 纯 API 实现、零第三方库；支持原生画中画 |
-| Linux x64（通用） | `catTV-1.0.5-linux-x64.tar.gz` | 2.6 MB | 便携包：解压后 `./catTV`，可 `bash install.sh` 装入应用菜单 |
-| Linux x64（Debian/Ubuntu） | `catTV-1.0.5-linux-amd64.deb` | 2.6 MB | `sudo apt install ./catTV-1.0.5-linux-amd64.deb` |
+| Windows 10/11 x64 | `catTV-1.0.6-windows-x64.exe` | 2.7 MB | 单文件绿色版，双击即用；依赖系统 WebView2 运行时（Win11 自带，Win10 可能需要安装） |
+| Android 7.0+ | `catTV-1.0.6-android.apk` | 0.39 MB | 纯 API 实现、零第三方库；支持原生画中画 |
+| Linux x64（通用） | `catTV-1.0.6-linux-x64.tar.gz` | 2.5 MB | 便携包：解压后 `./catTV`，可 `bash install.sh` 装入应用菜单 |
+| Linux x64（Debian/Ubuntu） | `catTV-1.0.6-linux-amd64.deb` | 2.5 MB | `sudo apt install ./catTV-1.0.6-linux-amd64.deb` |
 | 校验文件 | `SHA256SUMS.txt` | < 1 KB | 所有发布资产的 SHA-256 |
 
 > 所有安装包均从本仓库源码构建（本地与 GitHub Actions 使用同一套脚本，CI 每次推送都会在三端重新构建并跑健康检查），并附带 SHA-256 校验；你也可以按下方「从源码构建」自行编译。
@@ -42,11 +42,11 @@
 
 ```powershell
 # 双击即可；常用命令行参数：
-catTV-1.0.5-windows-x64.exe                     # 正常启动（WebView2 窗口）
-catTV-1.0.5-windows-x64.exe --version           # 打印版本
-catTV-1.0.5-windows-x64.exe --debug             # 打开开发者工具与右键菜单
-catTV-1.0.5-windows-x64.exe --data-dir D:\catTV # 指定数据目录
-catTV-1.0.5-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无窗口本地服务
+catTV-1.0.6-windows-x64.exe                     # 正常启动（WebView2 窗口）
+catTV-1.0.6-windows-x64.exe --version           # 打印版本
+catTV-1.0.6-windows-x64.exe --debug             # 打开开发者工具与右键菜单
+catTV-1.0.6-windows-x64.exe --data-dir D:\catTV # 指定数据目录
+catTV-1.0.6-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无窗口本地服务
 ```
 
 默认数据目录为 `%APPDATA%\catTV`（若检测到旧版目录会自动沿用，收藏与观看历史不丢）。首次启动会在后台实测并同步内置精选源仓，界面不会卡在启动页。
@@ -63,13 +63,13 @@ catTV-1.0.5-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无
 
 ```bash
 # 便携包
-tar xzf catTV-1.0.5-linux-x64.tar.gz
-cd catTV-1.0.5-linux-x64
+tar xzf catTV-1.0.6-linux-x64.tar.gz
+cd catTV-1.0.6-linux-x64
 ./catTV                 # 启动本地服务并用默认浏览器打开界面
 bash install.sh         # 可选：安装到 ~/.local/bin 并注册应用菜单
 
 # DEB
-sudo apt install ./catTV-1.0.5-linux-amd64.deb
+sudo apt install ./catTV-1.0.6-linux-amd64.deb
 catTV
 ```
 
@@ -137,7 +137,27 @@ Linux 版是一个零依赖的静态 Go 核心，启动后在回环地址提供�
 
 ---
 
-## v1.0.5 更新说明
+## v1.0.6 更新说明
+
+- 🖱 **「清空记录」按钮修好**：根因是双击 / 连点时第二击落在刚出现的确认弹窗遮罩上，被当成「点外面取消」——弹窗秒关、记录没清。现在确认框不再响应遮罩点击，打开后 350ms 内忽略背景点击；按钮文案区分「清空观看记录 / 清空搜索记录 / 确认清空」。
+- 🛡 **成人内容全链路拦截**：以前靠标题词库，隐晦标题会漏。现在审计每个站点的分类表，把成人分类按「分类 ID + 分类名」记住，凡属于这些分类的条目与详情一律拒绝（标题再正常也进不来）；JSON / XML / 详情 / 缓存 / 输出全部复检，旧版缓存自动作废。Android 同步补齐 XML 过滤、分类过滤与详情拦截。
+- 🚫 **源站审计更严**：搜索成人占比阈值 35% → 15%；最新列表成人占比 > 15% 或广告标题 > 45% 直接淘汰；按「干净度 + 延迟」排序优选。公开采集站普遍带「伦理片」分类，这类源仍会保留但只作过滤型补位（干净源不足 6 个时才启用）。
+- 🧒 **直播源审计**：含成人频道 > 10 个或占比 > 3% 的整份播放列表淘汰；少量成人台的列表过滤后排在干净列表之后；推广频道 > 15% 的淘汰（本轮淘汰了 Kimentanm，月辰因 0 可用频道跳过）。
+- ⚡ **启动不再抢网络**：启动阶段零网络请求，首页/直播磁盘快照改为首次打开才读；冷启动 `/api/ping` ~100 ms、`/api/bootstrap` ~2 ms、缓存首页 ~58 ms。首页首窗 1.1s → 0.7s、直播等待 6s → 3.8s；源探测 8 路并发，审计只跑在通过双搜索的候选上。
+- 📦 **体积实质减小**：Windows EXE 2.92 → **2.77 MB**（-5%），Linux 包 2.76 → **2.61 MB**（-5%，构建用 `-tags nethttpomithttp2` 去掉内置 HTTP/2 客户端）；Android APK 482 → **391 KB**（-19%，启动图标从 PNG 转 WebP）。三端同源，不再是只改 EXE。
+- 📱 **安卓启动更快**：首启同步延后 900 ms 让首屏先出来，首页等待窗 3.6s → 1.0s，直播等待 4.8s → 3.0s，搜索探针超时 6s → 5s。
+- ▶️ **播放更稳**：HLS VOD 前向缓冲 20s/24MB → 30s/36MB（回看 20s）、`startFragPrefetch`、分片重试 4 次；直播缓冲略增（16s/20MB）；连接池扩大（点播 12/主机、代理 16/主机）。
+
+### 安卓适配（同属本版）
+
+- 📱 **安卓同步不再卡死**：首启实测等待从 48 秒放宽到 110 秒并提高到 16 路并发；即使全部超时，也会先启用 10 个候选片源兜底（桌面/Android 同款），首页不会「片单还是空的」。
+- 📐 **安卓页面不再被状态栏 / 手势条遮挡**：按系统栏、刘海与输入法区域给根视图留出安全区，顶部搜索框与底部导航完整可见可点。
+- 🔄 **安卓全屏可以横屏**：播放器全屏改由原生接口旋转到横屏（即使系统锁定自动旋转也生效）、隐藏系统栏并保持常亮，返回键/退出/pause 自动恢复竖屏；横屏还有更紧凑的控制条布局。
+- 🏠 **首页空态更准确**：同步中显示「正在实测片源…」，失败显示原因并给出「重新同步片源 / 手动添加片源」。
+- 📱 **移动端布局整体重排**：更舒展的边距、54px 底部导航触控目标、44px 按钮、更大的空态卡片；首页/设置/片源页 390×844 与 844×390 均无横向溢出。
+- 🧒 **直播列表过滤成人台**（Go 与 Android 同步）：含 成人/伦理/情色/18禁/午夜/写真/自拍/裸聊 等关键词的频道与分组直接丢弃。
+
+### v1.0.5 更新说明
 
 - 📱 **安卓「无效安装包」根因修复**：打包步骤把 `resources.arsc` 压缩了，而 Android 11+ 安装器对这类包直接拒绝；现已保留原始存储方式并在签名前自检。此前任何在 Android 11 及以上系统安装 1.0.3 / 1.0.4 APK 报「无效安装包」的设备，装本版即可正常安装（同签名可直接覆盖）。
 - 🪟 **没装 WebView2 也能用**：启动前先探测运行时，缺失或初始化失败时自动改用系统自带的 Edge `--app` 独立窗口（无地址栏），关窗即退出，全程无需下载任何东西；置顶 / 迷你小窗在此模式不可用（会以提示说明）。
@@ -192,16 +212,16 @@ docs/             架构、源协议、字幕弹幕、更新日志与横幅
 
 # Windows（Go 1.23+，Git Bash / Linux 交叉编译）
 # 脚本会自动检测 upx（PATH 或 ../.tools/upx/upx-5.3.1-win64/upx.exe，也可用 UPX_BIN 指定）并压缩 EXE
-bash scripts/build-windows.sh          # → dist/catTV-1.0.5-windows-x64.exe（约 2.8 MB）
+bash scripts/build-windows.sh          # → dist/catTV-1.0.6-windows-x64.exe（约 2.7 MB）
 # 若需自定义 EXE 图标资源：go install github.com/akavel/rsrc@v0.10.2
 #   cd desktop && rsrc -ico ../branding/icon.ico -arch amd64 -o rsrc_windows_amd64.syso
 
 # Linux（在 Linux / WSL 或交叉编译；同样自动 UPX 压缩核心）
-bash scripts/build-linux.sh            # → dist/catTV-1.0.5-linux-x64.tar.gz + .deb
+bash scripts/build-linux.sh            # → dist/catTV-1.0.6-linux-x64.tar.gz + .deb
 
 # Android（JDK 17 + Android SDK platforms;android-35 + build-tools 35，无需 Gradle）
 export ANDROID_SDK_ROOT=/path/to/android-sdk
-bash android/scripts/build-apk.sh      # → android/build/catTV-1.0.5-android.apk
+bash android/scripts/build-apk.sh      # → android/build/catTV-1.0.6-android.apk
 
 # 图标重建（需要 playwright-core 与 Chromium/Edge）
 node scripts/gen-icons.js

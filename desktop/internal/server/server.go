@@ -93,7 +93,7 @@ func New(st *store.Store, mgr *source.Manager, px *proxy.Proxy, sub *subtitle.Se
 		}
 	}
 	if opt.Version == "" {
-		opt.Version = "1.0.5"
+		opt.Version = "1.0.6"
 	}
 	s := &Server{st: st, mgr: mgr, px: px, sub: sub, dm: dm, opt: opt, token: token, start: time.Now(), upd: selfupdate.New("")}
 	s.static = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -192,12 +192,9 @@ func (s *Server) Start(addr string) (string, error) {
 	go func() {
 		_ = srv.Serve(ln)
 	}()
-	// Start warming the home shelves in the background right away: the window
-	// takes a moment to appear, and by the time the page asks for /api/home
-	// the shelves are already warm (and persisted for the next launch).
-	if s.mgr != nil {
-		s.mgr.Warm()
-	}
+	// Startup does no network work: persisted shelves paint instantly and the
+	// first /api/home request fills any missing sources on its own. Warming
+	// here used to race the page's own request and doubled upstream traffic.
 	return s.addr, nil
 }
 

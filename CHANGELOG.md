@@ -2,6 +2,42 @@
 
 All notable changes to catTV are documented here. The format loosely follows Keep a Changelog and the project uses semantic versioning.
 
+## [1.0.6] - 2027-01-02
+
+### Fixed
+- **The「清空记录」button looked dead**: a quick double-click on 清空记录 opened the confirmation dialog and the second click landed on its dimmed backdrop, which the dialog treated as "cancel" — the dialog vanished instantly and nothing was cleared. Confirmation dialogs no longer close on backdrop clicks (use ×, Esc or 取消), ignore backdrop clicks during the first 350 ms after opening, and label buttons distinctly (清空观看记录 / 清空搜索记录 / 确认清空). Verified on the settings page, the library history tab and the search idle view (10/10 CDP checks, including double-click and Esc paths).
+
+### Security / content safety
+- **Adult content is now blocked end to end, not only by title keywords.** Each catalogue's own class list is audited during preset sync: adult/erotic categories are remembered by id and name, so rows and details that belong to them are rejected even when the title is intentionally neutral (this was the main leak: previously only title vocabulary was matched).
+- Android XML catalogues (`parseXmlList`) now go through the same adult / spam / micro-drama filter as JSON rows; Android categories drop adult labels; Android details return an error for filtered rows instead of falling back to raw metadata (same fix on the Go detail path for JSON and XML).
+- Preset audit is stricter: searches whose adult share exceeds 15% (was 35%), latest uploads whose adult share exceeds 15%, or where ad-promo titles exceed 45% disqualify a source. Sources are graded and ranked: clean latest uploads/ad-light first; mixed catalogues (almost every public CMS carries an `伦理片` class) are still data-filtered by class id and only fill remaining slots when fewer than six clean sources survive.
+- IPTV lists are audited too: lists with more than 10 (or 3%) adult channels are dropped outright; lists with a few are filtered and ranked after clean lists; promo-heavy lists (>15% junk channels) are dropped. `IsAdultLiveChannel` / `IsJunkLiveChannel` are shared by Go and Android and cover 成人/伦理/理论片/午夜/写真/自拍/无码/里番/福利 etc.
+- Disk caches are versioned with `safe-v3`: shelf and live snapshots written by older builds are discarded, and every item/channel is re-checked while loading, so an upgrade cannot replay previously cached adult rows. Final Home/Browse/Search/Detail responses are re-sanitized in the manager layer.
+
+### Performance / startup
+- Startup does no network work: the eager `Warm()` call was removed from server start, shelf and live snapshots load lazily on the first Home/Live request, and `NewManager` no longer reads the live cache synchronously. Cold start answers `/api/ping` within ~100 ms, `/api/bootstrap` in ~2 ms and cached `/api/home` in ~60 ms (measured).
+- Home first paint window 1.1 s -> 0.7 s (hard cap 3.6 s -> 3.0 s); live wait window 6.0 s -> 3.8 s. Preset probing uses 8 candidates in parallel and audits only candidates that passed both searches (sequential audit per candidate) so probes do not compete with their own searches.
+- Connection pools enlarged for HTTP/1.1 (`MaxIdleConnsPerHost` 4 -> 12 for catalogues, 8 -> 16 for the media proxy).
+- Player: larger VOD forward buffer (30 s / 36 MB) with back-buffer 20 s, `startFragPrefetch`, more fragment retries; live buffer raised slightly (16 s / 20 MB).
+
+### Size
+- Windows EXE 2.92 MB -> 2.77 MB (-5%), Linux tar.gz 2.76 MB -> 2.61 MB (-5%): build uses `-tags nethttpomithttp2` (drops the bundled HTTP/2 client); Android APK 481 KB -> 391 KB (-19%) via WebP launcher icons (every launcher bitmap converted; 110 KB -> 52 KB).
+- Android startup sync is delayed 900 ms so first paint does not compete with 30+ probe requests; home wait window 1.8 s -> 1.0 s, live wait 4.8 s -> 3.0 s.
+
+### Android fixes carried over from the unreleased 1.0.6 work
+
+### Fixed
+- **Android「片单还是空的 / 同步一直不成功」**: `PresetSync` cut the probe pool off after 48 s while 29 candidates × two probes on slow mobile networks need longer, so the last batches were dropped and the first run could end with zero sources. It now runs 16 probes in parallel and waits up to 110 s; when every probe still times out it enables a conservative 10-source static subset (state `done`, detail notes the fallback) so a first-run home screen is never empty. The Go side got the same fallback, 12-way probe concurrency and a 6 s detail timeout.
+- **Android page drawn under the status bar / gesture bar**: Android 15 (targetSdk 35) forces edge-to-edge, so the status-bar clock overlapped the top search box and the bottom nav sat under the gesture bar. The activity now pads its root view by `systemBars | displayCutout | ime` insets on every Android version.
+- **Android could not go landscape fullscreen**: the player's fullscreen only used the web fullscreen API, which stays portrait while auto-rotate is locked. A native bridge method `CatTVNative.setFullscreen(boolean)` now rotates to sensor-landscape, hides the system bars, keeps the screen on and restores `fullSensor` + insets on exit / back / pause; the web fullscreen hook keeps working too.
+- **Home empty state misled first-run users**: while the built-in pack is still being probed the page now shows 「正在实测片源…」 instead of 「片单还是空的」; a failed sync shows the reason with 重新同步片源 / 手动添加片源 buttons.
+
+### Changed
+- **Mobile layout (all platforms)**: phone-first CSS layer — 8px gutters, 40px search box, bottom nav 54px targets with 21px icons, larger empty-state cards and 44px buttons, smaller player buttons and a compact landscape layout for short viewports (`max-height: 480px`), plus a spinning sync icon. Verified at 390×844 and 844×390 with zero horizontal overflow on home / settings / sources.
+- **Android speed**: home waiting window 3.6 s → 1.8 s (cached sources still answer instantly); search probe timeout 6 s → 5 s.
+- **Kid-safer live lists**: IPTV channels and groups matching adult keywords (成人 / 伦理 / 情色 / 18禁 / 午夜 / 写真 / 自拍 / 裸聊 …) are dropped on both Go and Android, alongside the existing promo filters.
+- Version 1.0.6 (`versionName 1.0.6` / `versionCode 7`).
+
 ## [1.0.5] - 2027-01-01
 
 ### Fixed

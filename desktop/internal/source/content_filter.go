@@ -26,6 +26,9 @@ var adultRe = regexp.MustCompile(`(?i)` + strings.Join([]string{
 	`肉欲`, `情欲`, `欲火`, `强暴`, `性侵`, `猥亵`, `恋童`,
 	`爱豆传媒`, `麻豆`, `天美传媒`, `蜜桃传媒`, `星空传媒`, `精东`, `糖心`, `杏吧`, `海角`,
 	`草榴`, `onlyfans`, `porn`, `xxx`,
+	`pornhub`, `xvideos`, `xnxx`, `redtube`, `javbus`, `javlibrary`, `fc2ppv`, `fc2-ppv`,
+	`无码流出`, `流出无码`, `麻豆传媒`, `蜜桃影像`, `糖心vlog`, `海角社区`, `草榴社区`,
+	`国产精品`, `精品国产`, `午夜福利`, `福利视频`, `成人视频`, `成人影院`, `色情`,
 }, "|"))
 
 var adultTypeRe = regexp.MustCompile(`(` + strings.Join([]string{
@@ -33,7 +36,7 @@ var adultTypeRe = regexp.MustCompile(`(` + strings.Join([]string{
 	`三级片`, `三级`, `探花`, `网红`, `主播`, `外围`, `传媒`, `爱豆`, `麻豆`, `天美`, `蜜桃`,
 	`星空`, `糖心`, `杏吧`, `海角`, `流出`, `不雅`, `女优`, `AV`, `SM`, `调教`, `人妻`,
 	`少妇`, `熟女`, `萝莉`, `女同`, `男同`, `同性`, `擦边`, `辣妹`, `女神`, `美女`, `模特`,
-	`直播回放`, `cosplay`, `cos`,
+	`直播回放`, `cosplay`, `cos`, `理论片`, `理论`, `禁片`, `限制级`, `R-18`, `R18`, `情欲`, `肉欲`, `jav`,
 }, "|") + `)`)
 
 // adJunkRe matches the promotional noise that CMS sites inject into titles,
@@ -145,6 +148,17 @@ func IsJunkLineName(s string) bool {
 	return junkLineRe.MatchString(s)
 }
 
+// IsExplicitAdultCategory is the narrow form used for source auditing and for
+// remembering a source's adult category ids: it excludes merely non-content
+// labels such as 预告/花絮/资讯/解说 while keeping every adult/erotic one.
+func IsExplicitAdultCategory(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	return adultTypeRe.MatchString(t) || adultRe.MatchString(t)
+}
+
 // IsAdultCategoryName reports whether a CMS class label belongs to adult or
 // junk categories that should never appear in navigation.
 func IsAdultCategoryName(s string) bool {
@@ -160,6 +174,32 @@ func IsAdultCategoryName(s string) bool {
 		}
 	}
 	return false
+}
+
+// adultLiveRe matches IPTV channel names / groups that are adult or erotic.
+// It is applied to both the channel name and its group label.
+var adultLiveRe = regexp.MustCompile(`(?i)` + strings.Join([]string{
+	`成人`, `倫理`, `伦理`, `情色`, `色情`, `18禁`, `18\+`, `午夜`, `写真`, `自拍`, `偷拍`,
+	`裸聊`, `裸舞`, `约炮`, `三级片`, `三级`, `毛片`, `黄片`, `无码`, `有码`, `理论片`,
+	`女优`, `探花`, `里番`, `工口`, `情欲`, `肉欲`, `禁片`, `黑料`, `吃瓜`, `网曝`, `外围`,
+	`楼凤`, `风俗`, `热舞`, `秀场`, `福利姬`, `性奴`, `调教`, `onlyfans`, `porn`, `xxx`,
+	`福利影院`, `午夜影院`, `午夜剧场`, `禁播`, `密挑`, `泄密`, `网红流出`, `美女主播`,
+	`女主播`, `福利视频`, `福利频道`, `成人台`, `av女优`, `ya片`, `情色片`, `a片`, `黄播`,
+}, "|"))
+
+// junkLiveRe matches promotional / spam IPTV groups and channels.
+var junkLiveRe = regexp.MustCompile(`(?i)关注.*公众号|码点|干货|推广|广告|福利|加群|代理|招商|春晚|更新时间|测试频道|测试|扫码|二维码|微信|QQ群|加Y|频道测试|占位`)
+
+// IsAdultLiveChannel reports whether an IPTV channel (by name or group) is adult.
+func IsAdultLiveChannel(name, group string) bool {
+	s := name + "\x00" + group
+	return adultLiveRe.MatchString(s) || adultRe.MatchString(s)
+}
+
+// IsJunkLiveChannel reports whether an IPTV group/channel is promotional noise.
+func IsJunkLiveChannel(name, group string) bool {
+	s := name + "\x00" + group
+	return junkLiveRe.MatchString(s)
 }
 
 // CleanEpisodeName strips ads from an episode label and keeps a sensible

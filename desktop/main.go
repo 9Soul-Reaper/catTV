@@ -35,7 +35,7 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.5"
+const appVersion = "1.0.6"
 
 var (
 	user32               = windows.NewLazySystemDLL("user32.dll")
@@ -629,9 +629,9 @@ func run(serve bool, addr, token string, debug bool) error {
 	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   4,
-		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   12,
+		IdleConnTimeout:       45 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
 		ForceAttemptHTTP2:     true,

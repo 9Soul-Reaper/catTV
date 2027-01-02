@@ -8,7 +8,7 @@
 # Requirements: Go 1.23+, python3, tar (no dpkg-deb needed).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.0.5}"
+VERSION="${VERSION:-1.0.6}"
 ARCH="${ARCH:-amd64}"
 BIN="$ROOT/dist/catTV-${VERSION}-linux-x64"
 TAROUT="$ROOT/dist/catTV-${VERSION}-linux-x64.tar.gz"
@@ -21,7 +21,7 @@ mkdir -p "$ROOT/dist" "$WORK"
 echo "==> 1/4 build Linux binary (GOOS=linux GOARCH=amd64, static)"
 (cd "$ROOT/desktop/webui" && go run pack_embed.go)
 (cd "$ROOT/desktop" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -ldflags "-s -w -buildid=" -o "$BIN" .)
+  go build -trimpath -tags nethttpomithttp2 -ldflags "-s -w -buildid=" -o "$BIN" .)
 chmod +x "$BIN"
 
 # Optional UPX pass: ~65% smaller core binary (still a normal static ELF).

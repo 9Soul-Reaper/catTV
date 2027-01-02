@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit;
 public final class PresetSync {
     private PresetSync() {}
 
-    public static final int VERSION = 7;
+    public static final int VERSION = 9;
     private static final int MAX_VOD = 15;
     private static final int MAX_BACKUP = 3;
     private static final int MAX_LIVE = 5;
@@ -164,12 +164,32 @@ public final class PresetSync {
         String name, api, format, group;
         boolean searchable = true;
         boolean ok = false;
+        boolean clean = false; // audited: no adult categories, almost no adult rows
         int items = 0;
+        int adultCats = 0;
         long latency = 0;
     }
 
     private static class LivePick {
-        String name, url; int chans;
+        String name, url;
+        int chans;
+        int adult = 0;
+        int junk = 0;
+        boolean clean = true;
+    }
+
+    /** Adds a candidate if its host/group is new and dst is below cap. */
+    private static boolean tryTake(Candidate c, List<Candidate> dst, int cap, Set<String> usedHost, Set<String> usedGroup) {
+        if (dst.size() >= cap) return false;
+        String host = "";
+        try { host = new URL(c.api).getHost().toLowerCase(); } catch (Exception ignored) {}
+        if (host.isEmpty()) return false;
+        String group = (c.group == null || c.group.isEmpty()) ? host : c.group;
+        if (usedHost.contains(host) || usedGroup.contains(group)) return false;
+        usedHost.add(host);
+        usedGroup.add(group);
+        dst.add(c);
+        return true;
     }
 
     private static void runSync(Store store, SourceEngine engine) {
@@ -205,7 +225,7 @@ public final class PresetSync {
         try { details.put("从 " + candidates.size() + " 个精选候选中实测筛选（探针片名：庆余年、甄嬛传）"); } catch (Exception ignored) {}
 
         // ---------- 2) probe candidates in parallel ----------
-        int threads = Math.min(10, candidates.size());
+        int threads = Math.min(16, candidates.size());
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         for (final Candidate c : candidates) {
             pool.submit(() -> {
@@ -217,18 +237,37 @@ public final class PresetSync {
                     // that ignores the search term returns nothing relevant.
                     JSONObject r1 = engine.searchProbe(cfg, "庆余年");
                     JSONObject r2 = engine.searchProbe(cfg, "甄嬛传");
-                    c.ok = probePass(r1, true) && probePass(r2, false);
+                    boolean ok = probePass(r1, true) && probePass(r2, false);
+                    // Catalogue audit: reject adult sections, adult-heavy or ad-heavy
+                    // latest uploads even when mainstream searches look clean.
+                    JSONObject audit = engine.catalogAudit(cfg);
+                    int raw = audit.optInt("raw", 0), adult = audit.optInt("adult", 0), ads = audit.optInt("ads", 0);
+                    boolean audited = audit.optBoolean("ok", false);
+                    JSONArray ac = audit.optJSONArray("adultCats");
+                    int adultCats = ac == null ? 0 : ac.length();
+                    if (ok && raw >= 4 && adult * 100 > raw * 15) ok = false;
+                    if (ok && raw >= 6 && ads * 100 > raw * 45) ok = false;
+                    c.ok = ok;
+                    // Clean = latest uploads are virtually adult-free and ad-light.
+                    // Nearly every public catalogue has an 伦理片 section; those
+                    // categories and their rows are filtered in SourceEngine.
+                    c.clean = ok && audited && raw >= 4 && adult * 100 <= raw * 3 && ads * 100 <= raw * 15;
+                    c.adultCats = adultCats;
                     c.items = r1.optInt("items", 0);
                     c.latency = r1.optLong("latencyMs", 0) + r2.optLong("latencyMs", 0);
                 } catch (Exception ignored) {}
             });
         }
         pool.shutdown();
-        try { pool.awaitTermination(48, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+        // Every probe carries its own 5s search / 7.5s detail timeout; wait for
+        // all of them instead of cutting the pool off mid-probe (48s used to
+        // drop the last batches on slow mobile networks -> zero sources).
+        try { pool.awaitTermination(110, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
 
         Collections.sort(candidates, new Comparator<Candidate>() {
             @Override public int compare(Candidate a, Candidate b) {
                 if (a.ok != b.ok) return a.ok ? -1 : 1;
+                if (a.ok && a.clean != b.clean) return a.clean ? -1 : 1;
                 if ((a.items > 0) != (b.items > 0)) return a.items > 0 ? -1 : 1;
                 return Long.compare(a.latency, b.latency);
             }
@@ -237,28 +276,62 @@ public final class PresetSync {
         List<Candidate> backup = new ArrayList<>();
         Set<String> usedHost = new HashSet<>();
         Set<String> usedGroup = new HashSet<>();
-        int reachable = 0;
+        int reachable = 0, cleanOk = 0;
         for (Candidate c : candidates) {
-            if (c.ok) reachable++;
+            if (c.ok) { reachable++; if (c.clean) cleanOk++; }
+        }
+        // Purely clean catalogues first (audited, no adult category). Mixed
+        // catalogues are data-filtered everywhere and only fill in when fewer
+        // than six clean sources survive the network probe.
+        for (Candidate c : candidates) {
+            if (!c.ok || !c.clean) continue;
+            tryTake(c, picked, MAX_VOD, usedHost, usedGroup);
+        }
+        int cleanPicked = picked.size();
+        if (cleanPicked < 6) {
+            for (Candidate c : candidates) {
+                if (!c.ok || c.clean) continue;
+                if (picked.size() >= 10) break;
+                tryTake(c, picked, 10, usedHost, usedGroup);
+            }
+        }
+        for (Candidate c : candidates) {
             if (!c.ok) continue;
-            String host = "";
-            try { host = new URL(c.api).getHost().toLowerCase(); } catch (Exception ignored) {}
-            if (host.isEmpty() || !usedHost.add(host)) continue;
-            String group = (c.group == null || c.group.isEmpty()) ? host : c.group;
-            if (!usedGroup.add(group)) continue;
-            if (picked.size() < MAX_VOD) picked.add(c);
-            else if (backup.size() < MAX_BACKUP) backup.add(c);
+            tryTake(c, backup, MAX_BACKUP, usedHost, usedGroup);
+        }
+        if (cleanOk > 0) {
+            try { details.put("安全审计：干净源 " + cleanOk + " 个，启用 " + picked.size() + " 个（成人分类/成人条目与广告标题已拦截）"); } catch (Exception ignored) {}
         }
 
-        // Never wipe a working list just because this round found nothing.
+        // Offline / slow-network fallback: probes can all time out on mobile
+        // data while the sites themselves still work later. Never leave a
+        // first-run user with an empty home screen: enable a conservative
+        // static subset instead, and let the next sync replace it.
+        boolean fallback = false;
         if (picked.isEmpty()) {
-            try {
-                state.put("state", "error");
-                state.put("lastError", "本轮没有实测通过的点播源，已保留现有片源，请稍后重试");
-                details.put("本轮没有实测通过的点播源，已保留现有片源，请稍后重试");
-            } catch (Exception ignored) {}
-            store.savePreset(state);
-            return;
+            List<Candidate> fb = new ArrayList<>();
+            Set<String> fh = new HashSet<>(), fg = new HashSet<>();
+            for (Candidate c : candidates) {
+                String host = "";
+                try { host = new URL(c.api).getHost().toLowerCase(); } catch (Exception ignored) {}
+                if (host.isEmpty() || !fh.add(host)) continue;
+                String group = (c.group == null || c.group.isEmpty()) ? host : c.group;
+                if (!fg.add(group)) continue;
+                fb.add(c);
+                if (fb.size() >= 10) break;
+            }
+            if (fb.isEmpty()) {
+                try {
+                    state.put("state", "error");
+                    state.put("lastError", "没有可用的候选点播源");
+                    details.put("没有可用的候选点播源");
+                } catch (Exception ignored) {}
+                store.savePreset(state);
+                return;
+            }
+            picked = fb;
+            fallback = true;
+            try { details.put("网络较慢或受限，本轮实测未全部返回，已先启用 " + fb.size() + " 个候选片源"); } catch (Exception ignored) {}
         }
 
         // ---------- 3) live lists in parallel ----------
@@ -271,13 +344,35 @@ public final class PresetSync {
                     Net.Resp r = Net.open("GET", lv[1], h, null, 8000, 18000, 4);
                     byte[] body = Net.readAll(r, 8 << 20);
                     if (r.code < 200 || r.code >= 300) throw new IOException("HTTP " + r.code);
-                    int n = SourceEngine.parseM3U(new String(body, StandardCharsets.UTF_8), "").length();
-                    if (n < 20) {
-                        synchronized (details) { try { details.put("直播列表 " + lv[0] + " 频道过少（" + n + "），已跳过"); } catch (Exception ignored) {} }
+                    JSONArray chans = SourceEngine.parseM3U(new String(body, StandardCharsets.UTF_8), "");
+                    int n = chans.length();
+                    int adultN = 0, junkN = 0;
+                    for (int k = 0; k < n; k++) {
+                        JSONObject ch = chans.optJSONObject(k);
+                        if (ch == null) continue;
+                        String cname = JsonUtil.str(ch, "name"), cgroup = JsonUtil.str(ch, "group");
+                        if (ContentFilter.isAdultLive(cname, cgroup)) { adultN++; continue; }
+                        if (ContentFilter.isJunkLive(cname, cgroup)) junkN++;
+                    }
+                    int usable = n - adultN - junkN;
+                    if (usable < 20) {
+                        synchronized (details) { try { details.put("直播列表 " + lv[0] + " 可用频道过少（" + usable + "），已跳过"); } catch (Exception ignored) {} }
                         return null;
                     }
+                    if (adultN > 0 && (adultN > 10 || adultN * 100 > n * 3)) {
+                        synchronized (details) { try { details.put("直播列表 " + lv[0] + " 含 " + adultN + " 个成人频道，已淘汰"); } catch (Exception ignored) {} }
+                        return null;
+                    }
+                    if (junkN > 0 && junkN * 100 > n * 15) {
+                        synchronized (details) { try { details.put("直播列表 " + lv[0] + " 推广频道过多（" + junkN + "/" + n + "），已淘汰"); } catch (Exception ignored) {} }
+                        return null;
+                    }
+                    if (adultN > 0) {
+                        synchronized (details) { try { details.put("直播列表 " + lv[0] + " 含 " + adultN + " 个成人频道（已屏蔽）"); } catch (Exception ignored) {} }
+                    }
                     LivePick lp = new LivePick();
-                    lp.name = lv[0]; lp.url = Net.normalizeApi(lv[1]); lp.chans = n;
+                    lp.name = lv[0]; lp.url = Net.normalizeApi(lv[1]); lp.chans = usable;
+                    lp.adult = adultN; lp.junk = junkN; lp.clean = adultN == 0;
                     return lp;
                 } catch (Exception e) {
                     synchronized (details) { try { details.put("直播列表 " + lv[0] + " 拉取失败：" + e.getMessage()); } catch (Exception ignored) {} }
@@ -298,16 +393,20 @@ public final class PresetSync {
                 if (lp != null) healthyLive.add(lp);
             } catch (Exception e) { break; }
         }
-        // Keep the first MAX_LIVE healthy lists in declared priority order.
+        // Clean lists (zero adult channels) keep declared priority and fill the
+        // slots first; lists with filtered adult channels only fill remaining.
         List<LivePick> pickedLive = new ArrayList<>();
-        for (String[] lv : LIVE_LISTS) {
-            for (LivePick lp : healthyLive) {
-                if (lp.name == null || !lp.name.equals(lv[0])) continue;
-                if (pickedLive.size() < MAX_LIVE) pickedLive.add(lp);
-                else {
-                    synchronized (details) { try { details.put("直播列表「" + lp.name + "」可用（" + lp.chans + " 频道），超出 " + MAX_LIVE + " 个上限"); } catch (Exception ignored) {} }
+        for (int pass = 0; pass < 2; pass++) {
+            for (String[] lv : LIVE_LISTS) {
+                for (LivePick lp : healthyLive) {
+                    if (lp.name == null || !lp.name.equals(lv[0])) continue;
+                    if ((lp.adult == 0) != (pass == 0)) continue;
+                    if (pickedLive.size() < MAX_LIVE) pickedLive.add(lp);
+                    else {
+                        synchronized (details) { try { details.put("直播列表「" + lp.name + "」可用（" + lp.chans + " 频道），超出 " + MAX_LIVE + " 个上限"); } catch (Exception ignored) {} }
+                    }
+                    break;
                 }
-                break;
             }
         }
 
@@ -407,7 +506,7 @@ public final class PresetSync {
             state.put("existing", 0); state.put("skipped", skipped);
             state.put("totalPresetVod", totalVod); state.put("totalPresetLive", totalLive); state.put("backupVod", backupCount);
             state.put("details", newDetails);
-            state.put("lastError", totalVod > 0 ? "" : "本轮没有实测通过的点播源，请稍后重试");
+            state.put("lastError", fallback ? "网络较慢或受限，已启用候选片源兜底，稍后可重新同步" : (totalVod > 0 ? "" : "本轮没有实测通过的点播源，请稍后重试"));
         } catch (Exception ignored) {}
         store.savePreset(state);
     }

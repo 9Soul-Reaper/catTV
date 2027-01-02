@@ -5,7 +5,7 @@
         <item name="android:colorBackground">@color/boot_bg</item>
         <item name="android:statusBarColor">@color/boot_bg</item>
         <item name="android:navigationBarColor">@color/boot_bg</item>
-        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightStatusBar">false</item>
         <item name="android:colorAccent">@color/accent</item>
         <item name="android:windowDisablePreview">false</item>
     </style>
