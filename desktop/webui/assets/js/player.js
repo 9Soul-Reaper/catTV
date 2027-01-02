@@ -50,7 +50,14 @@ function qualityLabel(level) {
 // hls.js (~90 KB gzipped) is only needed once a stream actually starts, so
 // it is loaded on demand instead of blocking the first paint of the app.
 let hlsLoading = null;
+// Android ships without hls.js: the system WebView decodes HLS natively, which
+// keeps the APK ~90 KB smaller and avoids a large MSE/worker buffer in memory.
+function androidNativeHls() {
+  return document.documentElement.classList.contains('platform-android') && !!window.CatTVNative;
+}
+
 function ensureHls() {
+  if (androidNativeHls()) return Promise.reject(new Error('android native HLS'));
   if (window.Hls) return Promise.resolve(window.Hls);
   if (!hlsLoading) {
     hlsLoading = new Promise((resolve, reject) => {
@@ -143,7 +150,8 @@ export class Player {
   }
 
   emptyDm() {
-    return { items: [], appliedItems: null, local: [], onlineCount: 0, source: '', matchedTitle: '', message: '', providers: [], error: '', fetching: false, fetchedFor: '' };
+    return { items: [], appliedItems: null, local: [], onlineCount: 0, source: '', matchedTitle: '', message: '', providers: [], error: '', fetching: false, fetchedFor: '',
+      candidates: [], candidate: '', candFor: '', candLoading: false, candDone: false };
   }
 
   settings() { return this.opts.getSettings(); }
@@ -512,6 +520,14 @@ export class Player {
       case 'sheet-sources': this.openSheet(this.sheet === 'sources' ? null : 'sources'); break;
       case 'dm-toggle': this.toggleDanmaku(); break;
       case 'dm-refresh': this.fetchDanmaku(true); break;
+      case 'dm-cand': {
+        // Switching supersedes an in-flight automatic fetch: fetchDanmaku bumps
+        // the danmaku token so the older response is discarded when it lands.
+        const pickId = btn.dataset.id || '';
+        if (pickId === (this.dmState.candidate || '') && !this.dmState.fetching) break;
+        this.fetchDanmaku(false, pickId);
+        break;
+      }
       case 'dm-send': this.sendDanmaku(); break;
       case 'dm-import': this.overlay?.querySelector('#mj-dm-file')?.click(); break;
       case 'dm-color':
@@ -883,12 +899,13 @@ export class Player {
 
     const isHls = looksHls(ep.url) || /\/api\/(?:proxy|stream|media)/i.test(ep.url || '');
     if (this.sheet === 'eps' || this.sheet === 'subs') this.openSheet(null);
-    if (isHls && !window.Hls) {
+    const nativeAndroid = androidNativeHls();
+    if (isHls && !nativeAndroid && !window.Hls) {
       try { await ensureHls(); } catch {}
       if (this.closed || token !== this.tokens.play) return;
     }
 
-    if (isHls && window.Hls && window.Hls.isSupported()) {
+    if (isHls && !nativeAndroid && window.Hls && window.Hls.isSupported()) {
       // Verify the manifest really is HLS before handing it to hls.js: a
       // mislabelled line that returns an HTML page fails over immediately
       // instead of burning the manifest timeout.
@@ -907,10 +924,10 @@ export class Player {
         // every load so a sliding-window manifest never goes stale.
         enableWorker: true,
         lowLatencyMode: false,
-        backBufferLength: 20,
-        maxBufferLength: 16,
-        maxMaxBufferLength: 32,
-        maxBufferSize: 20 * 1000 * 1000,
+        backBufferLength: 10,
+        maxBufferLength: 12,
+        maxMaxBufferLength: 24,
+        maxBufferSize: 14 * 1000 * 1000,
         liveSyncDurationCount: 2,
         liveMaxLatencyDurationCount: 10,
         maxLiveSyncPlaybackRate: 1.25,
@@ -931,10 +948,10 @@ export class Player {
         // Keep the MediaSource buffer tight: 30s back-buffer + 60s forward
         // buffer used to hold ~60-90 MB inside the renderer; a shorter window
         // cuts WebView2 memory without hurting smoothness.
-        backBufferLength: 20,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        maxBufferSize: 36 * 1000 * 1000,
+        backBufferLength: 15,
+        maxBufferLength: 24,
+        maxMaxBufferLength: 48,
+        maxBufferSize: 26 * 1000 * 1000,
         capLevelToPlayerSize: true,
         testBandwidth: false,
         startLevel: 0,
@@ -1443,15 +1460,48 @@ export class Player {
     this.updateDanmakuButton();
     if (!s.enabled) { this.dm?.setEnabled(false); return; }
     this.applyDanmakuOptions();
+    this.loadDanmakuCandidates();
     if (this.dmState.fetching) return;
     if (this.dmState.fetchedFor === this.dmKey()) return;
     this.fetchDanmaku(false);
   }
 
-  async fetchDanmaku(force = false) {
+  // Lists every online source that matched this title (bilibili uploads, the
+  // official bangumi/film entry, DandanPlay, self-hosted danmu_api) so the
+  // 弹幕源 chips in the sheet can switch between them.
+  async loadDanmakuCandidates(force = false) {
+    if (!this.item || this.isLive || this.closed) return;
+    const st = this.dmState;
+    const key = this.dmKey();
+    if (st.candLoading) return;
+    if (!force && st.candFor === key && st.candDone) return;
+    st.candFor = key;
+    st.candDone = false;
+    st.candLoading = true;
+    if (this.sheet === 'danmaku') this.renderSheet();
+    const g = this.guessEpisodeNumbers();
+    const req = {
+      title: this.item.title || '', year: this.item.year || '', type: this.item.type || '',
+      season: g.season || 0, episode: g.episode || 0,
+    };
+    let list = [];
+    try {
+      const res = await api.danmakuCandidates(req);
+      list = Array.isArray(res?.candidates) ? res.candidates : [];
+    } catch { list = []; }
+    if (this.closed || st.candFor !== key) return;
+    st.candidates = list;
+    st.candLoading = false;
+    st.candDone = true;
+    if (this.sheet === 'danmaku') this.renderSheet();
+  }
+
+  async fetchDanmaku(force = false, candId) {
     if (!this.item || this.closed) return;
     const s = this.settings().danmaku || {};
     if (!s.enabled && !force) return;
+    if (candId !== undefined) this.dmState.candidate = candId || '';
+    const cand = this.dmState.candidate || '';
     const key = this.dmKey();
     const token = ++this.tokens.dm;
     const playToken = this.tokens.play;
@@ -1465,6 +1515,7 @@ export class Player {
       title: this.item.title || '', year: this.item.year || '', type: this.item.type || '',
       season: g.season || 0, episode: g.episode || 0, duration: dur, force: !!force,
     };
+    if (cand) req.candidate = cand;
     try {
       const [localRes, online] = await Promise.all([
         api.danmakuLocal(key).catch(() => ({ items: [] })),
@@ -1632,6 +1683,18 @@ export class Player {
       statusHtml = `<div class="sub-note" style="margin-bottom:10px">弹幕当前处于关闭状态。打开后会自动按片名、季数和集数匹配在线弹幕。</div>`;
     }
     const nums = (arr) => (arr || []).join('，');
+    const cands = st.candidates || [];
+    const providerLabel = (p) => ({ bilibili: '哔哩哔哩', 'bilibili-pgc': '哔哩哔哩番剧', dandan: '弹弹play', 'danmu_api': 'danmu_api' }[p] || p || '');
+    let candHtml = '';
+    if (cands.length || st.candLoading) {
+      const autoSuffix = st.source && !st.candidate ? ` · ${providerLabel(st.source)}` : '';
+      candHtml = `<div class="dm-section-title" style="margin-top:2px">弹幕源</div>
+        <div class="dm-sources" role="group" aria-label="弹幕源">
+          <button class="dm-source ${!st.candidate ? 'is-on' : ''}" data-p="dm-cand" data-id="">自动选择${esc(autoSuffix)}</button>
+          ${cands.map(c => `<button class="dm-source ${st.candidate === c.id ? 'is-on' : ''}" data-p="dm-cand" data-id="${esc(c.id)}" title="${esc(c.label)}">${esc(c.label)}</button>`).join('')}
+          ${st.candLoading && !cands.length ? `<span class="dm-source-hint"><span class="spinner dm-spin"></span> 正在匹配弹幕源…</span>` : ''}
+        </div>`;
+    }
     return `<div class="p-sheet p-sheet-dm" role="dialog" aria-label="弹幕">
       <div class="p-sheet-head">
         <div><div class="p-sheet-title">弹幕</div><div class="p-sheet-sub">在线匹配 + 本机发送，边看边聊</div></div>
@@ -1645,6 +1708,7 @@ export class Player {
           <button class="p-link-btn" data-p="dm-refresh" ${st.fetching ? 'disabled' : ''}>${icon('refresh', 14)} 刷新</button>
         </div>
         ${statusHtml}
+        ${candHtml}
         <div class="dm-send">
           <input id="mj-dm-input" class="p-input" type="text" maxlength="80" placeholder="${enabled ? '发一条弹幕，回车发送…' : '弹幕已关闭，点上方开关开启'}" ${enabled ? '' : 'disabled'} autocomplete="off">
           <select id="mj-dm-mode" class="p-input dm-mode" aria-label="弹幕位置" ${enabled ? '' : 'disabled'}>
@@ -1876,7 +1940,7 @@ export class Player {
     }
     if (!name) { this.scheduleIdle(800); return; }
     this.renderSheet();
-    if (name === 'danmaku') this.maybeFetchDanmaku();
+    if (name === 'danmaku') { this.maybeFetchDanmaku(); this.loadDanmakuCandidates(); }
     if (name === 'subs' && !this.sub.searched && !this.sub.loading) {
       const g = this.guessEpisodeNumbers();
       if (!this.sub.queryTitle) this.sub.queryTitle = this.item.title;

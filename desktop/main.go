@@ -35,7 +35,7 @@ import (
 	"mujian/internal/subtitle"
 )
 
-const appVersion = "1.0.6"
+const appVersion = "1.0.7"
 
 var (
 	user32               = windows.NewLazySystemDLL("user32.dll")
@@ -48,6 +48,7 @@ var (
 	procGetMonitorInfo   = user32.NewProc("GetMonitorInfoW")
 	procGetWindowRect    = user32.NewProc("GetWindowRect")
 	procGetCursorPos     = user32.NewProc("GetCursorPos")
+	procGetAsyncKeyState = user32.NewProc("GetAsyncKeyState")
 	procReleaseCapture   = user32.NewProc("ReleaseCapture")
 	procSendMessageW     = user32.NewProc("SendMessageW")
 	procPostMessageW     = user32.NewProc("PostMessageW")
@@ -136,6 +137,7 @@ const (
 	wmNCLButtonDown         = 0x00A1
 	wmClose                 = 0x0010
 	htCaption               = 2
+	vkLButton               = 0x01
 	wmActivate              = 0x0006
 	waInactive              = 0
 
@@ -209,10 +211,11 @@ type winCtrl struct {
 	style  uintptr
 	frame  rect
 	mu     sync.Mutex
-	isMax  bool
-	isFull atomic.Bool
-	isMini atomic.Bool
-	isTop  atomic.Bool
+	isMax    bool
+	isFull   atomic.Bool
+	isMini   atomic.Bool
+	isTop    atomic.Bool
+	dragging atomic.Bool
 }
 
 func newWinCtrl(wv webview2.WebView) *winCtrl {
@@ -450,22 +453,74 @@ func (c *winCtrl) ToggleFullscreen() bool {
 }
 
 func (c *winCtrl) StartDrag() {
-	// ReleaseCapture only affects the calling thread's mouse capture, and the
-	// mouse is captured by the UI thread (the WebView2 child window lives
-	// there). Running from the HTTP goroutine released nothing, so the
-	// DefWindowProc move loop started with a stale capture and exited at
-	// once — the window simply refused to be dragged. Dispatch to the UI
-	// thread and send the caption click from there.
-	done := make(chan struct{})
-	c.wv.Dispatch(func() {
-		_, _, _ = procReleaseCapture.Call()
-		_, _, _ = procSendMessageW.Call(c.hwnd, wmNCLButtonDown, htCaption, 0)
-		close(done)
-	})
-	select {
-	case <-done:
-	case <-time.After(30 * time.Second):
+	// Move the window with the mouse cursor until the left button is released.
+	// WebView2 keeps mouse capture in its own process, so neither
+	// -webkit-app-region nor a synthesized WM_NCLBUTTONDOWN moves the frame;
+	// a per-pointermove HTTP round trip also stalls whenever the page or the
+	// local connection is busy (the "sometimes draggable" report). A short
+	// native loop polling the cursor is independent of the page and the
+	// network, so dragging behaves the same every time.
+	if c.isFull.Load() || c.isMini.Load() {
+		return
 	}
+	if !c.dragging.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.dragging.Store(false)
+
+	var p0 point
+	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&p0))); r == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.isMax {
+		// Native title bars restore a maximized window under the cursor on
+		// drag; do the same so a maximized window can be dragged too.
+		c.isMax = false
+		fr := c.frame
+		if fr.width() < 240 || fr.height() < 180 {
+			fr = rect{Left: 0, Top: 0, Right: 1280, Bottom: 820}
+		}
+		w, h := fr.width(), fr.height()
+		x := int(p0.X) - int(w)/2
+		y := int(p0.Y) - 10
+		if y < 0 {
+			y = 0
+		}
+		restored := rect{Left: int32(x), Top: int32(y), Right: int32(x) + w, Bottom: int32(y) + h}
+		c.frame = restored
+		c.place(restored, swpNoZOrder|swpFrameChange|swpShowWindow)
+	}
+	cur := c.currentRect()
+	c.mu.Unlock()
+	if cur.width() < 100 || cur.height() < 100 {
+		return
+	}
+	x0, y0 := cur.Left, cur.Top
+	w, h := cur.width(), cur.height()
+	sx, sy := p0.X, p0.Y
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		state, _, _ := procGetAsyncKeyState.Call(vkLButton)
+		if state&0x8000 == 0 {
+			break // button released
+		}
+		var p point
+		if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&p))); r != 0 {
+			dx, dy := p.X-sx, p.Y-sy
+			c.mu.Lock()
+			if !c.isFull.Load() && !c.isMini.Load() {
+				next := rect{Left: x0 + dx, Top: y0 + dy, Right: x0 + dx + w, Bottom: y0 + dy + h}
+				if next != c.frame {
+					c.frame = next
+					c.place(next, swpNoSize|swpNoZOrder|swpNoActivate)
+				}
+			}
+			c.mu.Unlock()
+		}
+		time.Sleep(8 * time.Millisecond)
+	}
+	c.focusViewAsync()
 }
 
 func (c *winCtrl) Close() {
@@ -587,8 +642,8 @@ func main() {
 	// Keep the resident footprint low and predictable: soft 32 MiB Go heap
 	// ceiling and a slightly more eager GC. The heavy lifting (decoding,
 	// rendering) happens in WebView2, so the Go side stays tiny.
-	debug.SetMemoryLimit(32 << 20)
-	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(24 << 20)
+	debug.SetGCPercent(35)
 	var (
 		serve   = flag.Bool("serve", false, "run headless local server without a window")
 		addr    = flag.String("addr", "", "listen address, e.g. 127.0.0.1:8799 (default: random free port)")
@@ -629,9 +684,9 @@ func run(serve bool, addr, token string, debug bool) error {
 	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   12,
-		IdleConnTimeout:       45 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   10,
+		IdleConnTimeout:       20 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
 		ForceAttemptHTTP2:     true,
@@ -689,6 +744,7 @@ func run(serve bool, addr, token string, debug bool) error {
 		"--disable-background-timer-throttling",
 		"--disable-renderer-backgrounding",
 		"--disable-backgrounding-occluded-windows",
+		"--disk-cache-size=33554432",
 	}
 	if prev := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"); prev != "" {
 		args = append(args, prev)

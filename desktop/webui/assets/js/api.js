@@ -51,6 +51,7 @@ export const api = {
   },
   live(refresh = false) { return request(`/api/live?${qs({ refresh: refresh ? '1' : '' })}`); },
 
+  relatedSearch(q) { return request('/api/search?' + qs({ q, related: 1 })); },
   async streamSearch(q, { onEvent, signal } = {}) {
     const res = await fetch(`/api/search/stream?${qs({ q })}`, { signal, headers: { Accept: 'application/x-ndjson' } });
     if (!res.ok || !res.body) throw new Error(`搜索服务返回 HTTP ${res.status}`);
@@ -109,6 +110,7 @@ export const api = {
 
   // Danmaku
   danmakuFetch(payload) { return request('/api/danmaku/fetch', { method: 'POST', body: payload }); },
+  danmakuCandidates(payload) { return request('/api/danmaku/candidates', { method: 'POST', body: payload }); },
   danmakuLocal(key) { return request(`/api/danmaku/local?${qs({ key })}`); },
   danmakuSend(payload) { return request('/api/danmaku/send', { method: 'POST', body: payload }); },
   danmakuImport(payload) { return request('/api/danmaku/import', { method: 'POST', body: payload }); },

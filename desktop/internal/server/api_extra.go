@@ -48,6 +48,27 @@ func (s *Server) apiDanmakuImport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "imported": n, "items": s.dm.Local(in.Key)})
 }
 
+// apiDanmakuCandidates returns the online danmaku sources matching a title so
+// the player can offer a 弹幕源 picker instead of a single automatic match.
+func (s *Server) apiDanmakuCandidates(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req danmaku.FetchRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg := s.st.Settings().Danmaku
+	list := s.dm.Candidates(r.Context(), req, cfg)
+	if list == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "candidates": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "candidates": list})
+}
+
 func (s *Server) apiDanmakuFetch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")

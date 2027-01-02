@@ -633,13 +633,17 @@ func (s *Service) fetchBiliPagesDM(ctx context.Context, bvid string, pages []bil
 	return all, nil
 }
 
+// fetchBilibili keeps the combined PGC-then-UGC flow; the automatic fetch
+// path calls the two halves separately so iQiyi can sit between them.
 func (s *Service) fetchBilibili(ctx context.Context, req FetchRequest) providerOutcome {
-	// 1) Official bangumi / film library (best quality and episode mapping).
-	pgc := s.fetchBiliPGC(ctx, req)
-	if len(pgc.items) > 0 {
+	if pgc := s.fetchBiliPGC(ctx, req); len(pgc.items) > 0 {
 		return pgc
 	}
-	// 2) UGC fallback: uploads by users, matched by title, episode and duration.
+	return s.fetchBiliUGC(ctx, req)
+}
+
+// fetchBiliUGC matches user uploads by title, episode and duration.
+func (s *Service) fetchBiliUGC(ctx context.Context, req FetchRequest) providerOutcome {
 	var queries []string
 	qseen := map[string]bool{}
 	addQuery := func(s string) {
@@ -707,31 +711,37 @@ func (s *Service) fetchBilibili(ctx context.Context, req FetchRequest) providerO
 			break
 		}
 		tried++
-		pages, err := s.biliPages(ctx, c.v.BVID)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
+		out := s.fetchUGCVideo(ctx, req, c.v.BVID, c.v.Title)
+		if out.err == nil && len(out.items) > 0 {
+			return out
 		}
-		sel, offs, ok := pickPages(req, pages)
-		if !ok {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("视频《%s》是分P合集，时长不匹配当前影片", c.v.Title)
-			}
-			continue
+		if out.err != nil && firstErr == nil {
+			firstErr = out.err
 		}
-		items, err := s.fetchBiliPagesDM(ctx, c.v.BVID, sel, offs)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		return providerOutcome{items: items, matchedTitle: c.v.Title}
 	}
 	if firstErr == nil {
 		firstErr = errors.New("Bilibili 没有与当前影片足够匹配的视频")
 	}
 	return providerOutcome{err: firstErr}
+}
+
+// fetchUGCVideo pulls the danmaku of one UGC video (matching page for the
+// requested episode). Used by the automatic flow and the 弹幕源 picker.
+func (s *Service) fetchUGCVideo(ctx context.Context, req FetchRequest, bvid, title string) providerOutcome {
+	pages, err := s.biliPages(ctx, bvid)
+	if err != nil {
+		return providerOutcome{err: err}
+	}
+	sel, offs, ok := pickPages(req, pages)
+	if !ok {
+		return providerOutcome{err: fmt.Errorf("视频《%s》是分P合集，时长不匹配当前影片", title)}
+	}
+	items, err := s.fetchBiliPagesDM(ctx, bvid, sel, offs)
+	if err != nil {
+		return providerOutcome{err: err}
+	}
+	if len(items) == 0 {
+		return providerOutcome{err: errors.New("这个视频没有弹幕")}
+	}
+	return providerOutcome{items: items, matchedTitle: title}
 }

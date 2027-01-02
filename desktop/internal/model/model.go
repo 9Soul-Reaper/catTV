@@ -153,11 +153,23 @@ type DanmakuProviderStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
+// DanmakuCandidate is one matched online danmaku source for the current
+// title, shown as a selectable chip in the player's 弹幕源 list.
+type DanmakuCandidate struct {
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	Label    string `json:"label"`
+	Title    string `json:"title,omitempty"`
+	Episode  string `json:"episode,omitempty"`
+	Duration int    `json:"duration,omitempty"`
+}
+
 // DanmakuResult is the aggregated result of a fetch request.
 type DanmakuResult struct {
 	Items        []DanmakuItem           `json:"items"`
 	Source       string                  `json:"source"`
 	MatchedTitle string                  `json:"matchedTitle,omitempty"`
+	Candidate    string                  `json:"candidate,omitempty"`
 	Message      string                  `json:"message,omitempty"`
 	Count        int                     `json:"count"`
 	Cached       bool                    `json:"cached,omitempty"`

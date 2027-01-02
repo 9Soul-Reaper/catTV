@@ -380,7 +380,9 @@ public class DanmakuService {
         if (cacheDir == null) return null;
         String title = cleanTitle(JsonUtil.str(req, "title")).toLowerCase(Locale.ROOT);
         if (title.isEmpty()) title = JsonUtil.str(req, "title").trim().toLowerCase(Locale.ROOT);
-        String raw = title + "|" + JsonUtil.str(req, "year").trim() + "|s" + JsonUtil.i(req, "season", 0) + "|e" + JsonUtil.i(req, "episode", 0);
+        String raw = title + "|" + JsonUtil.str(req, "year").trim() + "|s" + JsonUtil.i(req, "season", 0) + "|e" + JsonUtil.i(req, "episode", 0) + "|m3";
+        String ck = JsonUtil.str(req, "candidate").trim();
+        if (!ck.isEmpty()) raw += "|c=" + ck;
         return new File(cacheDir, sha1(raw) + ".json");
     }
 
@@ -458,6 +460,8 @@ public class DanmakuService {
         }
         if (JsonUtil.i(req, "season", 0) < 0) { try { req.put("season", 0); } catch (Exception ignored) {} }
         if (JsonUtil.i(req, "episode", 0) < 0) { try { req.put("episode", 0); } catch (Exception ignored) {} }
+        String candPick = JsonUtil.str(req, "candidate").trim();
+        if (!candPick.isEmpty()) return fetchCandidate(req, cfg, candPick);
         if (!JsonUtil.b(req, "force", false)) {
             JSONObject cached = readCache(req);
             if (cached != null) return cached;
@@ -488,7 +492,13 @@ public class DanmakuService {
             if (finish(res, out, "弹弹play", msgs)) { writeCache(req, res); return res; }
         }
         if (bili) {
-            Outcome out = fetchBilibili(req);
+            Outcome pgc = fetchBiliPGC(req);
+            addProvider(providers, "哔哩哔哩番剧", pgc, msgs);
+            if (finish(res, pgc, "哔哩哔哩番剧", msgs)) { writeCache(req, res); return res; }
+            Outcome iq = IqiyiDanmaku.auto(req);
+            addProvider(providers, "爱奇艺", iq, msgs);
+            if (finish(res, iq, "爱奇艺", msgs)) { writeCache(req, res); return res; }
+            Outcome out = fetchBiliUGC(req);
             addProvider(providers, "bilibili", out, msgs);
             if (finish(res, out, "bilibili", msgs)) { writeCache(req, res); return res; }
         }
@@ -723,6 +733,7 @@ public class DanmakuService {
         String qTitle = JsonUtil.str(req, "title");
         double sim = dice(qTitle, h.title);
         if (sim < 0.55) sim = Math.max(sim, dice(qTitle, h.orgTitle));
+        if (sim < 0.75) return -1000;
         double score = sim * 100;
         if (sim >= 0.9) score += 20;
         int sn = parseSeason(h.title);
@@ -814,11 +825,13 @@ public class DanmakuService {
         for (String st : new String[]{"media_bangumi", "media_ft"}) {
             List<PgcHit> list;
             try { list = searchPGC(st, title); } catch (Exception e) { continue; }
+            long forcedSeason = JsonUtil.l(req, "forcedSeason", 0L);
             for (PgcHit h : list) {
+                if (forcedSeason > 0 && h.seasonId != forcedSeason) continue;
                 if (seen.containsKey(h.seasonId)) continue;
                 seen.put(h.seasonId, true);
                 h.score = scorePGCHit(req, h);
-                if (h.score < -500) continue;
+                if (forcedSeason <= 0 && h.score < -500) continue;
                 hits.add(h);
             }
         }
@@ -827,9 +840,10 @@ public class DanmakuService {
             @Override public int compare(PgcHit a, PgcHit b) { return Double.compare(b.score, a.score); }
         });
         String lastErr = null;
+        long forcedSeason2 = JsonUtil.l(req, "forcedSeason", 0L);
         for (int i = 0; i < hits.size() && i < 4; i++) {
             PgcHit h = hits.get(i);
-            if (h.score < 62) break;
+            if (forcedSeason2 <= 0 && h.score < 62) break;
             try {
                 List<PgcEpisode> eps = new ArrayList<>();
                 String seasonTitle = seasonEpisodes(h.seasonId, eps)[0];
@@ -983,6 +997,27 @@ public class DanmakuService {
 
     private Outcome fetchBiliUGC(JSONObject req) {
         Outcome out = new Outcome();
+        String forcedBvid = JsonUtil.str(req, "forcedBvid").trim();
+        if (!forcedBvid.isEmpty()) {
+            try {
+                List<BiliPage> pages = biliPages(forcedBvid);
+                List<Double> offsets = new ArrayList<>();
+                List<BiliPage> sel = pickPages(req, pages, offsets);
+                if (sel == null) { out.err = "该视频是分P合集，时长不匹配当前影片"; return out; }
+                JSONArray all = new JSONArray();
+                for (int i = 0; i < sel.size(); i++) {
+                    JSONArray part = fetchPageDM("https://www.bilibili.com/video/" + forcedBvid, sel.get(i).cid, offsets.get(i));
+                    for (int j = 0; j < part.length(); j++) all.put(part.opt(j));
+                }
+                if (all.length() == 0) { out.err = "该视频没有可用弹幕（可能已关闭弹幕或需要登录）"; return out; }
+                out.items = all;
+                out.matchedTitle = JsonUtil.str(req, "title");
+                return out;
+            } catch (Exception e) {
+                out.err = e.getMessage() == null ? "Bilibili 弹幕加载失败" : e.getMessage();
+                return out;
+            }
+        }
         String title = cleanTitle(JsonUtil.str(req, "title"));
         if (title.isEmpty()) title = JsonUtil.str(req, "title").trim();
         int ep = JsonUtil.i(req, "episode", 0);
@@ -1073,6 +1108,190 @@ public class DanmakuService {
             throw new IOException("弹弹play 返回 HTTP " + r.code + (msg.isEmpty() ? "" : "：" + msg));
         }
         return new String(data, StandardCharsets.UTF_8);
+    }
+
+    // Lists every online source that matches the title so the player can show
+    // a 弹幕源 picker (same contract as the Go backend).
+    public JSONArray candidates(JSONObject req, JSONObject cfg) {
+        JSONArray out = new JSONArray();
+        String title = cleanTitle(JsonUtil.str(req, "title"));
+        if (title.isEmpty()) title = JsonUtil.str(req, "title").trim();
+        if (title.isEmpty()) return out;
+        int ep = JsonUtil.i(req, "episode", 0);
+        try {
+            if (JsonUtil.i(req, "season", 0) <= 1) {
+                int sn = parseSeason(JsonUtil.str(req, "title"));
+                if (sn > 0) req.put("season", sn);
+            }
+            Map<Long, Boolean> seen = new HashMap<>();
+            List<PgcHit> hits = new ArrayList<>();
+            for (String st : new String[]{"media_bangumi", "media_ft"}) {
+                List<PgcHit> list;
+                try { list = searchPGC(st, title); } catch (Exception e) { continue; }
+                for (PgcHit h : list) {
+                    if (seen.containsKey(h.seasonId)) continue;
+                    seen.put(h.seasonId, true);
+                    h.score = scorePGCHit(req, h);
+                    if (h.score >= 62) hits.add(h);
+                }
+            }
+            Collections.sort(hits, new Comparator<PgcHit>() {
+                @Override public int compare(PgcHit a, PgcHit b) { return Double.compare(b.score, a.score); }
+            });
+            for (int i = 0; i < hits.size() && i < 3; i++) {
+                PgcHit h = hits.get(i);
+                JSONObject o = new JSONObject();
+                o.put("id", "pgc|" + h.seasonId); o.put("provider", "bilibili-pgc");
+                o.put("label", "哔哩哔哩番剧 · " + h.title); o.put("title", h.title);
+                out.put(o);
+            }
+        } catch (Exception ignored) {}
+        try {
+            JSONArray iq = IqiyiDanmaku.candidates(req);
+            for (int i = 0; i < iq.length(); i++) out.put(iq.opt(i));
+        } catch (Exception ignored) {}
+        try {
+            List<String> queries = new ArrayList<>();
+            if (ep > 0) { queries.add(title + " 第" + ep + "集"); queries.add(title + " 第" + ep + "话"); }
+            queries.add(title);
+            List<BiliVideo> vids = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (String q : queries) {
+                try { for (BiliVideo v : searchVideos(q)) if (seen.add(v.bvid)) vids.add(v); } catch (Exception ignored) {}
+                if (vids.size() >= 14) break;
+            }
+            final List<BiliVideo> ranked = new ArrayList<>(vids);
+            final Map<String, Double> scores = new HashMap<>();
+            for (BiliVideo v : ranked) scores.put(v.bvid, candidateScore(req, v));
+            Collections.sort(ranked, new Comparator<BiliVideo>() {
+                @Override public int compare(BiliVideo a, BiliVideo b) { return Double.compare(scores.get(b.bvid), scores.get(a.bvid)); }
+            });
+            int added = 0;
+            for (BiliVideo v : ranked) {
+                if (added >= 6 || scores.get(v.bvid) < 45) break;
+                JSONObject o = new JSONObject();
+                o.put("id", "bili|" + v.bvid); o.put("provider", "bilibili");
+                o.put("label", "哔哩哔哩 · " + v.title); o.put("title", v.title); o.put("duration", v.duration);
+                out.put(o); added++;
+            }
+        } catch (Exception ignored) {}
+        try {
+            String appId = JsonUtil.str(cfg, "dandanAppId").trim();
+            String secret = JsonUtil.str(cfg, "dandanAppSecret").trim();
+            if (!appId.isEmpty() && !secret.isEmpty()) {
+                String q = "anime=" + enc(title) + (ep > 0 ? "&episode=" + ep : "");
+                JSONObject m = JsonUtil.parseObj(signedDandanGet(cfg, "/api/v2/search/episodes", q), null);
+                JSONArray animes = m == null ? null : m.optJSONArray("animes");
+                int added = 0;
+                if (animes != null) {
+                    for (int i = 0; i < animes.length() && added < 3; i++) {
+                        JSONObject a = animes.optJSONObject(i);
+                        if (a == null) continue;
+                        JSONArray eps = a.optJSONArray("episodes");
+                        if (eps == null || eps.length() == 0) continue;
+                        JSONObject e = eps.optJSONObject(0);
+                        if (e == null) continue;
+                        String eid = JsonUtil.str(e, "episodeId");
+                        if (eid.isEmpty()) continue;
+                        JSONObject o = new JSONObject();
+                        o.put("id", "dandan|" + eid); o.put("provider", "dandan");
+                        o.put("label", "弹弹play · " + JsonUtil.str(a, "animeTitle")); o.put("title", JsonUtil.str(a, "animeTitle"));
+                        out.put(o); added++;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private JSONObject fetchCandidate(JSONObject req, JSONObject cfg, String cand) {
+        JSONObject res = new JSONObject();
+        try {
+            res.put("items", new JSONArray()); res.put("count", 0); res.put("source", "");
+            res.put("matchedTitle", ""); res.put("candidate", cand); res.put("message", ""); res.put("providers", new JSONArray());
+        } catch (Exception ignored) {}
+        if (!JsonUtil.b(req, "force", false)) {
+            JSONObject cached = readCache(req);
+            if (cached != null) { try { cached.put("candidate", cand); } catch (Exception ignored) {} return cached; }
+        }
+        String[] p = cand.split("\\|");
+        Outcome out = new Outcome();
+        String name = "";
+        try {
+            if (p.length >= 2 && "pgc".equals(p[0])) {
+                name = "哔哩哔哩番剧";
+                req.put("forcedSeason", Long.parseLong(p[1]));
+                out = fetchBiliPGC(req);
+            } else if (p.length >= 2 && "bili".equals(p[0])) {
+                name = "哔哩哔哩";
+                req.put("forcedBvid", p[1]);
+                out = fetchBiliUGC(req);
+            } else if (p.length >= 2 && "dandan".equals(p[0])) {
+                name = "弹弹play";
+                out = fetchDandanEpisode(cfg, p[1], JsonUtil.str(req, "title"));
+            } else if (p.length >= 2 && "iqiyi".equals(p[0])) {
+                name = "爱奇艺";
+                out = IqiyiDanmaku.fetch(req, p[1]);
+            } else {
+                res.put("message", "未知的弹幕源");
+                return res;
+            }
+        } catch (Exception e) {
+            try { res.put("message", e.getMessage() == null ? "弹幕源加载失败" : e.getMessage()); } catch (Exception ignored) {}
+            return res;
+        }
+        if (!out.ok()) {
+            try { res.put("message", out.err.isEmpty() ? "没有可用弹幕" : out.err); } catch (Exception ignored) {}
+            return res;
+        }
+        try {
+            JSONArray items = sortAndLimit(out.items);
+            res.put("items", items); res.put("count", items.length()); res.put("source", name);
+            res.put("matchedTitle", out.matchedTitle.isEmpty() ? JsonUtil.str(req, "title") : out.matchedTitle);
+            res.put("message", "已加载 " + items.length() + " 条弹幕 · " + name);
+            writeCache(req, res);
+        } catch (Exception ignored) {}
+        return res;
+    }
+
+    private Outcome fetchDandanEpisode(JSONObject cfg, String episodeId, String title) {
+        Outcome out = new Outcome();
+        try {
+            String cbody = signedDandanGet(cfg, "/api/v2/comment/" + enc(episodeId), "withRelated=true&chConvert=1");
+            JSONObject cm = JsonUtil.parseObj(cbody, null);
+            JSONArray comments = cm == null ? null : cm.optJSONArray("comments");
+            JSONArray items = new JSONArray();
+            if (comments != null) {
+                for (int i = 0; i < comments.length(); i++) {
+                    JSONObject c = comments.optJSONObject(i);
+                    if (c == null) continue;
+                    String[] pp = JsonUtil.str(c, "p").split(",");
+                    if (pp.length < 3) continue;
+                    double t; try { t = Double.parseDouble(pp[0]); } catch (Exception e) { continue; }
+                    int mode = 1; try { mode = Integer.parseInt(pp[1]); } catch (Exception ignored) {}
+                    if (mode != 4 && mode != 5) mode = 1;
+                    String color = "#FFFFFF";
+                    try {
+                        long cnum = Long.parseLong(pp[2]);
+                        if (cnum > 0x202020 && cnum <= 0xFFFFFF) color = String.format(Locale.ROOT, "#%06X", cnum);
+                    } catch (Exception ignored) {}
+                    String text = JsonUtil.str(c, "m").replaceAll("\\s+", " ").trim();
+                    if (text.isEmpty()) continue;
+                    JSONObject o = new JSONObject();
+                    o.put("id", "dandan-" + JsonUtil.str(c, "cid") + "-" + i);
+                    o.put("time", Math.round(t * 100) / 100.0);
+                    o.put("mode", mode); o.put("color", color); o.put("size", 25);
+                    o.put("text", text); o.put("source", "dandanplay");
+                    items.put(o);
+                }
+            }
+            if (items.length() == 0) { out.err = "弹弹play 没有可用弹幕"; return out; }
+            out.items = items; out.matchedTitle = title;
+            return out;
+        } catch (Exception e) {
+            out.err = e.getMessage() == null ? "弹弹play 请求失败" : e.getMessage();
+            return out;
+        }
     }
 
     private Outcome fetchDandan(JSONObject req, JSONObject cfg) {

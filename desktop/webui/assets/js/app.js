@@ -8,7 +8,7 @@ import {
 import { api, imageURL, posterURL, backdropURL, playableURL } from './api.js';
 import { Player } from './player.js';
 
-const APP_VERSION = '1.0.6';
+const APP_VERSION = '1.0.7';
 const ACCENTS = ['cinnabar', 'pine', 'indigo', 'ochre'];
 const LANGS = [
   { id: 'zh-cn', label: '简体中文' },
@@ -1230,6 +1230,52 @@ function historyFor(itemId) {
   return S.library.history?.[itemId] || null;
 }
 
+// Cast names arrive as a single comma/slash separated string from the CMS.
+function parsePeopleNames(raw, limit = 12) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw || '').split(/[\/,，、;；|]+/)) {
+    const n = part.trim();
+    if (!n || seen.has(n)) continue;
+    seen.add(n);
+    out.push(n);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+// "相关推荐" reuses items already loaded on the home shelves: same franchise
+// (shared title prefix) first, then titles of the same genre. Unrelated
+// same-source rows are never used as filler.
+function relatedForDetail(d, limit = 10) {
+  const seen = new Set([String(d.title || '').trim()]);
+  const title = String(d.title || '').trim();
+  const core = title.split(/[\s:：·\-—(（]/)[0] || title;
+  const prefix = core.slice(0, 2);
+  const typeKey = String(d.type || '').split(/[\/,，、]/)[0].trim();
+  const franchise = [];
+  const sameType = [];
+  for (const sec of (S.home?.sections || [])) {
+    for (const it of (sec.items || [])) {
+      if (!it || !it.id || !it.title || it.id === d.id) continue;
+      const t = String(it.title || '').trim();
+      if (prefix.length >= 2 && t.startsWith(prefix) && t !== title) franchise.push(it);
+      else if (typeKey && String(it.type || '').includes(typeKey)) sameType.push(it);
+    }
+  }
+  const out = [];
+  for (const list of [franchise, sameType]) {
+    for (const it of list) {
+      if (out.length >= limit) return out;
+      const k = String(it.title || '').trim();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(it);
+    }
+  }
+  return out;
+}
+
 function renderDetail(preserveScroll = false) {
   const content = $('#content'); if (!content || S.route.name !== 'detail') return;
   const st = S.detail;
@@ -1260,6 +1306,11 @@ function renderDetail(preserveScroll = false) {
   const playLabel = hist && histLine >= 0 && hist.position > 3 ? `继续播放 · ${hist.episodeName || '上次进度'} ${fmtTime(hist.position)}` : '立即播放';
   const bg = backdropURL(d);
   const poster = posterURL(d);
+  const castList = [
+    ...parsePeopleNames(d.director, 2).map(n => ({ n, role: '导演' })),
+    ...parsePeopleNames(d.actors, 12).map(n => ({ n, role: '演员' })),
+  ];
+  const related = relatedForDetail(d);
   const metaParts = [];
   if (d.year) metaParts.push(`<span>${esc(d.year)}</span>`);
   if (d.area) metaParts.push(`<span>${esc(d.area)}</span>`);
@@ -1320,6 +1371,13 @@ function renderDetail(preserveScroll = false) {
         </div>
         ${lines.length ? `<div class="line-tabs" id="detail-lines">${lineTabs}</div><div class="episode-grid" id="detail-episodes">${episodesMarkup(d, st.lineIndex, hist)}</div>` : `<div class="empty-state no-lines"><div class="empty-icon">${icon('film', 22)}</div><h3>「${esc(d.sourceName || '这个片源')}」暂时没有可播放的地址</h3><p>上游片源还没有上传这一部的正片，或只返回了网页播放页。可以重试一次，也会自动帮你到别的片源找同名影片。</p><div class="no-lines-actions"><button class="btn btn-primary btn-sm" data-action="detail-retry">${icon('refresh', 15)} 重新获取</button><button class="btn btn-ghost btn-sm" data-action="detail-research">${icon('search', 15)} 换片源搜索</button></div></div>`}
       </section>
+      ${castList.length ? `<section class="detail-section cast-section">
+        <div class="detail-section-head"><div class="detail-section-title">演职员</div><span class="section-sub">${castList.length} 人</span></div>
+        <div class="cast-row">${castList.map(c => {
+          const initial = Array.from(c.n)[0] || '?';
+          return `<div class="cast-card" title="${esc(c.n)} · ${esc(c.role)}"><span class="cast-avatar" aria-hidden="true">${esc(initial)}</span><b>${esc(c.n)}</b><span class="cast-role">${esc(c.role)}</span></div>`;
+        }).join('')}</div>
+      </section>` : ''}
       <section class="detail-section">
         <div class="detail-section-head"><div class="detail-section-title">影片信息</div></div>
         <div class="fact-grid">
@@ -1331,10 +1389,54 @@ function renderDetail(preserveScroll = false) {
           ${d.updatedAt ? `<div><span>更新时间</span><b>${esc(d.updatedAt)}</b></div>` : ''}
         </div>
       </section>
+      <section class="detail-section related-section" id="detail-related" ${related.length ? '' : 'hidden'}>
+        <div class="detail-section-head"><div class="detail-section-title">相关推荐</div><span class="section-sub" data-related-sub>${related.length ? `同类影片 · ${related.length} 部` : ''}</span></div>
+        <div class="related-grid" id="detail-related-grid">${related.map(it => posterCard(it)).join('')}</div>
+      </section>
     </div>
   </div>`;
   content.innerHTML = html;
   content.scrollTop = preserveScroll ? scroll : 0;
+  if (related.length < 4) fillRelatedFromSearch(d);
+}
+
+// When the loaded home shelves do not carry enough related titles, refine
+// with one background title search (franchise matches such as 猫和老鼠 系列).
+const _relatedCache = new Map();
+async function fillRelatedFromSearch(d) {
+  const core = String(d.title || '').split(/[\s:：·\-—(（]/)[0].trim();
+  if (core.length < 2) return;
+  const ck = core + '|' + d.id;
+  let items = _relatedCache.get(ck);
+  if (!items) {
+    try {
+      const res = await api.relatedSearch(core);
+      const seen = new Set([String(d.title || '').trim()]);
+      items = [];
+      for (const g of (res.groups || [])) {
+        for (const it of (g.items || [])) {
+          const t = String(it.title || '').trim();
+          if (!t || seen.has(t) || !(t.includes(core) || core.includes(t))) continue;
+          seen.add(t);
+          items.push(it);
+        }
+      }
+      items = items.slice(0, 10);
+      _relatedCache.set(ck, items);
+    } catch { return; }
+  }
+  if (!items.length) return;
+  if (S.route.name !== 'detail' || !S.detail.data || S.detail.data.id !== d.id) return;
+  const sec = $('#detail-related');
+  const grid = $('#detail-related-grid');
+  if (!sec || !grid) return;
+  const existing = new Set(Array.from(grid.querySelectorAll('.poster-name')).map(e => e.textContent.trim()));
+  const fresh = items.filter(it => it.title && !existing.has(String(it.title).trim()) && it.title !== d.title).slice(0, 10);
+  if (!fresh.length) return;
+  grid.insertAdjacentHTML('beforeend', fresh.map(it => posterCard(it)).join(''));
+  sec.hidden = false;
+  const sub = sec.querySelector('[data-related-sub]');
+  if (sub) sub.textContent = `同类影片 · ${grid.children.length} 部`;
 }
 
 function episodesMarkup(d, lineIndex, hist) {
@@ -2520,17 +2622,21 @@ function bindEvents() {
   });
 
   // Titlebar drag + double click maximize.
-  // Window dragging is driven from JS pointer events and POST /api/window/move
-  // because WebView2 keeps mouse capture in its own process, so neither
-  // -webkit-app-region nor ReleaseCapture/WM_NCLBUTTONDOWN can move the window.
+  // The window movement itself runs in a native cursor-tracking loop
+  // (POST /api/window/drag): WebView2 keeps mouse capture in its own process
+  // and a per-pointermove HTTP round trip stalled whenever the page or the
+  // local socket was busy, which is why dragging "sometimes" did nothing.
+  // JS only detects the drag threshold, handles click suppression and keeps a
+  // slow per-move fallback for hosts without the native route.
   const titlebar = $('#titlebar');
   if (titlebar) {
     let drag = null;
+    let suppressClick = false;
     let moveRaf = 0;
     let moveInFlight = false;
     let pendingPos = null;
     let lastSent = { x: NaN, y: NaN };
-    let suppressClick = false;
+    const dragOrigin = { x: 0, y: 0, ready: false };
 
     const flushMove = () => {
       moveRaf = 0;
@@ -2545,12 +2651,12 @@ function bindEvents() {
         if (pendingPos && !moveRaf) moveRaf = requestAnimationFrame(flushMove);
       });
     };
-    const queueMove = () => {
-      if (!drag || !drag.ready || !drag.moved) return;
+    const queueMove = e => {
+      if (!drag || !drag.fallback || !dragOrigin.ready) return;
       const dpr = window.devicePixelRatio || 1;
       pendingPos = {
-        x: Math.round(drag.ox + drag.dx * dpr),
-        y: Math.round(drag.oy + drag.dy * dpr),
+        x: Math.round(dragOrigin.x + (e.screenX - drag.sx) * dpr),
+        y: Math.round(dragOrigin.y + (e.screenY - drag.sy) * dpr),
       };
       if (!moveRaf) moveRaf = requestAnimationFrame(flushMove);
     };
@@ -2562,45 +2668,45 @@ function bindEvents() {
       titlebar.classList.remove('is-dragging');
       if (moved) {
         suppressClick = true;
-        setTimeout(() => { suppressClick = false; }, 60);
+        setTimeout(() => { suppressClick = false; }, 90);
       }
     };
+    const draggableTarget = e => e.button === 0 &&
+      !e.target.closest('button, input, a, select, textarea, .searchbox, .search-suggest, .window-controls');
 
     titlebar.addEventListener('pointerdown', e => {
-      if (e.button !== 0) return;
-      if (e.target.closest('button, input, a, .search-slot, .source-pill, .window-controls, .history-nav')) return;
-      if (!S.windowMode) return; // browser / headless preview has no native window
-      const id = e.pointerId;
-      drag = { id, sx: e.screenX, sy: e.screenY, dx: 0, dy: 0, ox: 0, oy: 0, moved: false, ready: false };
-      // Do not capture on pointerdown: capturing retargets the click event to
-      // the titlebar and breaks normal clicks on the brand / buttons. Capture
-      // only once the pointer has actually moved past the drag threshold.
-      api.window('state').then(st => {
-        if (!drag || drag.id !== id) return;
-        if (st && st.ok !== false) {
-          drag.ox = Number(st.x) || 0;
-          drag.oy = Number(st.y) || 0;
-          drag.ready = true;
-          queueMove();
-        }
-      }).catch(() => {});
+      if (!draggableTarget(e) || !S.windowMode) return;
+      drag = { id: e.pointerId, sx: e.screenX, sy: e.screenY, moved: false, native: false, fallback: false, last: e };
+      dragOrigin.ready = false;
     });
-    titlebar.addEventListener('pointermove', e => {
+    window.addEventListener('pointermove', e => {
       if (!drag || e.pointerId !== drag.id) return;
-      drag.dx = e.screenX - drag.sx;
-      drag.dy = e.screenY - drag.sy;
+      drag.last = e;
       if (!drag.moved) {
-        if (Math.abs(drag.dx) + Math.abs(drag.dy) < 2) return;
+        if (Math.abs(e.screenX - drag.sx) + Math.abs(e.screenY - drag.sy) < 3) return;
         drag.moved = true;
         titlebar.classList.add('is-dragging');
-        try { titlebar.setPointerCapture(drag.id); } catch {}
+        drag.native = true;
+        // The native loop runs until the mouse button is released.
+        api.window('drag').then(res => {
+          if (!res || res.ok === false || res.headless) throw new Error('native drag unavailable');
+        }).catch(() => {
+          if (!drag) return;
+          drag.fallback = true;
+          api.window('state').then(st => {
+            if (st && st.ok !== false) {
+              dragOrigin.x = Number(st.x) || 0;
+              dragOrigin.y = Number(st.y) || 0;
+              dragOrigin.ready = true;
+              if (drag.last) queueMove(drag.last);
+            }
+          }).catch(() => {});
+        });
       }
-      e.preventDefault();
-      queueMove();
+      if (drag.fallback) { e.preventDefault(); queueMove(e); }
     });
-    titlebar.addEventListener('pointerup', endDrag);
-    titlebar.addEventListener('pointercancel', endDrag);
-    titlebar.addEventListener('lostpointercapture', endDrag);
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
     titlebar.addEventListener('click', e => {
       if (!suppressClick) return;
       suppressClick = false;
@@ -2608,7 +2714,7 @@ function bindEvents() {
       e.stopPropagation();
     }, true);
     titlebar.addEventListener('dblclick', e => {
-      if (e.target.closest('button, input, .brand, .search-slot, .source-pill, .window-controls')) return;
+      if (e.target.closest('button, input, .search-slot, .source-pill, .window-controls')) return;
       api.window('maximize').catch(() => {});
     });
   }

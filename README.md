@@ -1,16 +1,16 @@
-# catTV v1.0.6 · 喵一下，开播
+# catTV v1.0.7 · 喵一下，开播
 
 > 一只住在你电脑里的看片猫。轻量、快、干净、本地优先。
 
-![catTV](https://img.shields.io/badge/version-1.0.6-F3A651?style=flat-square)
+![catTV](https://img.shields.io/badge/version-1.0.7-F3A651?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20Linux-2b2b2b?style=flat-square)
-![Size](https://img.shields.io/badge/Windows%20EXE-2.8%20MB-2b2b2b?style=flat-square)
-![Android](https://img.shields.io/badge/Android%20APK-0.47%20MB-2b2b2b?style=flat-square)
+![Size](https://img.shields.io/badge/Windows%20EXE-2.6%20MB-2b2b2b?style=flat-square)
+![Android](https://img.shields.io/badge/Android%20APK-0.28%20MB-2b2b2b?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-3c8c5a?style=flat-square)
 
 **catTV** 是一款免费、开源、本地优先的影视聚合播放器。它不生产内容，只做一件事：把公开维护的片源接口、直播列表、字幕和弹幕，收拾成一个**打开就能看、没有广告套路、不会卡顿**的小放映厅。
 
-- 🐱 **小到离谱**：Windows 单文件 EXE 约 **2.7 MB**（UPX 压缩），Android APK 约 **0.39 MB**，Linux 便携包约 **2.5 MB**，空载 Go 核心堆约 **1.7 MB**。
+- 🐱 **小到离谱**：Windows 单文件 EXE 约 **2.6 MB**（UPX 压缩），Android APK 约 **0.28 MB**，Linux 便携包约 **2.5 MB**，空载 Go 核心堆约 **1.7 MB**。
 - 🧊 **真·毛玻璃**：鲜明的环境光晕 + 高饱和冷萃玻璃，顶栏、侧栏、Hero 文字卡、筛选条、详情/设置面板与弹窗都是可见的磨砂玻璃。
 - ⚡ **快**：首页货架落盘 + 启动预热，重启后首屏**毫秒级**出屏并静默刷新；搜索边搜边出（先出第一页结果，再补深层页），起播 2–5 秒；hls.js 只在开播时按需加载。
 - ⬆️ **应用内更新**：发现新版本后在软件里直接下载（实时进度 / 网速 / 校验）、点「重启并安装」自动替换并重开，**不再跳浏览器**；旧版服务不支持时自动回退发布页。
@@ -30,10 +30,10 @@
 
 | 系统 | 安装包 | 大小（约） | 说明 |
 | --- | --- | --- | --- |
-| Windows 10/11 x64 | `catTV-1.0.6-windows-x64.exe` | 2.7 MB | 单文件绿色版，双击即用；依赖系统 WebView2 运行时（Win11 自带，Win10 可能需要安装） |
-| Android 7.0+ | `catTV-1.0.6-android.apk` | 0.39 MB | 纯 API 实现、零第三方库；支持原生画中画 |
-| Linux x64（通用） | `catTV-1.0.6-linux-x64.tar.gz` | 2.5 MB | 便携包：解压后 `./catTV`，可 `bash install.sh` 装入应用菜单 |
-| Linux x64（Debian/Ubuntu） | `catTV-1.0.6-linux-amd64.deb` | 2.5 MB | `sudo apt install ./catTV-1.0.6-linux-amd64.deb` |
+| Windows 10/11 x64 | `catTV-1.0.7-windows-x64.exe` | 2.6 MB | 单文件绿色版，双击即用；依赖系统 WebView2 运行时（Win11 自带，Win10 可能需要安装） |
+| Android 7.0+ | `catTV-1.0.7-android.apk` | 0.28 MB | 纯 API 实现、零第三方库；支持原生画中画 |
+| Linux x64（通用） | `catTV-1.0.7-linux-x64.tar.gz` | 2.5 MB | 便携包：解压后 `./catTV`，可 `bash install.sh` 装入应用菜单 |
+| Linux x64（Debian/Ubuntu） | `catTV-1.0.7-linux-amd64.deb` | 2.5 MB | `sudo apt install ./catTV-1.0.7-linux-amd64.deb` |
 | 校验文件 | `SHA256SUMS.txt` | < 1 KB | 所有发布资产的 SHA-256 |
 
 > 所有安装包均从本仓库源码构建（本地与 GitHub Actions 使用同一套脚本，CI 每次推送都会在三端重新构建并跑健康检查），并附带 SHA-256 校验；你也可以按下方「从源码构建」自行编译。
@@ -42,11 +42,11 @@
 
 ```powershell
 # 双击即可；常用命令行参数：
-catTV-1.0.6-windows-x64.exe                     # 正常启动（WebView2 窗口）
-catTV-1.0.6-windows-x64.exe --version           # 打印版本
-catTV-1.0.6-windows-x64.exe --debug             # 打开开发者工具与右键菜单
-catTV-1.0.6-windows-x64.exe --data-dir D:\catTV # 指定数据目录
-catTV-1.0.6-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无窗口本地服务
+catTV-1.0.7-windows-x64.exe                     # 正常启动（WebView2 窗口）
+catTV-1.0.7-windows-x64.exe --version           # 打印版本
+catTV-1.0.7-windows-x64.exe --debug             # 打开开发者工具与右键菜单
+catTV-1.0.7-windows-x64.exe --data-dir D:\catTV # 指定数据目录
+catTV-1.0.7-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无窗口本地服务
 ```
 
 默认数据目录为 `%APPDATA%\catTV`（若检测到旧版目录会自动沿用，收藏与观看历史不丢）。首次启动会在后台实测并同步内置精选源仓，界面不会卡在启动页。
@@ -63,13 +63,13 @@ catTV-1.0.6-windows-x64.exe --serve --addr 127.0.0.1:8799 --token <TOKEN>  # 无
 
 ```bash
 # 便携包
-tar xzf catTV-1.0.6-linux-x64.tar.gz
-cd catTV-1.0.6-linux-x64
+tar xzf catTV-1.0.7-linux-x64.tar.gz
+cd catTV-1.0.7-linux-x64
 ./catTV                 # 启动本地服务并用默认浏览器打开界面
 bash install.sh         # 可选：安装到 ~/.local/bin 并注册应用菜单
 
 # DEB
-sudo apt install ./catTV-1.0.6-linux-amd64.deb
+sudo apt install ./catTV-1.0.7-linux-amd64.deb
 catTV
 ```
 
@@ -137,7 +137,17 @@ Linux 版是一个零依赖的静态 Go 核心，启动后在回环地址提供�
 
 ---
 
-## v1.0.6 更新说明
+## v1.0.7 更新说明
+
+- 🪟 **窗口拖动改成原生拖动，不再「有时能拖有时不能」**：原来靠 JS 每次 `pointermove` 发一个 HTTP 请求去挪窗口，页面一忙或请求在途就整段拖动丢失；最大化时拖动直接无效；标题栏大部分区域被控件占住。现在改为 Go 侧的原生光标轮询循环（`GetCursorPos` + `GetAsyncKeyState`，8ms 步进，松手即停）：拖动与页面/网络无关，最大化时拖动会先把窗口还原到光标下再继续拖；可拖区域扩大到标题栏除按钮、输入框、搜索框、窗口按钮外的全部空白。JS 只在移动超过 3px 时触发一次原生拖动请求，并保留旧的逐帧移动作为兜底。
+- 💬 **弹幕源从 1 个变成多个**：新增 **爱奇艺**（免密钥：搜索 → 专辑分集 → 300 秒 zlib 分片；实测《狂飙》第 1 集 5666 条）；B 站拆成「哔哩哔哩番剧（官方番剧/影视库）」与「哔哩哔哩（用户投稿）」两档；配置弹弹play / 自建 danmu_api 时也会出现在列表里。播放器弹幕面板新增「弹幕源」标签（自动选择 + 各候选），点一下就能切换，切换会取消在途的旧请求；自动选择顺序改为 **番剧 → 爱奇艺 → B站投稿**，并把番剧标题匹配门槛提到 0.75（修掉「弹速狂飙」错配成「狂飙」这类问题）；弹幕缓存加入匹配策略版本（`m3`），旧错配缓存自动作废。桌面、Linux、Android 三端同款接口与界面。
+- 🎭 **详情页借鉴改进**：新增「演职员」横排头像卡（导演 + 主演，取片源提供的姓名生成首字头像，片源不提供照片）与「相关推荐」海报墙（先同系列前缀，其次同类型；首页货架不够时后台按片名补充，不写入搜索历史）。
+- 📦 **体积继续下降**：Android APK 391 KB → **278 KB（-27%）**：Android 直接使用系统 WebView 的原生 HLS，构建时剔除 hls.js，并改用 esbuild 压缩后的前端资源与 WebP 图标；Windows EXE 2.70 MB → **2.60 MB**、Linux tar.gz 2.49 MB → **2.45 MB**（前端资源压缩 + 去掉 `x/text` 依赖，改用内置 GBK 表解码字幕）。
+- 🧠 **占用继续收紧**：Go 堆上限 32→24 MB、GC 50→35；WebView2 磁盘缓存 64→32 MB；详情缓存 180/240→120/160，图片缓存 120→80（保留 48），空闲连接 64/12/45s→32/10/20s；HLS 缓冲 VOD 30s/36MB→24s/26MB、直播 16s/20MB→12s/14MB；启动零网络请求、首页/直播快照懒加载。实测无窗口核心空闲 27.1 MB（常驻工作集），连续 15 次首页请求后 28.1 MB。
+- ⚡ **更快**：首页首窗 1.1s→0.7s、硬上限 3.6s→3.0s；直播等待 6s→3.8s；Android 首页等待 3.6s→1.0s、直播 4.8s→3.0s、搜索探针 6.5s→5.0s；首启同步延后 900ms。
+- 🛡 顺带修掉 CSP 拦截 hls.js blob worker 的问题（新增 `worker-src 'self' blob:`），播放器不再报 CSP 错误。
+
+### v1.0.6 更新说明
 
 - 🖱 **「清空记录」按钮修好**：根因是双击 / 连点时第二击落在刚出现的确认弹窗遮罩上，被当成「点外面取消」——弹窗秒关、记录没清。现在确认框不再响应遮罩点击，打开后 350ms 内忽略背景点击；按钮文案区分「清空观看记录 / 清空搜索记录 / 确认清空」。
 - 🛡 **成人内容全链路拦截**：以前靠标题词库，隐晦标题会漏。现在审计每个站点的分类表，把成人分类按「分类 ID + 分类名」记住，凡属于这些分类的条目与详情一律拒绝（标题再正常也进不来）；JSON / XML / 详情 / 缓存 / 输出全部复检，旧版缓存自动作废。Android 同步补齐 XML 过滤、分类过滤与详情拦截。
@@ -212,16 +222,16 @@ docs/             架构、源协议、字幕弹幕、更新日志与横幅
 
 # Windows（Go 1.23+，Git Bash / Linux 交叉编译）
 # 脚本会自动检测 upx（PATH 或 ../.tools/upx/upx-5.3.1-win64/upx.exe，也可用 UPX_BIN 指定）并压缩 EXE
-bash scripts/build-windows.sh          # → dist/catTV-1.0.6-windows-x64.exe（约 2.7 MB）
+bash scripts/build-windows.sh          # → dist/catTV-1.0.7-windows-x64.exe（约 2.7 MB）
 # 若需自定义 EXE 图标资源：go install github.com/akavel/rsrc@v0.10.2
 #   cd desktop && rsrc -ico ../branding/icon.ico -arch amd64 -o rsrc_windows_amd64.syso
 
 # Linux（在 Linux / WSL 或交叉编译；同样自动 UPX 压缩核心）
-bash scripts/build-linux.sh            # → dist/catTV-1.0.6-linux-x64.tar.gz + .deb
+bash scripts/build-linux.sh            # → dist/catTV-1.0.7-linux-x64.tar.gz + .deb
 
 # Android（JDK 17 + Android SDK platforms;android-35 + build-tools 35，无需 Gradle）
 export ANDROID_SDK_ROOT=/path/to/android-sdk
-bash android/scripts/build-apk.sh      # → android/build/catTV-1.0.6-android.apk
+bash android/scripts/build-apk.sh      # → android/build/catTV-1.0.7-android.apk
 
 # 图标重建（需要 playwright-core 与 Chromium/Edge）
 node scripts/gen-icons.js

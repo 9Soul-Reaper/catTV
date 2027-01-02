@@ -379,3 +379,26 @@ WebView2 的鼠标捕获在浏览器进程，宿主线程 `ReleaseCapture()` 无
 - Android launcher 图标 PNG→WebP（quality 92），APK 481KB → 391KB；
 - 结果（相对已发布的 v1.0.5）：EXE 2,915,840→2,770,944；APK 477,413→391,408；tar.gz 2,754,735→2,611,019；deb 2,764,544→2,622,148。
 - 同版安卓适配：首启同步 16 并发/110 秒等待与 10 源兜底；根视图按 systemBars|displayCutout|ime 留安全区；原生桥 `setFullscreen` 横屏全屏；移动布局整体重排；PresetVersion 9 触发重审计。
+
+
+## 16. v1.0.7：原生拖动、多弹幕源、详情页、体积与占用
+
+### 16.1 窗口拖动（main.go）
+`winCtrl.StartDrag()` 改为原生循环：`GetCursorPos` 取起点与窗口矩形，随后每 8ms 检查 `GetAsyncKeyState(VK_LBUTTON)` 与光标位移，`SetWindowPos(SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)` 跟随；最长 60s 保护。若 `isMax` 则先按光标位置还原为 `frame` 尺寸再继续拖。`/api/window/drag` 阻塞至松手并返回 `dragged`；前端 `app.js` 在 `pointermove` 超过 3px 时只调用一次 `api.window('drag')`，失败时回落到旧的 `/api/window/move` 逐帧移动。
+
+### 16.2 多弹幕源（Go + Java）
+- 新增 `danmaku.Candidates()`：并行收集 B站番剧（PGC，sim ≥ 0.75）、爱奇艺、B站投稿（UGC）、弹弹play/自建 danmu_api；缓存 10 分钟。
+- 新增 `danmaku/iqiyi.go`：`search.video.iqiyi.com/o` 搜索 → `pcw-api.iqiyi.com/albums/album/avlistinfo` 分集 → `cmts.iqiyi.com/bullet/{A}/{B}/{tvid}_300_{n}.z`（zlib XML）；`fetchCandidate` 以 `iqiyi|albumId` 直接取。Java 端 `IqiyiDanmaku.java` 同逻辑。
+- `Fetch` 自动顺序：自定义 → 弹弹play → B站番剧 → 爱奇艺 → B站投稿；`cacheKey` 追加 `|m3`（匹配策略版本）。`/api/danmaku/candidates` 与 `fetch` 的 `candidate` 参数贯通 Go/Java；播放器 `sheetDanmaku` 渲染「弹幕源」chips。
+- 修正 PGC 误匹配：`scorePGCHit` sim < 0.75 返回 -1000。
+
+### 16.3 详情页
+`renderDetail` 增加演职员（导演 + 主演，姓名首字头像）与相关推荐（同前缀系列 → 同类型；不足 4 条时 `fillRelatedFromSearch` 调 `/api/search?related=1`，不写搜索历史）。
+
+### 16.4 体积与占用
+- 前端资源 `scripts/minify-web.mjs`（esbuild）生成 `webui/min/`，`pack_embed.go` / `build-apk.sh` 优先使用；
+- Android 剔除 hls.js，走系统 WebView 原生 HLS；
+- 字幕 GBK 解码改内置 `[126][190]uint16` 表（`subtitle/gbk_table.go`），移除 `golang.org/x/text`；
+- 运行参数（本版）：`SetMemoryLimit(24<<20)`、`GCPercent(35)`、`--disk-cache-size=33554432`、详情缓存 120/160、图片缓存 80/48、连接池 32/10/20s、HLS 缓冲 VOD 24s/26MB 直播 12s/14MB、首页 700ms/3000ms、直播 3800ms；Android 首页 1000ms、直播 3000ms、探针 3500/5000ms。
+- 体积结果：EXE 2,727,424 B；APK 284,831 B；tar.gz 2,567,073 B；deb 2,579,406 B。无窗口核心实测 27.1 MB（空闲）/ 28.1 MB（15 次首页请求后）。
+

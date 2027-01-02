@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO="${1:-9Soul-Reaper/catTV}"
 OWNER="${REPO%%/*}"; NAME="${REPO##*/}"
-VERSION="1.0.6"
+VERSION="1.0.7"
 : "${GITHUB_TOKEN:?请先设置 GITHUB_TOKEN（需要 repo 与 workflow 权限）}"
 API="https://api.github.com"
 AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json")

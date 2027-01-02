@@ -38,6 +38,14 @@ func main() {
 			if err != nil {
 				return err
 			}
+			// Use the esbuild-minified twin (scripts/minify-web.mjs writes it
+			// under min/) when one exists; the readable source stays the source
+			// of truth for development.
+			if compressible[strings.ToLower(filepath.Ext(p))] {
+				if m, merr := os.ReadFile(filepath.Join("min", filepath.FromSlash(rel))); merr == nil && len(m) > 0 {
+					data = m
+				}
+			}
 			rawTotal += len(data)
 			dst := filepath.Join(out, filepath.FromSlash(rel))
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {

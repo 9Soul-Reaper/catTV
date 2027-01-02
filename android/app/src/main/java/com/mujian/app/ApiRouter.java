@@ -16,7 +16,7 @@ import java.util.regex.Pattern;
 
 /** Android implementation of the desktop's local HTTP API (same JSON shapes). */
 public class ApiRouter implements LocalServer.Handler {
-    public static final String VERSION = "1.0.6";
+    public static final String VERSION = "1.0.7";
 
     private final Store store;
     private final SourceEngine engine;
@@ -82,6 +82,7 @@ public class ApiRouter implements LocalServer.Handler {
                 case "subtitles/search": apiSubtitleSearch(ex); break;
                 case "subtitles/download": apiSubtitleDownload(ex); break;
                 case "subtitles/convert": apiSubtitleConvert(ex); break;
+                case "danmaku/candidates": apiDanmakuCandidates(ex); break;
                 case "danmaku/fetch": apiDanmakuFetch(ex); break;
                 case "danmaku/local": apiDanmakuLocal(ex); break;
                 case "danmaku/send": apiDanmakuSend(ex); break;
@@ -605,6 +606,16 @@ public class ApiRouter implements LocalServer.Handler {
     }
 
     // ------------------------------------------------------------------ danmaku
+
+    private void apiDanmakuCandidates(Exchange ex) throws Exception {
+        if (!isPost(ex)) { ex.sendErr(405, "method not allowed"); return; }
+        JSONObject req = body(ex);
+        JSONObject cfg = store.rawSettings().optJSONObject("danmaku");
+        JSONObject out = new JSONObject();
+        out.put("ok", true);
+        out.put("candidates", danmaku.candidates(req, cfg));
+        ex.sendJson(200, out);
+    }
 
     private void apiDanmakuFetch(Exchange ex) throws Exception {
         if (!isPost(ex)) { ex.sendErr(405, "method not allowed"); return; }

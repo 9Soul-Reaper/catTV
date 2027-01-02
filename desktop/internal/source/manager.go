@@ -833,13 +833,13 @@ func (m *Manager) storeDetail(key string, d *model.Detail) {
 	if m.detailCache == nil {
 		m.detailCache = map[string]detailCacheEntry{}
 	}
-	if len(m.detailCache) >= 180 {
+	if len(m.detailCache) >= 120 {
 		for k, v := range m.detailCache {
 			if time.Since(v.at) > 5*time.Minute {
 				delete(m.detailCache, k)
 			}
 		}
-		if len(m.detailCache) >= 240 {
+		if len(m.detailCache) >= 160 {
 			m.detailCache = map[string]detailCacheEntry{}
 		}
 	}

@@ -2,6 +2,24 @@
 
 All notable changes to catTV are documented here. The format loosely follows Keep a Changelog and the project uses semantic versioning.
 
+## [1.0.7] - 2027-01-02
+
+### Fixed
+- **Titlebar drag was intermittent**: the window followed the pointer through one `POST /api/window/move` per `pointermove`; whenever the page or the local socket was busy, moves were dropped mid-drag, dragging did nothing while maximized, and most of the titlebar was covered by non-draggable controls. `winCtrl.StartDrag` now runs a native cursor loop (`GetCursorPos` + `GetAsyncKeyState`, 8 ms tick, ends when the left button is released), restores a maximized window under the cursor before dragging, and JS only starts it after a 3 px threshold (click suppression preserved). The old per-move path stays as a fallback; `/api/window/drag` reports whether the pointer actually moved.
+- **Wrong Bilibili bangumi match**: `scorePGCHit` accepted partial title overlaps, so e.g. 「弹速狂飙」 was attached to 「狂飙」 (and cached for 12 h). It now requires similarity ≥ 0.75, and the danmaku cache key carries a matching-policy version (`m3`) so stale wrong matches are ignored.
+- **hls.js worker blocked by CSP**: the strict policy lacked `worker-src`, so hls.js fell back from its worker with a console CSP error. Added `worker-src 'self' blob:`.
+- **Android 弹幕候选接口缺失**：Java 端原先没有弹幕源候选接口，只能单一来源；现已在 `IqiyiDanmaku.java` / `DanmakuService.candidates` / `ApiRouter` 补齐同款路由与逻辑。
+
+### Added
+- **多弹幕源 (multi-source danmaku)**: new keyless **iQiyi** provider (public search → album episode list → 300 s zlib bullet segments; verified 5666 comments for 狂飙 ep.1). Bilibili is split into 「哔哩哔哩番剧」 (official PGC) and 「哔哩哔哩」 (UGC uploads); DandanPlay / self-hosted danmu_api join when configured. New endpoints `POST /api/danmaku/candidates` and `POST /api/danmaku/fetch` with `candidate`; the danmaku sheet shows 弹幕源 chips (自动选择 + each match) and switching supersedes an in-flight request. Auto order is PGC → iQiyi → UGC. Implemented in Go and Java with identical contracts.
+- **Detail page**: 演职员 row (director + cast initials avatars) and 相关推荐 poster wall (same franchise prefix first, then same genre; filled asynchronously with one title search when the home shelves are thin — never added to search history).
+- `scripts/minify-web.mjs` (esbuild) minifies the web assets into `desktop/webui/min/`; `pack_embed.go` and `build-apk.sh` prefer those files. `min/` is git-ignored.
+
+### Changed
+- **Smaller**: APK 391,408 → **284,831 B (-27%)** (hls.js removed from Android — system WebView plays HLS natively — plus minified assets + WebP icons); Windows EXE 2,770,432 → **2,727,424 B**; Linux tar.gz 2,608,861 → **2,567,073 B** (minified assets, `x/text` replaced by an embedded GBK table for subtitle decoding).
+- **Lighter**: Go heap limit 32→24 MB, GC 50→35; WebView2 disk cache 64→32 MB; detail cache 180/240→120/160; image cache 120→80 (keep 48); idle connections 32/12/45 s→32/10/20 s; HLS buffers VOD 30 s/36 MB→24 s/26 MB, live 16 s/20 MB→12 s/14 MB; Android home deadline 1.8 s→1.0 s, live 4.8 s→3.0 s, search probe 6.5 s→5.0 s. Measured headless core: 27.1 MB working set idle, 28.1 MB after 15 home requests.
+- **Faster**: Home first window 1.1 s→0.7 s (hard cap 3.6 s→3.0 s); live wait 6 s→3.8 s; startup does no network work.
+
 ## [1.0.6] - 2027-01-02
 
 ### Fixed

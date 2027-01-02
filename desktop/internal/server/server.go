@@ -93,7 +93,7 @@ func New(st *store.Store, mgr *source.Manager, px *proxy.Proxy, sub *subtitle.Se
 		}
 	}
 	if opt.Version == "" {
-		opt.Version = "1.0.6"
+		opt.Version = "1.0.7"
 	}
 	s := &Server{st: st, mgr: mgr, px: px, sub: sub, dm: dm, opt: opt, token: token, start: time.Now(), upd: selfupdate.New("")}
 	s.static = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -368,6 +368,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 			s.apiSubtitleConvert(w, r)
 		case "danmaku/fetch":
 			s.apiDanmakuFetch(w, r)
+		case "danmaku/candidates":
+			s.apiDanmakuCandidates(w, r)
 		case "danmaku/local":
 			s.apiDanmakuLocal(w, r)
 		case "danmaku/send":
@@ -546,7 +548,9 @@ func (s *Server) apiSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"groups": []model.Group{}, "tookMs": 0, "q": ""})
 		return
 	}
-	_ = s.st.PushSearch(q)
+	if r.URL.Query().Get("related") != "1" {
+		_ = s.st.PushSearch(q)
+	}
 	var all []model.MediaItem
 	stats := []map[string]any{}
 	for res := range s.mgr.StreamSearch(r.Context(), q) {
@@ -882,10 +886,11 @@ func (s *Server) apiWindow(w http.ResponseWriter, r *http.Request) {
 			s.opt.Window.Close()
 		}()
 	case "drag":
-		// Deliberately not blocking on JSON encoding timing: StartDrag blocks on
-		// the native message loop until the user releases the mouse.
+		// Blocks until the mouse button is released, then reports whether the
+		// pointer actually moved (the page uses it to suppress the trailing click).
+		start := time.Now()
 		s.opt.Window.StartDrag()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dragged": time.Since(start) > 120*time.Millisecond})
 	case "fullscreen":
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "fullscreen": s.opt.Window.ToggleFullscreen()})
 	case "mini":

@@ -29,13 +29,14 @@ const (
 
 // FetchRequest describes the title/episode currently playing.
 type FetchRequest struct {
-	Title    string  `json:"title"`
-	Year     string  `json:"year"`
-	Type     string  `json:"type"`
-	Season   int     `json:"season"`
-	Episode  int     `json:"episode"`
-	Duration float64 `json:"duration"`
-	Force    bool    `json:"force"`
+	Title     string  `json:"title"`
+	Year      string  `json:"year"`
+	Type      string  `json:"type"`
+	Season    int     `json:"season"`
+	Episode   int     `json:"episode"`
+	Duration  float64 `json:"duration"`
+	Force     bool    `json:"force"`
+	Candidate string  `json:"candidate,omitempty"` // explicit danmaku source id
 }
 
 type cacheDoc struct {
@@ -58,6 +59,14 @@ type Service struct {
 	biliMu     sync.Mutex
 	biliCookie string
 	biliAt     time.Time
+
+	candMu    sync.Mutex
+	candCache map[string]cachedCandidates
+}
+
+type cachedCandidates struct {
+	at   time.Time
+	list []model.DanmakuCandidate
 }
 
 // New creates a danmaku service. cacheDir holds TTL caches, dataDir holds the
@@ -69,7 +78,7 @@ func New(client *http.Client, cacheDir, dataDir string) *Service {
 	if dataDir != "" {
 		_ = os.MkdirAll(dataDir, 0o755)
 	}
-	s := &Service{client: client, cacheDir: cacheDir, localPath: filepath.Join(dataDir, "danmaku-local.json"), local: map[string][]model.DanmakuItem{}}
+	s := &Service{client: client, cacheDir: cacheDir, localPath: filepath.Join(dataDir, "danmaku-local.json"), local: map[string][]model.DanmakuItem{}, candCache: map[string]cachedCandidates{}}
 	s.loadLocal()
 	return s
 }
@@ -249,7 +258,12 @@ func cacheKey(req FetchRequest) string {
 	if title == "" {
 		title = strings.ToLower(strings.TrimSpace(req.Title))
 	}
-	raw := fmt.Sprintf("%s|%s|s%d|e%d", title, strings.TrimSpace(req.Year), req.Season, req.Episode)
+	// m=2: matching policy version. Bump it whenever title matching rules
+	// change so earlier (possibly wrongly matched) cache files are ignored.
+	raw := fmt.Sprintf("%s|%s|s%d|e%d|m3", title, strings.TrimSpace(req.Year), req.Season, req.Episode)
+	if c := strings.TrimSpace(req.Candidate); c != "" {
+		raw += "|c=" + c
+	}
 	h := sha1.Sum([]byte(raw))
 	return hex.EncodeToString(h[:])
 }
@@ -333,6 +347,9 @@ func (s *Service) Fetch(ctx context.Context, req FetchRequest, cfg model.Danmaku
 	if req.Episode < 0 {
 		req.Episode = 0
 	}
+	if cid := strings.TrimSpace(req.Candidate); cid != "" {
+		return s.fetchCandidate(ctx, req, cfg, cid)
+	}
 	if !req.Force {
 		if cached, ok := s.readCache(req); ok {
 			cached.Message = "已使用本地缓存"
@@ -390,8 +407,19 @@ func (s *Service) Fetch(ctx context.Context, req FetchRequest, cfg model.Danmaku
 		}
 	}
 	if cfg.Bilibili {
-		// Keyless public fallback; the default when no other provider is set.
-		if try("bilibili", func(c context.Context) providerOutcome { return s.fetchBilibili(c, req) }) {
+		// Keyless providers, best quality first: official Bilibili bangumi /
+		// film entries, then iQiyi (mainland dramas/films/variety shows), then
+		// user uploads. UGC used to come before iQiyi and matched random clips
+		// for shows that only iQiyi carries properly.
+		if try("哔哩哔哩番剧", func(c context.Context) providerOutcome { return s.fetchBiliPGC(c, req) }) {
+			s.writeCache(req, res)
+			return res
+		}
+		if try("爱奇艺", func(c context.Context) providerOutcome { return s.fetchIQAuto(c, req) }) {
+			s.writeCache(req, res)
+			return res
+		}
+		if try("bilibili", func(c context.Context) providerOutcome { return s.fetchBiliUGC(c, req) }) {
 			s.writeCache(req, res)
 			return res
 		}

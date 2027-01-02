@@ -7,7 +7,7 @@
   <!-- Everything is same-origin (UI assets, /api/proxy media, /api/image
        posters); blob: covers MSE and local VTT/danmaku payloads. -->
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'">
+        content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'">
   <meta name="description" content="catTV — 一只住在你电脑里的看片猫，轻量、快速、克制的影视聚合播放器">
   <title>catTV · 喵一下，开播</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">

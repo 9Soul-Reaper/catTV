@@ -104,6 +104,11 @@ func scorePGCHit(req FetchRequest, h pgcHit) float64 {
 			sim = orgSim
 		}
 	}
+	if sim < 0.75 {
+		// "弹速狂飙" must not match "狂飙": a partial title overlap is a
+		// different work and would attach the wrong comments to the film.
+		return -1000
+	}
 	score := sim * 100
 	if sim >= 0.9 {
 		score += 20
@@ -269,34 +274,43 @@ func (s *Service) fetchBiliPGC(ctx context.Context, req FetchRequest) providerOu
 		if i >= 4 || h.Score < 62 {
 			break
 		}
-		seasonTitle, eps, err := s.biliSeasonEpisodes(ctx, h.SeasonID)
-		if err != nil || len(eps) == 0 {
-			lastErr = err
-			continue
+		out := s.fetchPGCSeason(ctx, req, h.SeasonID)
+		if out.err == nil && len(out.items) > 0 {
+			return out
 		}
-		ep, epNo, ok := pickPGCEpisode(req, eps)
-		if !ok {
-			lastErr = fmt.Errorf("《%s》没有第 %d 集", seasonTitle, req.Episode)
-			continue
+		if out.err != nil {
+			lastErr = out.err
 		}
-		items, err := s.fetchBiliPageDM(ctx, fmt.Sprintf("ep%d", ep.EpID), biliPage{Cid: ep.Cid, Duration: ep.Duration}, 0)
-		if err != nil || len(items) == 0 {
-			if err != nil {
-				lastErr = err
-			}
-			continue
-		}
-		label := seasonTitle
-		if ep.Long != "" {
-			label += " · " + ep.Long
-		} else if ep.Title != "" {
-			label += " · 第" + ep.Title + "集"
-		}
-		_ = epNo
-		return providerOutcome{items: items, matchedTitle: label}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("Bilibili 番剧/影视库没有可用弹幕")
 	}
 	return providerOutcome{err: lastErr}
+}
+
+// fetchPGCSeason pulls the danmaku of one bangumi/film season for the
+// requested episode. Shared by the automatic flow and the manual 弹幕源 picker.
+func (s *Service) fetchPGCSeason(ctx context.Context, req FetchRequest, seasonID int64) providerOutcome {
+	seasonTitle, eps, err := s.biliSeasonEpisodes(ctx, seasonID)
+	if err != nil || len(eps) == 0 {
+		return providerOutcome{err: err}
+	}
+	ep, _, ok := pickPGCEpisode(req, eps)
+	if !ok {
+		return providerOutcome{err: fmt.Errorf("《%s》没有第 %d 集", seasonTitle, req.Episode)}
+	}
+	items, err := s.fetchBiliPageDM(ctx, fmt.Sprintf("ep%d", ep.EpID), biliPage{Cid: ep.Cid, Duration: ep.Duration}, 0)
+	if err != nil || len(items) == 0 {
+		if err == nil {
+			err = errors.New("这一集没有弹幕")
+		}
+		return providerOutcome{err: err}
+	}
+	label := seasonTitle
+	if ep.Long != "" {
+		label += " · " + ep.Long
+	} else if ep.Title != "" {
+		label += " · 第" + ep.Title + "集"
+	}
+	return providerOutcome{items: items, matchedTitle: label}
 }

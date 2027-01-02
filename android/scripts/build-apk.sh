@@ -10,8 +10,8 @@
 #   ANDROID_SDK_ROOT  Android SDK root (also accepts ANDROID_HOME)
 #   ANDROID_JAR       full path to android.jar (default: $ANDROID_SDK_ROOT/platforms/android-35/android.jar)
 #   BUILD_TOOLS       full path to a build-tools directory (default: newest under $ANDROID_SDK_ROOT/build-tools)
-#   VERSION_NAME      versionName written into the APK (default 1.0.6)
-#   VERSION_CODE      versionCode (default 7)
+#   VERSION_NAME      versionName written into the APK (default 1.0.7)
+#   VERSION_CODE      versionCode (default 8)
 #   KEYSTORE          signing keystore (default android/cattv.keystore, tracked in git)
 set -euo pipefail
 
@@ -21,8 +21,8 @@ ROOT="$(cd "$ANDROID_DIR/.." && pwd)"
 APP="$ANDROID_DIR/app/src/main"
 BUILD="$ANDROID_DIR/build"
 
-VERSION_NAME="${VERSION_NAME:-1.0.6}"
-VERSION_CODE="${VERSION_CODE:-7}"
+VERSION_NAME="${VERSION_NAME:-1.0.7}"
+VERSION_CODE="${VERSION_CODE:-8}"
 KEYSTORE="${KEYSTORE:-$ANDROID_DIR/cattv.keystore}"
 KEYSTORE_PASS="${KEYSTORE_PASS:-android}"
 KEY_ALIAS="${KEY_ALIAS:-mujian}"
@@ -60,6 +60,12 @@ for d in css js vendor img; do
   rm -rf "$WEB_DST/assets/$d"
   cp -r "$WEB_SRC/assets/$d" "$WEB_DST/assets/$d"
 done
+if [ -d "$WEB_SRC/min/assets" ]; then
+  cp -r "$WEB_SRC/min/assets/." "$WEB_DST/assets/"
+fi
+# Android WebView decodes HLS natively; hls.js is desktop-only.
+rm -f "$WEB_DST/assets/vendor/hls.min.js"
+rmdir "$WEB_DST/assets/vendor" 2>/dev/null || true
 
 echo "==> 2/5 compile Java sources"
 rm -rf "$BUILD/classes" "$BUILD/dex" "$BUILD/gen"
