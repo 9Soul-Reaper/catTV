@@ -25,10 +25,10 @@
 ## 📦 体积
 | 平台 | v1.0.7 | v1.0.8 | 变化 |
 | --- | --- | --- | --- |
-| Windows EXE | 2,727,424 B (2.60 MiB) | **2,770,432 B (2.64 MiB)** | +1.6% |
+| Windows EXE | 2,727,424 B (2.60 MiB) | **2,772,992 B (2.64 MiB)** | +1.6% |
 | Android APK | 284,831 B | **297,119 B (290 KB)** | +4.3% |
-| Linux tar.gz | 2,567,073 B | **2,612,741 B** | +1.8% |
-| Linux .deb | 2,579,406 B | **2,628,050 B** | +1.9% |
+| Linux tar.gz | 2,567,073 B | **2,615,124 B** | +1.8% |
+| Linux .deb | 2,579,406 B | **2,630,778 B** | +1.9% |
 - 增量来自新功能（人物索引、评分引擎、头像/百科客户端、安卓两个新类）；整体仍是 2.6 MiB 级单 EXE / 0.29 MB APK。同时**占用下调**：聚合池 1200→1000、人物索引 800 人/6000 部（精简字段 + 去解说）、图片磁盘缓存保留 48→36 张；Go 堆上限维持 24 MB / GC 35%。
 
 ## ⚡ 搜索提速（本轮重点返工）
@@ -52,6 +52,16 @@
 ## 🔤 英文演员名头像
 - 逗号拆分的英文全名（`Alan,Sidney,Patrick,Rickman`）自动合并为一个人；英文名查百度百科用词条正文匹配（`艾伦·里维曼…Alan Rickman`），豆瓣用英文副标题匹配，三段以上英文名再用「首词+末词」简称重试；名字长度上限 20→40。
 - 实测 `/api/cast/photo`：`Alan Rickman` 与 `Alan Sidney Patrick Rickman` 均 200 并返回 2.7 KB 头像。
+
+## 🎞 进度条预览小窗（参考图 2 的效果）
+- 悬停/拖动进度条时，在进度条上方跟随指针弹出圆角小窗：16:9 缩略帧 + 右下时间徽标（`0:05`）+ 底部深色条显示题材（类型里的第一个具体题材，如「剧情」；没有则用集名或「正片」）。
+- 缩略帧来自懒创建的第二路静音解码器（首次悬停 110ms 后才创建；HLS 另起一个 hls.js 实例选低码率档，直链/安卓原生 HLS 用 `<video>`），seek 到目标时间后 `canvas.drawImage` 出帧；一次只处理一个 seek，移动中自动跳到最新目标；离开 160ms 后隐藏，直播不显示。
+- 确定性验证（本地 14 秒测试视频，无网络依赖）：气泡 `hidden=false`、定位 `left:348px`、时间 `0:05`、标签 `剧情`、`canvas.has-frame=true` 且 36,853 个非黑像素、缩略解码器 `currentTime=6s`，离开后 `hidden=true`，无页面错误。
+
+## 📺 更多片源与直播源
+- 预设包 `PresetVersion 9→10`，旧安装启动后自动重新同步。
+- 影视：候选 29→32（闪电资源、无尽资源、最大资源），启用上限 15→18、暖备份 3→5。本次同步启用 9–11 个（新增 3 源在当前网络探测/审计未过，仍保留在候选池）。
+- 直播：列表 7→12（新增 iptv-org 香港、iptv-org 台湾、iptv-org 澳门、iptv-org 中文、fanmingming IPv6），启用上限 5→10。实测启用 **5→9**：iptv-org 中国、自动测速 IPv4、光年 GNTV、vbskycn IPv4、BurningC4、iptv-org 香港、iptv-org 台湾、iptv-org 中文、fanmingming IPv6。
 
 ## 📱 三端同步
 - Android（Java）新增 `CastResolver`（百科头像 + 作品名 + 人物判断，内存缓存）、`Related`（同套评分）、`SourceEngine.probePersonWorks/related` + 详情 10 分钟内存缓存、`Proxy.serveImageUrl`；`ApiRouter` 新增 `/api/cast/photo`、`/api/related`，`/api/search/stream` 输出同款 `person` 事件（done 由路由在人物支线合并后写出）。

@@ -213,3 +213,10 @@ TVBox 的 `urls[]`（远程仓库）、`ext`、`spider` 字段不执行；仓库
 - 逗号拆开的英文全名（如 `Alan,Sidney,Patrick,Rickman`）在 Go `splitPeople` 与前端 `parsePeopleNames` 中合并为单个姓名后再查询。
 - 百度百科允许用英文名查中文词条：要求标题精确匹配，或词条的标题/简介/摘要正文包含该英文名（去掉空格标点后比较），并仍要求简介命中影视职业词；三段及以上英文名会用「首词+末词」简称再尝试一次。
 - 豆瓣 `subject_suggest` 除中文标题外也匹配 `sub_title`（英文名），图片仍需 `Referer: https://movie.douban.com/` 经本地代理取得。
+
+### v1.0.8 源扩充
+
+| 类型 | 新增 | 状态 |
+| --- | --- | --- |
+| 影视（CMS） | 闪电资源 `sdzyapi.com`、无尽资源 `api.wujinapi.me`、最大资源 `api.zuidapi.com` | 候选池 29→32；启用上限 15→18、备份 3→5；当前网络同步时 3 个新源未过探测/审计，留待后续同步复测。 |
+| 直播（M3U） | iptv-org 香港 / 台湾 / 澳门 / 中文（`languages/zho.m3u`）、fanmingming IPv6（`fanmingming/live`） | 列表 7→12，启用上限 5→10；同步后启用 9 个（澳门列表未过审计）。 |

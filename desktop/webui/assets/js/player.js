@@ -196,6 +196,9 @@ export class Player {
     this._liveRetries = 0;
     this.closed = false;
     this.isOpen = true;
+    this._mediaUrl = '';
+    this._mediaIsHls = false;
+    this.destroySeekThumb();
     this.autoplayNext = autoplay;
     this.dmState = this.emptyDm();
     this.dmUi = { color: '#FFFFFF', mode: 1 };
@@ -262,6 +265,7 @@ export class Player {
     this.androidFs = false;
     try { delete window.__catFsChanged; } catch {}
     if (this.dm) { try { this.dm.destroy(); } catch {} this.dm = null; }
+    this.destroySeekThumb();
     this.destroyHls();
     this.destroySubtitle();
     clearInterval(this.timers.adInterval);
@@ -357,6 +361,10 @@ export class Player {
           <span class="p-time" id="mj-cur">0:00</span>
           <input class="seek" id="mj-seek" type="range" min="0" max="1000" step="1" value="0" aria-label="播放进度">
           <span class="p-time" id="mj-dur">0:00</span>
+        </div>
+        <div class="seek-preview" id="mj-seek-preview" hidden aria-hidden="true">
+          <div class="seek-preview-frame"><canvas id="mj-seek-canvas" width="256" height="144"></canvas><span class="seek-preview-time" id="mj-seek-ptime">0:00</span></div>
+          <div class="seek-preview-label" id="mj-seek-plabel">正片</div>
         </div>
         <div class="p-controls-row">
           <button class="p-btn p-btn-main" data-p="toggle" id="mj-play" title="播放 / 暂停 (空格)">${icon('play', 20)}</button>
@@ -465,6 +473,54 @@ export class Player {
       // Drop focus off the slider so Space / F / L work again right away.
       try { if (document.activeElement === seek) seek.blur(); } catch {}
     };
+    // Seek preview bubble: hover or drag the bar to see a frame thumbnail,
+    // the target time and the genre label above the pointer.
+    const seekPreview = o.querySelector('#mj-seek-preview');
+    const seekRatioAt = clientX => {
+      const r = seek.getBoundingClientRect();
+      return r.width > 0 ? clamp((clientX - r.left) / r.width, 0, 1) : 0;
+    };
+    const placeSeekPreview = (t, ratio) => {
+      if (!seekPreview) return;
+      const dur = v.duration;
+      if (this.isLive || !Number.isFinite(dur) || dur <= 0) { seekPreview.hidden = true; return; }
+      // Use the positioned parent, not offsetParent: while [hidden] the bubble
+      // is display:none and offsetParent is null, which would keep it hidden.
+      const bar = seekPreview.parentElement; if (!bar) return;
+      seekPreview.hidden = false;
+      const barRect = bar.getBoundingClientRect(), seekRect = seek.getBoundingClientRect();
+      const w = seekPreview.offsetWidth || 208;
+      const x = (seekRect.left - barRect.left) + clamp(ratio, 0, 1) * seekRect.width;
+      seekPreview.style.left = `${clamp(x, w / 2 + 6, Math.max(w / 2 + 6, barRect.width - w / 2 - 6))}px`;
+      const pt = seekPreview.querySelector('#mj-seek-ptime'); if (pt) pt.textContent = fmtTime(t);
+      const pl = seekPreview.querySelector('#mj-seek-plabel'); if (pl) pl.textContent = this.previewLabel();
+      this.requestSeekThumb(t);
+    };
+    const hideSeekPreviewSoon = () => {
+      clearTimeout(this._previewHideTimer);
+      this._previewHideTimer = setTimeout(() => { if (!this._seeking && seekPreview) seekPreview.hidden = true; }, 160);
+    };
+    seek.addEventListener('pointermove', e => {
+      if (this.isLive) return;
+      const dur = v.duration; if (!Number.isFinite(dur) || dur <= 0) return;
+      clearTimeout(this._previewHideTimer);
+      const ratio = seekRatioAt(e.clientX);
+      placeSeekPreview(ratio * dur, ratio);
+    });
+    seek.addEventListener('pointerleave', hideSeekPreviewSoon);
+    seek.addEventListener('pointerdown', e => {
+      if (this.isLive) return;
+      const dur = v.duration; if (!Number.isFinite(dur) || dur <= 0) return;
+      const ratio = seekRatioAt(e.clientX);
+      clearTimeout(this._previewHideTimer);
+      placeSeekPreview(ratio * dur, ratio);
+    });
+    seek.addEventListener('input', () => {
+      if (!this._seeking) return;
+      const dur = v.duration; if (!Number.isFinite(dur) || dur <= 0) return;
+      const ratio = Number(seek.value) / 1000;
+      placeSeekPreview(ratio * dur, ratio);
+    });
     seek.addEventListener('pointerdown', () => {
       this._wasPlayingBeforeSeek = !v.paused && !v.ended;
       this._seeking = true;
@@ -898,6 +954,9 @@ export class Player {
     }
 
     const isHls = looksHls(ep.url) || /\/api\/(?:proxy|stream|media)/i.test(ep.url || '');
+    this._mediaUrl = url;
+    this._mediaIsHls = isHls;
+    this.destroySeekThumb();
     if (this.sheet === 'eps' || this.sheet === 'subs') this.openSheet(null);
     const nativeAndroid = androidNativeHls();
     if (isHls && !nativeAndroid && !window.Hls) {
@@ -2134,6 +2193,109 @@ export class Player {
       navigator.mediaSession.setActionHandler('seekbackward', () => this.seekBy(-10));
       navigator.mediaSession.setActionHandler('seekforward', () => this.seekBy(10));
     } catch {}
+  }
+
+  // ---------- seek preview thumbnail (second muted decoder, lazy) ----------
+  previewLabel() {
+    const types = String(this.item?.type || '').split(/[\/,，、\s]+/).map(s => s.trim()).filter(Boolean);
+    const skip = new Set(['电影', '电视剧', '动漫', '综艺', '纪录片', '短剧', '动画', '国产剧', '连续剧', '剧集']);
+    const genre = types.find(t => !skip.has(t));
+    if (genre) return genre;
+    return this.lines?.[this.lineIndex]?.episodes?.[this.epIndex]?.name || '正片';
+  }
+
+  requestSeekThumb(t) {
+    if (this.isLive || !this._mediaUrl || !this.overlay) return;
+    this._thumbWanted = t;
+    if (!this._thumb) {
+      if (!this._thumbInitTimer) {
+        this._thumbInitTimer = setTimeout(() => { this._thumbInitTimer = 0; this.initSeekThumb(); }, 110);
+      }
+      return;
+    }
+    this.seekThumbTo(t);
+  }
+
+  initSeekThumb() {
+    if (this._thumb || this.closed || !this._mediaUrl || !this.overlay) return;
+    const tv = document.createElement('video');
+    tv.className = 'seek-thumb-video';
+    tv.muted = true; tv.defaultMuted = true; tv.playsInline = true; tv.preload = 'auto';
+    tv.setAttribute('aria-hidden', 'true');
+    tv.addEventListener('loadeddata', () => { this._thumbReady = true; this.flushPendingThumb(); });
+    tv.addEventListener('seeked', () => {
+      this._thumbSeeking = false;
+      this.drawSeekThumb();
+      this.flushPendingThumb();
+    });
+    this.overlay.appendChild(tv);
+    this._thumb = tv;
+    const url = this._mediaUrl;
+    if (this._mediaIsHls && window.Hls && window.Hls.isSupported() && !androidNativeHls()) {
+      try {
+        const th = new window.Hls({ enableWorker: true, maxBufferLength: 4, backBufferLength: 2, capLevelToPlayerSize: true });
+        this._thumbHls = th;
+        th.on(window.Hls.Events.MANIFEST_PARSED, () => { this._thumbReady = true; this.flushPendingThumb(); });
+        th.on(window.Hls.Events.ERROR, () => {});
+        th.loadSource(url);
+        th.attachMedia(tv);
+      } catch {}
+    } else {
+      tv.src = url;
+      try { tv.load(); } catch {}
+    }
+  }
+
+  flushPendingThumb() {
+    if (this._thumbWanted == null || !this._thumb || !this._thumbReady) return;
+    const t = this._thumbWanted;
+    if (this._thumbSeeking) return;
+    this.seekThumbTo(t);
+  }
+
+  seekThumbTo(t) {
+    const tv = this._thumb;
+    if (!tv) return;
+    if (!this._thumbReady && tv.readyState < 1) return;
+    const d = tv.duration;
+    const target = Number.isFinite(d) && d > 0 ? Math.min(Math.max(t, 0), Math.max(0, d - 0.3)) : Math.max(0, t);
+    if (this._thumbSeeking) return;
+    if (tv.readyState >= 2 && Math.abs((tv.currentTime || 0) - target) < 0.35) { this.drawSeekThumb(); return; }
+    this._thumbSeeking = true;
+    try { tv.currentTime = target; } catch { this._thumbSeeking = false; return; }
+    clearTimeout(this._thumbTimer);
+    this._thumbTimer = setTimeout(() => {
+      if (this._thumbSeeking) { this._thumbSeeking = false; this.drawSeekThumb(); this.flushPendingThumb(); }
+    }, 1500);
+  }
+
+  drawSeekThumb() {
+    const tv = this._thumb;
+    const canvas = this.overlay?.querySelector('#mj-seek-canvas');
+    if (!tv || !canvas || tv.readyState < 2 || !tv.videoWidth) return;
+    try {
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(tv, 0, 0, canvas.width, canvas.height);
+      canvas.classList.add('has-frame');
+    } catch {}
+  }
+
+  destroySeekThumb() {
+    if (this._thumbInitTimer) { clearTimeout(this._thumbInitTimer); this._thumbInitTimer = 0; }
+    if (this._thumbTimer) { clearTimeout(this._thumbTimer); this._thumbTimer = 0; }
+    if (this._previewHideTimer) { clearTimeout(this._previewHideTimer); this._previewHideTimer = 0; }
+    if (this._thumbHls) { try { this._thumbHls.destroy(); } catch {} this._thumbHls = null; }
+    if (this._thumb) {
+      const tv = this._thumb; this._thumb = null;
+      try { tv.pause(); tv.removeAttribute('src'); tv.load(); tv.remove(); } catch {}
+    }
+    this._thumbReady = false;
+    this._thumbSeeking = false;
+    this._thumbWanted = null;
+    const c = this.overlay?.querySelector('#mj-seek-canvas');
+    if (c) { c.classList.remove('has-frame'); try { c.getContext('2d').clearRect(0, 0, c.width, c.height); } catch {} }
+    const p = this.overlay?.querySelector('#mj-seek-preview');
+    if (p) p.hidden = true;
   }
 
   seekBy(delta) {

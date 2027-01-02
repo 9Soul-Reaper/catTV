@@ -4,6 +4,11 @@ All notable changes to catTV are documented here. The format loosely follows Kee
 
 ## [1.0.8] - 2027-01-02
 
+### Added (second pass)
+- **Seek-bar preview bubble (进度条小窗预览)**: hovering or dragging the seek bar now shows a floating bubble above the pointer with a live frame thumbnail, the target time badge (`0:05`) and a genre/episode label (`剧情`). The thumbnail comes from a second muted decoder created lazily on first hover (a separate hls.js instance for HLS, a plain `<video>` for direct media / Android native HLS) that seeks and draws to a canvas; a 160 ms leave hides the bubble; live streams never show it. Verified deterministically with a local 14 s blob video: bubble visible at `left:348px`, time `0:05`, label `剧情`, canvas has a drawn frame (36,853 non-black pixels) and the decoder sought to 6 s; hidden again after leaving.
+- **More sources**: preset pack v9→v10 (existing installs re-sync on next launch). VOD pool 29→32 candidates (闪电资源 / 无尽资源 / 最大资源), enable cap 15→18 with 5 warm backups. Live playlists 7→12 (iptv-org 香港/台湾/澳门/中文, fanmingming IPv6), `maxPresetLive` 5→10. Measured after sync: enabled live playlists **5→9** (港/台/中文/IPv6 通过审计并启用); enabled VOD 9–11 (the three new catalogues did not clear the probe/audit window on this network at sync time — the pool keeps them for future syncs).
+
+
 ### Fixed
 - **Settings save self-deadlocked the whole app (the real "buttons stop working" cause)**: `Store.UpdateSettings` held the write lock and called `Save()`, which tries `RLock()` — a Go `RWMutex` cannot be re-entered, so the first settings change froze the store forever and every later `Settings()` caller (search, home, window actions, buttons) blocked forever. The write lock is now released before `Save()`; regression test `TestStoreMigratesOldSearchTimeout` saves settings and reads them back within 2 s. Verified in-app: saving a setting returns in ~7 ms, `/api/home` 70 ms, all buttons remain responsive.
 - **Search felt slow (终于大幅改善)**: the stream used to wait for every source plus 2–4 deep pages (up to 7 s, and an empty query held "searching" for 3.4 s). It is now bounded by one end-to-end window (default 2.2 s, selectable 1.5/2.2/3 s; old 4.5 s+ settings migrate automatically), deep-page probing is removed, deadlines never trip a source's circuit breaker, TLS connections are pooled for 120 s so a search reuses home's connections, results feed the aggregate pool, and identical queries replay from memory for 150 s. A `phase:"local"` instant shelf paints titles already in the aggregate pool in ~50 ms while real sources are still answering. The search box also prefetches after a 380 ms typing pause (prefetch requests never write history); the backend uses single-flight so the prefetch and the Enter press share one upstream pass; result-grid redraws are coalesced to one per animation frame. Measured: first card 0.5 s (was 1.1 s+), repeat query 0.02–0.13 s, any cold search settles in ~2.2 s (was 3.4–7 s+); person search still returns at 0.13 s and expands inside the same window. Android (`Store`/`SourceEngine`/`ApiRouter`) uses the same window and waits only window+250 ms.
@@ -26,7 +31,7 @@ All notable changes to catTV are documented here. The format loosely follows Kee
 - **Faster**: detail timeout 10s→7s; cross-source fallback budget 6.5s→4.5s (per-lookup 5s→3.5s); related ranking is local (0.03s); portraits lazy-load and are disk-cached after the first fetch.
 - **Lighter**: aggregate pool 1200→1000; people index capped at 800/6000 slim entries; on-disk image cache keeps 36 (was 48); Go heap limit stays 24 MB / GC 35%.
 - **排行榜改为按豆瓣评分主导** (`Ranks`, Go + Java): 热播/新片/高分/剧集/动漫五榜全部以片源提供的评分（豆瓣分）从高到低排序，同分才参考收录源数/年份/画质；无评分条目不进榜；每张卡片显示聚合后的最高分；副标题与页面说明同步改为评分口径。
-- **Sizes** (new features cost a little): Windows EXE 2,727,424 → **2,770,432 B**; Android APK 284,831 → **297,119 B**; Linux tar.gz 2,567,073 → **2,612,741 B**; deb 2,579,406 → **2,628,050 B**.
+- **Sizes** (new features cost a little): Windows EXE 2,727,424 → **2,772,992 B**; Android APK 284,831 → **297,119 B**; Linux tar.gz 2,567,073 → **2,615,124 B**; deb 2,579,406 → **2,630,778 B**.
 
 ### Verified
 - `go test ./...` green (new tests for people parsing/index, Baike parsing & film-person filtering, probe-word filtering, related scoring/series keys).
@@ -47,7 +52,7 @@ All notable changes to catTV are documented here. The format loosely follows Kee
 - `scripts/minify-web.mjs` (esbuild) minifies the web assets into `desktop/webui/min/`; `pack_embed.go` and `build-apk.sh` prefer those files. `min/` is git-ignored.
 
 ### Changed
-- **Smaller**: APK 391,408 → **284,831 B (-27%)** (hls.js removed from Android — system WebView plays HLS natively — plus minified assets + WebP icons); Windows EXE 2,770,432 → **2,727,424 B**; Linux tar.gz 2,608,861 → **2,567,073 B** (minified assets, `x/text` replaced by an embedded GBK table for subtitle decoding).
+- **Smaller**: APK 391,408 → **284,831 B (-27%)** (hls.js removed from Android — system WebView plays HLS natively — plus minified assets + WebP icons); Windows EXE 2,772,992 → **2,727,424 B**; Linux tar.gz 2,608,861 → **2,567,073 B** (minified assets, `x/text` replaced by an embedded GBK table for subtitle decoding).
 - **Lighter**: Go heap limit 32→24 MB, GC 50→35; WebView2 disk cache 64→32 MB; detail cache 180/240→120/160; image cache 120→80 (keep 48); idle connections 32/12/45 s→32/10/20 s; HLS buffers VOD 30 s/36 MB→24 s/26 MB, live 16 s/20 MB→12 s/14 MB; Android home deadline 1.8 s→1.0 s, live 4.8 s→3.0 s, search probe 6.5 s→5.0 s. Measured headless core: 27.1 MB working set idle, 28.1 MB after 15 home requests.
 - **Faster**: Home first window 1.1 s→0.7 s (hard cap 3.6 s→3.0 s); live wait 6 s→3.8 s; startup does no network work.
 

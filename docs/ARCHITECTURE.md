@@ -437,3 +437,8 @@ WebView2 的鼠标捕获在浏览器进程，宿主线程 `ReleaseCapture()` 无
 - **Android**：`Store` 默认 2200/范围 1500–3000；`SourceEngine.streamSearch` 单窗口（`latch.await(perTimeout+250)`）、删除深页、超时/SocketTimeout 不记故障、`aborted` 后不再写事件；`ApiRouter` 人物支线 join 不超过 窗口+400 ms。
 - **本版实测**：首卡 0.50 s（本地速览）、冷搜索 ~2.2 s 收尾、缓存 0.02–0.13 s；设置保存 7 ms；`/api/ranks` 五榜评分降序；`Alan Rickman` 头像 200/2.7 KB。构建：EXE 2,770,944 B、APK 297,119 B、tar.gz 2,613,492 B、deb 2,627,140 B。
 - **搜索预取 / 单飞 / 逐帧渲染（v1.0.8 修订追加）**：`Manager.flightMu/flights` 让同一 `normTitle(q)` 的并发 `StreamSearch` 共享首飞结果（等待者从缓存回放）；`/api/search/stream?prefetch=1` 复用同一路径但不调用 `PushSearch`；前端 `api.prefetchSearch` 在输入停顿 380ms 时预热，`scheduleSearchBodyUpdate` 用 `requestAnimationFrame` 合并多源事件重绘；Android `ApiRouter` 对 `prefetch=1` 直接回空流不写历史。实测：预取完成后回放 0.01 秒；前端真实卡片 0.28–0.50 秒。
+
+### 17.6 进度条预览与源扩充
+- **播放器预览**（`webui/assets/js/player.js`）：模板在 `.player-bar` 内新增 `#mj-seek-preview`（canvas 256×144 + 时间徽标 + 题材条）；`bind()` 在 `#mj-seek` 上监听 `pointermove/pointerleave/pointerdown/input`，`placeSeekPreview(t,ratio)` 以 `seekPreview.parentElement`（`.player-bar`）为参照把气泡夹在进度条范围内；`requestSeekThumb` → 110ms 后 `initSeekThumb()` 懒建离屏 `video.seek-thumb-video`（HLS 分支 `new Hls({maxBufferLength:4, capLevelToPlayerSize:true})`，否则直接 `src`），`seeked` 后 `drawSeekThumb()` 把帧画到 canvas；`loadEpisode`/`close` 调用 `destroySeekThumb()` 清理 hls 实例、video 与定时器。`previewLabel()` 取 `item.type` 中第一个非宽泛题材词，否则用集名。
+- **预设扩充**（`source/presets.go`）：`PresetVersion 10`、`maxPresetVOD 18`、`maxBackupVOD 5`、`maxPresetLive 10`；`presetVODSources` 追加闪电/无尽/最大三项，`presetLiveLists` 追加 iptv-org 香港/台湾/澳门/中文 与 fanmingming IPv6。
+- **最终构建**：EXE 2,772,992 B；APK 297,119 B；tar.gz 2,615,124 B；deb 2,630,778 B。

@@ -2356,3 +2356,36 @@ html.platform-windows .titlebar-spacer { touch-action: none; }
 .detail-section[hidden] { display: none !important; }
 .dm-sources { max-height: 108px; overflow-y: auto; padding-right: 2px; scrollbar-width: thin; }
 .dm-sources { max-height: 108px; overflow-y: auto; padding-right: 2px; scrollbar-width: thin; }
+
+/* ==========================================================================
+   Theme v14 — seek-bar preview bubble (hover / drag thumbnail)
+   ========================================================================== */
+.seek-preview {
+  position: absolute; bottom: calc(100% + 12px); left: 50%; transform: translateX(-50%);
+  width: 208px; z-index: 24; border-radius: 12px; overflow: hidden; pointer-events: none;
+  background: #0d0b0a; border: 1px solid rgba(255, 255, 255, .16);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, .5);
+}
+.seek-preview[hidden] { display: none; }
+.seek-preview-frame {
+  position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden;
+  background: linear-gradient(135deg, #342820 0%, #1a1512 55%, #0e0c0a 100%);
+}
+.seek-preview-frame canvas { display: block; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .12s ease; }
+.seek-preview-frame canvas.has-frame { opacity: 1; }
+.seek-preview-time {
+  position: absolute; right: 8px; bottom: 8px; padding: 2px 8px; border-radius: 6px;
+  background: rgba(10, 8, 7, .84); color: #fff; font-size: 12px; font-weight: 700;
+  font-variant-numeric: tabular-nums; letter-spacing: .02em;
+}
+.seek-preview-label {
+  padding: 7px 11px; font-size: 12px; line-height: 1.2; color: rgba(245, 238, 226, .86);
+  background: rgba(9, 8, 7, .94); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+/* Off-screen muted decoder used to grab frames; must stay rendered to decode. */
+.seek-thumb-video { position: absolute; left: -9999px; top: 0; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
+@media (max-width: 760px) {
+  .seek-preview { width: 156px; border-radius: 10px; }
+  .seek-preview-label { padding: 5px 8px; font-size: 11px; }
+  .seek-preview-time { right: 6px; bottom: 6px; font-size: 11px; padding: 1px 6px; }
+}

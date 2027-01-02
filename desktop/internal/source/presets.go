@@ -18,20 +18,20 @@ import (
 
 // PresetVersion bumps whenever the bundled pack list or selection policy
 // changes, so existing installs refresh their curated sources on next launch.
-const PresetVersion = 9
+const PresetVersion = 10
 
 // maxPresetVOD is the number of curated on-demand sources kept enabled after
 // probing. The pool is much larger than the cap; only the fastest healthy
 // entries are enabled so 15 sources stay responsive.
-const maxPresetVOD = 15
+const maxPresetVOD = 18
 
 // maxBackupVOD is how many extra healthy candidates are kept disabled as a
 // warm standby pool. When an active source trips the circuit breaker the
 // manager promotes one of these automatically (see healDownSource).
-const maxBackupVOD = 3
+const maxBackupVOD = 5
 
 // maxPresetLive is the number of public IPTV playlists kept enabled.
-const maxPresetLive = 5
+const maxPresetLive = 10
 
 type presetEntry struct {
 	Name  string
@@ -72,10 +72,13 @@ var presetVODSources = []presetEntry{
 	{Name: "iKun资源", URL: "https://ikunzyapi.com/api.php/provide/vod/", Group: "ikun"},
 	{Name: "天涯资源", URL: "https://tyyszy.com/api.php/provide/vod/", Group: "tianya"},
 	{Name: "魔爪资源", URL: "https://mozhuazy.com/api.php/provide/vod/", Group: "mozhua"},
+	{Name: "闪电资源", URL: "https://sdzyapi.com/api.php/provide/vod/", Group: "shandian"},
+	{Name: "无尽资源", URL: "https://api.wujinapi.me/api.php/provide/vod/", Group: "wujin"},
+	{Name: "最大资源", URL: "https://api.zuidapi.com/api.php/provide/vod/", Group: "zuida"},
 }
 
-// presetLiveLists: public IPTV playlists. The first five healthy lists (in
-// this priority order) are kept.
+// presetLiveLists: public IPTV playlists. Up to maxPresetLive (10) healthy
+// lists are kept, in this priority order.
 var presetLiveLists = []presetEntry{
 	{Name: "iptv-org 中国", URL: "https://iptv-org.github.io/iptv/countries/cn.m3u"},
 	{Name: "自动测速 IPv4", URL: "https://live.zbds.top/tv/iptv4.m3u"},
@@ -84,6 +87,11 @@ var presetLiveLists = []presetEntry{
 	{Name: "Kimentanm IPTV", URL: "https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u"},
 	{Name: "月辰 IPTV", URL: "https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u"},
 	{Name: "BurningC4 IPTV", URL: "https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u"},
+	{Name: "iptv-org 香港", URL: "https://iptv-org.github.io/iptv/countries/hk.m3u"},
+	{Name: "iptv-org 台湾", URL: "https://iptv-org.github.io/iptv/countries/tw.m3u"},
+	{Name: "iptv-org 澳门", URL: "https://iptv-org.github.io/iptv/countries/mo.m3u"},
+	{Name: "iptv-org 中文", URL: "https://iptv-org.github.io/iptv/languages/zho.m3u"},
+	{Name: "fanmingming IPv6", URL: "https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/ipv6.m3u"},
 }
 
 // PresetCatalog returns a human-readable listing for the Sources screen.
